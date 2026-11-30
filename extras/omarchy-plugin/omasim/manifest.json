@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "omasim.panel",
   "name": "Omasim",
-  "version": "0.11.5",
+  "version": "1.0.0",
   "author": "D-Molohon",
   "license": "MIT",
   "description": "Adjust the live particle wallpaper while it renders: speed, brightness, framing and frame rate; choose which formations rotate and in what order; import new ones.",

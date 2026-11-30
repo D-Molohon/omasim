@@ -200,11 +200,21 @@ listed app runs keeps it off until those apps close.
 ## Install
 
 ```sh
-bin/install                                  # builds and installs the Arch package
+sudo pacman -U https://github.com/D-Molohon/omasim/releases/download/v1.0.0/omasim-1.0.0-1-x86_64.pkg.tar.zst
 systemctl --user enable --now omasim
 ```
 
-Then make your theme live, from the bar widget's **Make this theme live** button or:
+The quickest way to see it is the [Omasim theme](https://github.com/D-Molohon/omarchy-omasim-theme),
+which comes with the six formations and a palette made from them:
+
+```sh
+omarchy theme install https://github.com/D-Molohon/omarchy-omasim-theme
+```
+
+To build from source instead, clone this repository and run `bin/install` (it needs a Rust
+toolchain, from mise or rustup).
+
+Or make any theme live, from the bar widget's **Make this theme live** button or:
 
 ```sh
 omasim init            # the current theme; or omasim init THEME
@@ -215,8 +225,7 @@ built-in theme, Omarchy lays that folder over it) and they start straight away, 
 a still image rendered for it. Add more with **Import from clipboard** in the formations
 list or `omasim import FILE`.
 
-Building needs a Rust toolchain (mise or rustup); the package itself needs only Vulkan,
-`owe`, `jq` and `wl-clipboard`.
+The package needs only Vulkan, `owe` (part of Omarchy), `jq` and `wl-clipboard`.
 
 To use it as the screensaver, clone Omarchy's idle plugin (`omarchy plugin clone omarchy.idle`)
 and change its screensaver command to `omasim-screensaver || omarchy-launch-screensaver`.
@@ -238,7 +247,8 @@ Hyprland's blur, if Omasim had paused it) back. Then, if you linked the bar widg
   layer-shell, but theme following, window colours, the blur pause and the darkening behind
   windows talk to Omarchy and Hyprland.
 - A Vulkan 1.3 GPU and driver (Mesa's Intel or AMD drivers, or NVIDIA's). There is no
-  OpenGL or software fallback.
+  OpenGL or software fallback. So far it has been tested on Intel Iris Xe only; reports
+  from AMD and NVIDIA machines are welcome.
 - Not X11, and not other desktops' wallpaper systems.
 - Formations are a subset of JavaScript:
   no strings, objects, classes, `switch`, or code that runs once rather than per particle.
