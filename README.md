@@ -209,6 +209,7 @@ which comes with the six formations and a palette made from them:
 
 ```sh
 omarchy theme install https://github.com/D-Molohon/omarchy-omasim-theme
+omasim init omasim
 ```
 
 To build from source instead, clone this repository and run `bin/install` (it needs a Rust
