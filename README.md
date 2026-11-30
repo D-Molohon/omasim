@@ -200,20 +200,16 @@ listed app runs keeps it off until those apps close.
 ## Install
 
 ```sh
-sudo pacman -U https://github.com/D-Molohon/omasim/releases/download/v1.0.1/omasim-1.0.1-1-x86_64.pkg.tar.zst
-```
-
-The quickest way to see it is the [Omasim theme](https://github.com/D-Molohon/omarchy-omasim-theme),
-with a palette made from the six formations:
-
-```sh
-omarchy theme install https://github.com/D-Molohon/omarchy-omasim-theme
+sudo pacman -U https://github.com/D-Molohon/omasim/releases/download/v1.0.2/omasim-1.0.2-1-x86_64.pkg.tar.zst
 omasim init omasim
 ```
 
-`omasim init` gives the theme its formations, puts the bar widget in the bar, makes
-Omasim the screensaver, and starts the wallpaper (the `omasim` user service, which then
-starts with every session). Running it again changes only what's missing.
+`omasim init omasim` installs the [Omasim theme](https://github.com/D-Molohon/omarchy-omasim-theme)
+(a palette made from the six formations) if it isn't installed yet, gives it its
+formations, puts the bar widget in the bar, makes Omasim the screensaver, and starts the
+wallpaper (the `omasim` user service, which then starts with every session). Running it
+again changes only what's missing. Already installed the theme from the theme store? The
+same command makes it live.
 
 To build from source instead, clone this repository and run `bin/install` (it needs a Rust
 toolchain, from mise or rustup).

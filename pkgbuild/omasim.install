@@ -13,6 +13,12 @@ pre_remove() {
   done
 }
 
+post_install() {
+  echo ":: To set Omasim up, run as your user:  omasim init omasim"
+  echo "::   It installs the Omasim theme and makes it live, adds the bar widget and the"
+  echo "::   screensaver, and starts the wallpaper."
+}
+
 post_remove() {
   echo ":: To undo what omasim init set up, as your user:"
   echo "::   omarchy plugin remove omasim --yes   (the bar widget)"

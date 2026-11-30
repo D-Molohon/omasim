@@ -370,6 +370,9 @@ fn lay_out(src: &std::path::Path, live: &std::path::Path) -> Result<Vec<String>,
 /// ~/.config/omarchy/themes/THEME/live/, which Omarchy lays over a built-in theme of the
 /// same name, and into the current theme's copy when THEME is the current one. Each
 /// formation gets its still from the daemon.
+/// Where Omasim's own theme lives, for `omasim init omasim` to install it.
+const OMASIM_THEME_URL: &str = "https://github.com/D-Molohon/omarchy-omasim-theme";
+
 fn init(theme: Option<&str>) -> Result<String, String> {
     use std::path::PathBuf;
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME isn't set")?);
@@ -378,6 +381,7 @@ fn init(theme: Option<&str>) -> Result<String, String> {
         .unwrap_or_default()
         .trim()
         .to_string();
+    let mut current = current;
     let theme = theme.map(String::from).unwrap_or_else(|| current.clone());
     if theme.is_empty() || theme.contains('/') || theme.starts_with('-') {
         return Err("usage: omasim init [THEME]   (makes THEME, or the current theme, live with Omasim's own formations)".into());
@@ -386,9 +390,32 @@ fn init(theme: Option<&str>) -> Result<String, String> {
     let omarchy = std::env::var_os("OMARCHY_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".local/share/omarchy"));
-    if !home.join(".config/omarchy/themes").join(&theme).is_dir()
-        && !omarchy.join("themes").join(&theme).is_dir()
-    {
+    let installed = |t: &str| {
+        home.join(".config/omarchy/themes").join(t).is_dir()
+            || omarchy.join("themes").join(t).is_dir()
+    };
+    // Omasim's own theme is installed on the way, the way the theme store does it (which
+    // also switches to it), so `omasim init omasim` is the whole setup after the package.
+    let mut installed_now = false;
+    if theme == "omasim" && !installed(&theme) {
+        let ok = std::process::Command::new("omarchy-theme-install")
+            .arg(OMASIM_THEME_URL)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok || !installed(&theme) {
+            return Err(format!(
+                "couldn't install the Omasim theme; install it with omarchy theme install {}",
+                OMASIM_THEME_URL
+            ));
+        }
+        installed_now = true;
+        current = std::fs::read_to_string(state.join("theme.name"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+    }
+    if !installed(&theme) {
         return Err(format!(
             "there's no theme called {} (see omarchy theme list)",
             theme
@@ -427,11 +454,19 @@ fn init(theme: Option<&str>) -> Result<String, String> {
         }
     }
     let mut out = format!(
-        "{} is live with {} formations: {}",
+        "{}{} is live with {} formations: {}",
+        if installed_now {
+            "Installed the Omasim theme. "
+        } else {
+            ""
+        },
         theme,
         names.len(),
         names.join(", ")
     );
+    if theme != current {
+        out.push_str(&format!("\nSwitch to it with omarchy theme set {}", theme));
+    }
     for note in set_up_desktop(&home) {
         out.push_str(&format!("\n{}", note));
     }
