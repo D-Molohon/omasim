@@ -1,0 +1,7 @@
+#!/bin/sh
+# Build the Arch package and install it (binary, screensaver launcher, user service, three.js).
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+"$ROOT/bin/build"
+cd "$ROOT/pkgbuild"
+exec makepkg -fsi "$@"

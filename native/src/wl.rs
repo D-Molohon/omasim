@@ -1,0 +1,1222 @@
+//! The daemon's Wayland side. One wallpaper surface per monitor on the layer-shell bottom
+//! layer (click-through), and while the screensaver runs, one overlay surface per monitor
+//! above everything plus a hidden 1x1 window carrying Omarchy's screensaver app id (the
+//! idle service tracks the screensaver by that window).
+//!
+//! The wallpaper and the screensaver share a simulation: each frame is simulated once and
+//! drawn to whichever surfaces are showing, at their own opacity. That's why the
+//! screensaver can fade in over exactly what the wallpaper shows, and why waking from it
+//! is a 0.2 s fade with nothing to catch up.
+//!
+//! Several monitors mirror one simulation by default. The largest one leads: its
+//! renderer simulates, draws the scene and bloom at its resolution, and paces the frames;
+//! every other monitor gets just the final pass, showing the middle of the scene cropped
+//! to its own shape. With `screens = "independent"` each monitor runs its own simulation
+//! and can show a formation of its own. Monitors come and go at any time: the renderer
+//! moves to whichever monitor leads.
+//!
+//! Frames are drawn on every Nth display refresh (N = refresh / fps, rounded). Between
+//! frames the daemon sleeps on a timer and only asks for a frame callback just before the
+//! refresh it will draw on, so at 15 fps on a 60 Hz display it wakes 30 times a second,
+//! not 60. Drawing on the callback keeps frames aligned to the display. When the compositor stops sending them (the surface
+//! is hidden) or Omasim is paused, nothing runs at all.
+
+use crate::camera::Camera;
+use crate::daemon::{self, State};
+use crate::gpu::{FrameParams, Renderer};
+use crate::vk::{Gpu, Swapchain};
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData},
+    delegate_registry,
+    output::{OutputHandler, OutputState},
+    reexports::{
+        calloop::{
+            EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken,
+            generic::Generic,
+            timer::{TimeoutAction, Timer},
+        },
+        calloop_wayland_source::WaylandSource,
+    },
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{Capability, SeatHandler, SeatState},
+    shell::{
+        WaylandSurface,
+        wlr_layer::{
+            Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+            LayerSurfaceConfigure,
+        },
+        xdg::{
+            XdgShell,
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+        },
+    },
+    shm::{Shm, ShmHandler, slot::SlotPool},
+};
+use std::ffi::c_void;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use wayland_client::{
+    Connection, Proxy, QueueHandle, WEnum,
+    globals::registry_queue_init,
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_region, wl_seat, wl_shm, wl_surface},
+};
+use wayland_protocols::wp::viewporter::client::{
+    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
+
+struct Surf {
+    // Declared first so it's dropped before the Wayland surface it draws to.
+    swap: Swapchain,
+    layer: LayerSurface,
+    size: (u32, u32), // logical
+    configured: bool,
+    /// Lets the buffer be the monitor's real resolution under fractional scaling (a
+    /// 1.5x display otherwise gets a 2x buffer the compositor shrinks: 78% more pixels).
+    viewport: Option<WpViewport>,
+}
+
+impl Drop for Surf {
+    fn drop(&mut self) {
+        if let Some(v) = self.viewport.take() {
+            v.destroy();
+        }
+    }
+}
+
+struct Head {
+    output: wl_output::WlOutput,
+    /// The connector name ("eDP-1", "HDMI-A-1"), for per-screen formations.
+    name: String,
+    wall: Option<Surf>,
+    over: Option<Surf>,
+    renderer: Option<Renderer>,
+    loaded_gen: u64,
+    camera: Camera,
+    cam_opts: (f64, f64),
+    last: Option<Instant>,
+    anim: f64,
+    every: u32,
+    refresh_mhz: i32,
+    /// Share of the screen's resolution rendered (performance mode lowers it).
+    render_scale: f64,
+    scale: i32,
+    /// The monitor's mode size and logical size, for the real pixel size of a surface.
+    mode: (i32, i32),
+    logical: (i32, i32),
+    cb_pending: bool,
+    timer: Option<RegistrationToken>,
+}
+
+impl Head {
+    fn driver(&self) -> Option<&Surf> {
+        match &self.over {
+            Some(o) if o.configured => Some(o),
+            _ => self.wall.as_ref().filter(|w| w.configured),
+        }
+    }
+    fn physical(&self, s: &Surf) -> (u32, u32) {
+        if s.viewport.is_some() && self.logical.0 > 0 && self.logical.1 > 0 && self.mode.0 > 0 {
+            // The viewport stretches whatever size this is over the screen, so performance
+            // mode's reduced resolution is just a smaller buffer.
+            let k = self.render_scale;
+            let w = (s.size.0 as f64 * self.mode.0 as f64 / self.logical.0 as f64 * k) as u32;
+            let h = (s.size.1 as f64 * self.mode.1 as f64 / self.logical.1 as f64 * k) as u32;
+            return (w.max(1), h.max(1));
+        }
+        (s.size.0 * self.scale as u32, s.size.1 * self.scale as u32)
+    }
+    /// Something will call us back for this head: a frame callback or the pacing timer.
+    fn alive(&self) -> bool {
+        self.cb_pending || self.timer.is_some()
+    }
+}
+
+struct App {
+    /// When the daemon started (renderers made after the first few seconds start settled).
+    started: Instant,
+    conn: Connection,
+    registry_state: RegistryState,
+    output_state: OutputState,
+    seat_state: SeatState,
+    compositor: CompositorState,
+    layer_shell: LayerShell,
+    xdg: XdgShell,
+    shm: Shm,
+    viewporter: Option<WpViewporter>,
+    handle: LoopHandle<'static, App>,
+    /// The Vulkan device: closed whenever nothing is drawn (performance mode, a theme that
+    /// isn't live) so it holds no GPU memory, and opened again when drawing starts.
+    gpu: Option<Rc<Gpu>>,
+    heads: Vec<Head>,
+    tracker: Option<(Window, bool)>,
+    pool: Option<SlotPool>,
+    keyboards: Vec<wl_keyboard::WlKeyboard>,
+    pointers: Vec<wl_pointer::WlPointer>,
+    state: State,
+    ticks: u64,
+    /// Windows on screen, for darkening the wallpaper behind them (see windows.rs).
+    windows: crate::windows::Windows,
+    windows_stale: bool,
+}
+
+pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
+    let conn = Connection::connect_to_env().map_err(|e| format!("wayland: {}", e))?;
+    let (globals, queue) = registry_queue_init::<App>(&conn).map_err(|e| e.to_string())?;
+    let qh = queue.handle();
+    let mut event_loop: EventLoop<'static, App> =
+        EventLoop::try_new().map_err(|e| e.to_string())?;
+    WaylandSource::new(conn.clone(), queue)
+        .insert(event_loop.handle())
+        .map_err(|e| e.error.to_string())?;
+
+    let gpu = Gpu::new(Some(conn.backend().display_ptr() as *mut c_void))?;
+
+    // The control socket. A second daemon refuses to start rather than steal it.
+    let path = daemon::socket_path();
+    if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+        return Err("another omasim daemon is already running".into());
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    event_loop
+        .handle()
+        .insert_source(
+            Generic::new(listener, Interest::READ, Mode::Level),
+            |_, listener, app: &mut App| {
+                while let Ok((stream, _)) = listener.accept() {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                    let mut line = String::new();
+                    if BufReader::new(&stream).read_line(&mut line).is_ok()
+                        && !line.trim().is_empty()
+                    {
+                        let reply = app.state.command(line.trim());
+                        let _ = (&stream).write_all((reply + "\n").as_bytes());
+                    }
+                }
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    // Hyprland's events: a config reload resets the blur that Omasim turns off while the
+    // wallpaper moves (see blur.rs) and the border colours it sets.
+    if let Some(stream) = crate::colors::hyprland_socket(".socket2.sock")
+        .and_then(|p| std::os::unix::net::UnixStream::connect(p).ok())
+    {
+        let _ = stream.set_nonblocking(true);
+        let mut pending = String::new();
+        event_loop
+            .handle()
+            .insert_source(
+                Generic::new(stream, Interest::READ, Mode::Level),
+                move |_, stream, app: &mut App| {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match std::io::Read::read(&mut &**stream, &mut buf) {
+                            Ok(0) => return Ok(PostAction::Remove),
+                            Ok(n) => pending.push_str(&String::from_utf8_lossy(&buf[..n])),
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => return Ok(PostAction::Remove),
+                        }
+                    }
+                    let mut reloaded = false;
+                    while let Some(end) = pending.find('\n') {
+                        let event = pending[..end].split(">>").next().unwrap_or("");
+                        reloaded |= event == "configreloaded";
+                        // Windows opening, closing, moving or changing workspace.
+                        if event.contains("window")
+                            || event.contains("workspace")
+                            || matches!(
+                                event,
+                                "focusedmon" | "fullscreen" | "activespecial" | "configreloaded"
+                            )
+                        {
+                            app.windows_stale = true;
+                        }
+                        pending.drain(..=end);
+                    }
+                    if reloaded {
+                        app.state.hyprland_reloaded();
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    // Housekeeping every half second: backlight, theme changes, rotation, owe.
+    event_loop
+        .handle()
+        .insert_source(
+            Timer::from_duration(Duration::from_millis(500)),
+            |_, _, app: &mut App| {
+                app.ticks += 1;
+                app.state.tick(app.ticks);
+                // Floating windows move without an event: look again every tick.
+                app.windows_stale = true;
+                // Performance mode's still wakes a quarter as often.
+                TimeoutAction::ToDuration(Duration::from_millis(if app.state.performance_still() {
+                    2000
+                } else {
+                    500
+                }))
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+    let mut app = App {
+        started: Instant::now(),
+        conn: conn.clone(),
+        registry_state: RegistryState::new(&globals),
+        output_state: OutputState::new(&globals, &qh),
+        seat_state: SeatState::new(&globals, &qh),
+        compositor: CompositorState::bind(&globals, &qh).map_err(|e| e.to_string())?,
+        layer_shell: LayerShell::bind(&globals, &qh).map_err(|e| e.to_string())?,
+        xdg: XdgShell::bind(&globals, &qh).map_err(|e| e.to_string())?,
+        shm: Shm::bind(&globals, &qh).map_err(|e| e.to_string())?,
+        viewporter: globals
+            .bind::<WpViewporter, _, _>(&qh, 1..=1, NoEvents)
+            .ok(),
+        handle: event_loop.handle(),
+        gpu: Some(gpu),
+        heads: vec![],
+        tracker: None,
+        pool: None,
+        keyboards: vec![],
+        pointers: vec![],
+        state: State::new(state_dir),
+        ticks: 0,
+        windows: Default::default(),
+        windows_stale: true,
+    };
+    loop {
+        event_loop
+            .dispatch(None, &mut app)
+            .map_err(|e| e.to_string())?;
+        app.sync(&qh);
+        let _ = app.conn.flush();
+    }
+}
+
+impl App {
+    fn make_surf(
+        &self,
+        qh: &QueueHandle<Self>,
+        output: &wl_output::WlOutput,
+        overlay: bool,
+    ) -> Option<Surf> {
+        let gpu = self.gpu.clone()?;
+        let surface = self.compositor.create_surface(qh);
+        let (kind, ns) = if overlay {
+            (Layer::Overlay, "omasim-screensaver")
+        } else {
+            (Layer::Bottom, "omasim")
+        };
+        let layer =
+            self.layer_shell
+                .create_layer_surface(qh, surface, kind, Some(ns), Some(output));
+        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(if overlay {
+            KeyboardInteractivity::Exclusive
+        } else {
+            KeyboardInteractivity::None
+        });
+        if !overlay {
+            // Click-through: an empty input region.
+            let region = self.compositor.wl_compositor().create_region(qh, NoEvents);
+            layer.wl_surface().set_input_region(Some(&region));
+            region.destroy();
+        }
+        layer.commit();
+        let swap = Swapchain::new(
+            &gpu,
+            self.conn.backend().display_ptr() as *mut c_void,
+            layer.wl_surface().id().as_ptr() as *mut c_void,
+            overlay,
+        )
+        .inspect_err(|e| eprintln!("omasim: {}", e))
+        .ok()?;
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|v| v.get_viewport(layer.wl_surface(), qh, NoEvents));
+        Some(Surf {
+            swap,
+            layer,
+            size: (0, 0),
+            configured: false,
+            viewport,
+        })
+    }
+
+    fn configure_surf(s: &mut Surf, scale: i32, physical: (u32, u32)) {
+        match &s.viewport {
+            Some(v) => {
+                s.layer.wl_surface().set_buffer_scale(1);
+                v.set_destination(s.size.0 as i32, s.size.1 as i32);
+            }
+            None => s.layer.wl_surface().set_buffer_scale(scale),
+        }
+        if let Err(e) = s.swap.configure(physical) {
+            eprintln!("omasim: {}", e);
+        }
+    }
+
+    /// A renderer for a screen. The first ones the daemon makes fly into the formation;
+    /// later ones (after performance mode's still, a new monitor) start
+    /// already in it, so nothing has to catch up.
+    fn new_renderer(&self, size: (u32, u32), screen: &str) -> Option<Renderer> {
+        let (_, ex, _) = self.state.view(screen)?;
+        let mut r = Renderer::new(self.gpu.clone()?, ex.clone(), size.0, size.1)
+            .inspect_err(|e| eprintln!("omasim: {}", e))
+            .ok()?;
+        if self.started.elapsed() > std::time::Duration::from_secs(5) {
+            r.settle();
+        }
+        Some(r)
+    }
+
+    /// In mirror mode, the head running the one simulation: the one with the largest
+    /// wallpaper (its resolution is the scene's). None when each monitor runs its own.
+    fn leader(&self) -> Option<usize> {
+        if !self.state.mirrored() || self.heads.is_empty() {
+            return None;
+        }
+        let area = |h: &Head| {
+            h.wall
+                .as_ref()
+                .filter(|w| w.configured)
+                .map(|w| h.physical(w))
+                .map(|(w, h)| w as u64 * h as u64)
+                .unwrap_or(0)
+        };
+        let mut best = 0;
+        for i in 1..self.heads.len() {
+            if area(&self.heads[i]) > area(&self.heads[best]) {
+                best = i;
+            }
+        }
+        Some(best)
+    }
+
+    /// A monitor that only shows the leader's frames.
+    fn follower(&self, i: usize) -> bool {
+        self.leader().is_some_and(|l| l != i)
+    }
+
+    /// Brings surfaces and renderers in line with the daemon state after every event.
+    fn sync(&mut self, qh: &QueueHandle<Self>) {
+        // Performance mode's still: the formation's own still goes up, then the surfaces,
+        // swapchains, renderer and device are dropped outright (no GPU memory held).
+        if self.state.wants_performance_still() {
+            self.state.show_performance_still();
+        }
+        let active =
+            self.state.active() && self.state.export().is_some() && !self.state.performance_still();
+        let outputs: Vec<_> = self.output_state.outputs().collect();
+        self.heads.retain(|h| outputs.contains(&h.output));
+        for o in outputs {
+            if !self.heads.iter().any(|h| h.output == o) {
+                self.heads.push(Head {
+                    output: o,
+                    name: String::new(),
+                    wall: None,
+                    over: None,
+                    renderer: None,
+                    loaded_gen: 0,
+                    camera: Camera::new(-1.0, 0.0, 1.6),
+                    cam_opts: (f64::NAN, f64::NAN),
+                    last: None,
+                    anim: 0.0,
+                    every: 2,
+                    refresh_mhz: 60000,
+                    render_scale: 1.0,
+                    scale: 1,
+                    mode: (0, 0),
+                    logical: (0, 0),
+                    cb_pending: false,
+                    timer: None,
+                });
+            }
+        }
+        if active && self.gpu.is_none() {
+            match Gpu::new(Some(self.conn.backend().display_ptr() as *mut c_void)) {
+                Ok(g) => self.gpu = Some(g),
+                Err(e) => eprintln!("omasim: {}", e),
+            }
+        }
+        let saver = self.state.saver.is_some();
+        let fps = self.state.fps();
+        let grow = self.state.sparseness();
+        let square = self.state.config.square;
+        let render_scale = self.state.render_scale();
+        for h in self.heads.iter_mut() {
+            if let Some(r) = h.renderer.as_mut() {
+                r.set_thinning(1, crate::gpu::particle_grow(grow, render_scale));
+                r.set_square(square);
+            }
+            // A new resolution: reconfigure the swapchain and the renderer's targets, as a
+            // monitor resize would.
+            if h.render_scale != render_scale {
+                h.render_scale = render_scale;
+                // Reconfiguring takes a moment; don't count it as time the simulation
+                // owes (it would jump ahead).
+                h.last = None;
+                let scale = h.scale;
+                if let Some(size) = h
+                    .wall
+                    .as_ref()
+                    .filter(|w| w.configured)
+                    .map(|w| h.physical(w))
+                {
+                    if let Some(w) = h.wall.as_mut() {
+                        Self::configure_surf(w, scale, size);
+                    }
+                    if let Some(r) = h.renderer.as_mut() {
+                        r.resize(size.0, size.1);
+                    }
+                }
+            }
+        }
+        for i in 0..self.heads.len() {
+            if let Some(info) = self.output_state.info(&self.heads[i].output) {
+                if let Some(m) = info.modes.iter().find(|m| m.current) {
+                    self.heads[i].refresh_mhz = m.refresh_rate;
+                    self.heads[i].mode = m.dimensions;
+                }
+                self.heads[i].logical = info.logical_size.unwrap_or((0, 0));
+                self.heads[i].scale = info.scale_factor.max(1);
+                self.heads[i].name = info
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("screen-{}", info.id));
+            }
+        }
+        self.state.outputs = self.heads.iter().map(|h| h.name.clone()).collect();
+        self.state.prepare_views();
+        let leader = self.leader();
+        // Mirrored monitors show every frame the leader draws, so it draws no faster than
+        // the slowest of them refreshes.
+        let fps = match leader {
+            Some(_) => self
+                .heads
+                .iter()
+                .map(|h| h.refresh_mhz as f64 / 1000.0)
+                .filter(|&hz| hz >= 1.0)
+                .fold(fps, f64::min),
+            None => fps,
+        };
+        // A new leader (a bigger monitor plugged in, the old one gone) takes over the
+        // running simulation rather than starting a new one.
+        if let Some(l) = leader
+            && self.heads[l].renderer.is_none()
+            && let Some(j) = self.heads.iter().position(|h| h.renderer.is_some())
+        {
+            let r = self.heads[j].renderer.take();
+            let (generation, anim, camera, cam_opts) = (
+                self.heads[j].loaded_gen,
+                self.heads[j].anim,
+                self.heads[j].camera,
+                self.heads[j].cam_opts,
+            );
+            let h = &mut self.heads[l];
+            h.renderer = r;
+            (h.loaded_gen, h.anim, h.camera, h.cam_opts) = (generation, anim, camera, cam_opts);
+            h.last = None;
+            if let Some(size) = h
+                .wall
+                .as_ref()
+                .filter(|w| w.configured)
+                .map(|w| h.physical(w))
+            {
+                h.camera.aspect = size.0 as f64 / size.1 as f64;
+                if let Some(r) = h.renderer.as_mut() {
+                    r.resize(size.0, size.1);
+                }
+            }
+        }
+        for i in 0..self.heads.len() {
+            let follower = leader.is_some_and(|l| l != i);
+            let h = &mut self.heads[i];
+            let hz = h.refresh_mhz as f64 / 1000.0;
+            h.every = ((hz / fps).round() as u32).max(1);
+            // The screensaver's fades run smoother than the wallpaper: at least 30 fps
+            // fading in (unless performance mode caps it), and the display's own rate for
+            // the 0.2 s fade back to work.
+            let capped = self.state.performance_lite();
+            match self.state.saver {
+                Some(daemon::Saver::In { .. }) if !capped => {
+                    h.every = h.every.min(((hz / 30.0).round() as u32).max(1))
+                }
+                Some(daemon::Saver::In { .. }) => {}
+                Some(daemon::Saver::Out { .. }) => h.every = 1,
+                None => {}
+            }
+            if !active {
+                h.over = None;
+                h.wall = None;
+                h.renderer = None;
+                h.cb_pending = false;
+                continue;
+            }
+            if h.wall.is_none() {
+                let out = h.output.clone();
+                let s = self.make_surf(qh, &out, false);
+                self.heads[i].wall = s;
+            }
+            if follower {
+                // Shows the leader's frames: no simulation, no pacing of its own.
+                let h = &mut self.heads[i];
+                h.renderer = None;
+                if let Some(t) = h.timer.take() {
+                    self.handle.remove(t);
+                }
+            } else {
+                let name = self.heads[i].name.clone();
+                let Some((generation, ex, opts)) =
+                    self.state.view(&name).map(|(g, e, o)| (g, e.clone(), o))
+                else {
+                    continue;
+                };
+                let h = &mut self.heads[i];
+                if h.loaded_gen != generation {
+                    if let Some(r) = h.renderer.as_mut() {
+                        // The particles stay where they are and fly into the new formation.
+                        if !r.set_export(ex) {
+                            h.renderer = None;
+                        }
+                    }
+                    h.loaded_gen = generation;
+                    h.anim = self.state.anim_ms / 1000.0;
+                    h.cam_opts = (f64::NAN, f64::NAN);
+                }
+                if h.renderer.is_none()
+                    && let Some(w) = h.wall.as_ref().filter(|w| w.configured)
+                {
+                    let size = h.physical(w);
+                    let r = self.new_renderer(size, &name);
+                    let h = &mut self.heads[i];
+                    if r.is_some() {
+                        h.loaded_gen = generation;
+                        h.last = None;
+                        h.camera.aspect = size.0 as f64 / size.1 as f64;
+                    }
+                    h.renderer = r;
+                }
+                let h = &mut self.heads[i];
+                if (opts.distance, opts.height) != h.cam_opts {
+                    if h.cam_opts.0.is_nan() {
+                        h.camera = Camera::new(opts.distance, opts.height, h.camera.aspect);
+                    } else {
+                        h.camera.set_distance(opts.distance, opts.height);
+                    }
+                    h.cam_opts = (opts.distance, opts.height);
+                }
+            }
+            let h = &mut self.heads[i];
+            if saver && h.over.is_none() {
+                let out = h.output.clone();
+                let s = self.make_surf(qh, &out, true);
+                self.heads[i].over = s;
+            } else if !saver && h.over.is_some() {
+                h.over = None;
+                // The wallpaper drives frames again.
+                h.cb_pending = false;
+            }
+        }
+        // Nothing to draw: close the device once every surface and renderer is gone.
+        if !active
+            && self.gpu.is_some()
+            && self
+                .heads
+                .iter()
+                .all(|h| h.wall.is_none() && h.over.is_none() && h.renderer.is_none())
+        {
+            self.gpu = None;
+        }
+        // The tracker window lives exactly as long as the screensaver.
+        if saver && self.tracker.is_none() {
+            let surface = self.compositor.create_surface(qh);
+            let w = self
+                .xdg
+                .create_window(surface, WindowDecorations::RequestServer, qh);
+            w.set_app_id("org.omarchy.screensaver");
+            w.set_title("omasim screensaver");
+            w.commit();
+            self.tracker = Some((w, false));
+        } else if !saver {
+            self.tracker = None;
+        }
+        // Start (or restart after a pause) any head that isn't waiting for a frame.
+        if !self.state.paused() {
+            for i in 0..self.heads.len() {
+                if !self.heads[i].alive()
+                    && self.heads[i].renderer.is_some()
+                    && self.heads[i].driver().is_some()
+                {
+                    self.heads[i].last = None;
+                    self.request_frame(qh, i);
+                }
+            }
+        }
+        if let Some(h) = leader
+            .and_then(|l| self.heads.get(l))
+            .or(self.heads.first())
+        {
+            if h.mode.0 > 0 && h.mode.1 > 0 {
+                self.state.screen = (h.mode.0 as u32, h.mode.1 as u32);
+            }
+            self.state.cadence = daemon::Cadence {
+                refresh: h.refresh_mhz as f64 / 1000.0,
+                every: h.every,
+            };
+            self.state.anim_ms = h.anim * 1000.0;
+        }
+    }
+
+    fn request_frame(&mut self, qh: &QueueHandle<Self>, i: usize) {
+        let h = &mut self.heads[i];
+        if h.cb_pending {
+            return;
+        }
+        if let Some(d) = h.driver() {
+            let s = d.layer.wl_surface();
+            s.frame(qh, FrameCallbackData(s.clone()));
+            s.commit();
+            h.cb_pending = true;
+        }
+    }
+
+    /// Sleeps until half a refresh before the one the next frame is drawn on, then asks
+    /// for that refresh's callback.
+    fn schedule(&mut self, qh: &QueueHandle<Self>, i: usize) {
+        let h = &self.heads[i];
+        let period = 1000.0 / (h.refresh_mhz.max(1000) as f64);
+        let wait = Duration::from_secs_f64(period * (h.every as f64 - 0.5));
+        let output = h.output.clone();
+        let qh = qh.clone();
+        let token =
+            self.handle
+                .insert_source(Timer::from_duration(wait), move |_, _, app: &mut App| {
+                    if let Some(i) = app.heads.iter().position(|h| h.output == output) {
+                        app.heads[i].timer = None;
+                        if !app.state.paused() {
+                            app.request_frame(&qh, i);
+                        }
+                        let _ = app.conn.flush();
+                    }
+                    TimeoutAction::Drop
+                });
+        self.heads[i].timer = token.ok();
+    }
+
+    fn draw(&mut self, qh: &QueueHandle<Self>, i: usize) {
+        // A mirrored monitor's frames come from the leader's draw.
+        if self.follower(i) {
+            return;
+        }
+        let now = Instant::now();
+        // Screensaver opacity, and ending it once faded out.
+        let mut saver_alpha = None;
+        if let Some(s) = self.state.saver {
+            let (a, done) = s.opacity(now);
+            if done {
+                self.state.end_screensaver();
+                self.sync(qh);
+            } else {
+                saver_alpha = Some(a);
+            }
+        }
+        let Some(opts) = self.state.view(&self.heads[i].name).map(|v| v.2) else {
+            return;
+        };
+        let gain = self.state.gain() as f32;
+        let h = &mut self.heads[i];
+        let Some(ex) = h
+            .renderer
+            .as_ref()
+            .map(|r| (r.export.speed, r.export.spins, r.export.spin_rate))
+        else {
+            return;
+        };
+        // Frames are drawn every Nth refresh, so each one advances the simulation by exactly
+        // N refresh periods. The wall clock between draws wobbles by several ms (frame
+        // callbacks don't land exactly on the refresh), and following it made some frames
+        // take a physics step more than the next: visible jitter. Measured time is used only
+        // after a real stall (resume, a long-blocked frame), so motion never jumps.
+        let period = 1000.0 / h.refresh_mhz.max(1000) as f64;
+        let nominal = h.every as f64 * period;
+        let dt = match h.last.map(|t| (now - t).as_secs_f64()) {
+            Some(m) if m > nominal + 2.5 * period => ((m / period).round() * period).min(0.25),
+            _ => nominal,
+        };
+        let step_hz = crate::gpu::physics_rate(1.0 / period);
+        if crate::gpu::trace_frames() {
+            eprint!(
+                "raw={:.5} ",
+                h.last.map(|t| (now - t).as_secs_f64()).unwrap_or(0.0)
+            );
+        }
+        h.last = Some(now);
+        h.anim += dt * opts.speed * ex.0;
+        let orbit = if opts.orbit >= 0.0 {
+            opts.orbit
+        } else if ex.1 {
+            ex.2
+        } else {
+            0.0
+        };
+        h.camera.rotate(Camera::orbit_rate(orbit) * dt);
+
+        let p = FrameParams {
+            time: h.anim as f32,
+            dt: dt as f32,
+            step_hz,
+            view_proj: h.camera.view_proj(),
+            gain,
+            k: opts.highlights as f32,
+        };
+        let h = &mut self.heads[i];
+        // Drawing on every refresh: ask for the next callback before presenting, since
+        // presenting commits the surface. Otherwise sleep until just before the next one.
+        let callback = (!h.alive() && h.every == 1)
+            .then(|| h.driver().map(|d| d.layer.wl_surface().clone()))
+            .flatten();
+        let Some(mut r) = h.renderer.take() else {
+            return;
+        };
+        // This monitor's surfaces first (the scene is its size, and the first output also
+        // writes the trails frame), then, mirroring, every other monitor's.
+        // Windows on screen, looked up again after a Hyprland event or every tick.
+        let shade = self.state.window_shade() as f32;
+        if self.windows_stale {
+            self.windows_stale = false;
+            self.windows = if shade > 0.0 {
+                crate::windows::visible().unwrap_or_default()
+            } else {
+                Default::default()
+            };
+        }
+        let windows = &self.windows;
+        let mirror = self.state.mirrored();
+        let mut group: Vec<(usize, &mut Head)> = self
+            .heads
+            .iter_mut()
+            .enumerate()
+            .filter(|(k, _)| mirror || *k == i)
+            .collect();
+        group.sort_by_key(|(k, _)| *k != i);
+        let mut outs: Vec<(&mut Swapchain, f32)> = Vec::new();
+        for (_, head) in group {
+            let Head {
+                wall, over, name, ..
+            } = head;
+            let wall = wall.as_mut().filter(|w| w.configured);
+            // The windows on this monitor, for darkening the wallpaper behind them.
+            let mut wall = wall;
+            if let Some(w) = wall
+                .as_mut()
+                .filter(|w| shade > 0.0 || !w.swap.shade.rects.is_empty())
+            {
+                let rects = if shade > 0.0 {
+                    windows
+                        .by_monitor
+                        .get(name.as_str())
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    vec![]
+                };
+                w.swap.shade = crate::vk::Shade {
+                    amount: shade,
+                    radius: windows.rounding,
+                    logical: (w.size.0 as f32, w.size.1 as f32),
+                    rects,
+                };
+            }
+            match (saver_alpha, over.as_mut().filter(|o| o.configured)) {
+                (Some(a), Some(o)) => {
+                    outs.push((&mut o.swap, a as f32));
+                    // Until the screensaver is opaque, the wallpaper shows through it.
+                    if a < 0.999
+                        && let Some(w) = wall
+                    {
+                        outs.push((&mut w.swap, 1.0));
+                    }
+                }
+                _ => {
+                    if let Some(w) = wall {
+                        outs.push((&mut w.swap, 1.0));
+                    }
+                }
+            }
+        }
+        // More monitors than one frame can draw to go without (eight surfaces: four
+        // monitors during the screensaver's fade).
+        outs.truncate(crate::gpu::MAX_OUTPUTS);
+        let mut requested = false;
+        let drawn = r.frame(&mut outs, &p, || {
+            if let Some(s) = &callback {
+                s.frame(qh, FrameCallbackData(s.clone()));
+                requested = true;
+            }
+        });
+        self.heads[i].renderer = Some(r);
+        // Every few seconds, the window colours follow what's on screen.
+        if drawn && self.state.want_probe() {
+            let px = self.heads[i].renderer.as_mut().and_then(|r| r.probe());
+            self.state.probed(px);
+        }
+        let h = &mut self.heads[i];
+        h.cb_pending |= requested;
+        if drawn && !h.alive() {
+            self.schedule(qh, i);
+        }
+    }
+
+    fn input(&mut self, strong: bool) {
+        if matches!(self.state.saver, Some(daemon::Saver::In { .. }))
+            && (strong || self.state.saver_armed())
+        {
+            self.state.dismiss_screensaver();
+        }
+    }
+}
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: i32,
+    ) {
+    }
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
+    fn frame(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        // Only the head's current driving surface draws. A callback from a surface that
+        // has stopped driving (the wallpaper's, asked for just before the screensaver took
+        // over) hands the loop to the driver: it was the callback the head was waiting
+        // on, and dropping it would leave the head waiting forever.
+        let Some(i) = self.heads.iter().position(|h| {
+            h.wall
+                .as_ref()
+                .is_some_and(|w| w.layer.wl_surface() == surface)
+                || h.over
+                    .as_ref()
+                    .is_some_and(|o| o.layer.wl_surface() == surface)
+        }) else {
+            return;
+        };
+        self.heads[i].cb_pending = false;
+        if !self.heads[i]
+            .driver()
+            .is_some_and(|d| d.layer.wl_surface() == surface)
+        {
+            if !self.state.paused() && self.heads[i].timer.is_none() {
+                self.request_frame(qh, i);
+            }
+            return;
+        }
+        if self.state.paused() {
+            return;
+        }
+        self.draw(qh, i);
+    }
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl LayerShellHandler for App {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        for h in &mut self.heads {
+            if h.wall.as_ref().is_some_and(|w| &w.layer == layer) {
+                h.wall = None;
+                h.cb_pending = false;
+            }
+            if h.over.as_ref().is_some_and(|o| &o.layer == layer) {
+                h.over = None;
+            }
+        }
+    }
+    fn configure(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        layer: &LayerSurface,
+        cfg: LayerSurfaceConfigure,
+        _: u32,
+    ) {
+        let Some(i) = self.heads.iter().position(|h| {
+            h.wall.as_ref().is_some_and(|w| &w.layer == layer)
+                || h.over.as_ref().is_some_and(|o| &o.layer == layer)
+        }) else {
+            return;
+        };
+        let size = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
+        let scale = self.heads[i].scale;
+        let is_wall = self.heads[i]
+            .wall
+            .as_ref()
+            .is_some_and(|w| &w.layer == layer);
+        {
+            let h = &mut self.heads[i];
+            let s = if is_wall {
+                h.wall.as_mut().unwrap()
+            } else {
+                h.over.as_mut().unwrap()
+            };
+            s.size = size;
+            s.configured = true;
+        }
+        if is_wall {
+            // The wallpaper covers everything below it: saying so lets the compositor skip
+            // drawing the desktop's own background under it on every frame.
+            let region = self.compositor.wl_compositor().create_region(qh, NoEvents);
+            region.add(0, 0, size.0 as i32, size.1 as i32);
+            layer.wl_surface().set_opaque_region(Some(&region));
+            region.destroy();
+        }
+        let h = &mut self.heads[i];
+        let (pw, ph) = h.physical(if is_wall {
+            h.wall.as_ref().unwrap()
+        } else {
+            h.over.as_ref().unwrap()
+        });
+        Self::configure_surf(
+            if is_wall {
+                h.wall.as_mut().unwrap()
+            } else {
+                h.over.as_mut().unwrap()
+            },
+            scale,
+            (pw, ph),
+        );
+        if is_wall {
+            h.camera.aspect = pw as f64 / ph as f64;
+            if let Some(r) = h.renderer.as_mut() {
+                r.resize(pw, ph);
+            }
+        }
+        // A renderer for a newly configured wallpaper, or the move to a new leader, comes
+        // from sync, which runs right after this.
+        self.sync(qh);
+        // A newly configured surface (the wallpaper at start, the overlay when the
+        // screensaver begins) becomes the driver: draw now.
+        let i = self.leader().unwrap_or(i);
+        if !self.state.paused() && self.heads.get(i).is_some_and(|h| h.renderer.is_some()) {
+            self.draw(qh, i);
+        }
+    }
+}
+
+impl WindowHandler for App {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        self.state.dismiss_screensaver();
+    }
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        window: &Window,
+        _: WindowConfigure,
+        _: u32,
+    ) {
+        // Map the tracker with a single transparent pixel.
+        if self.pool.is_none() {
+            self.pool = SlotPool::new(4, &self.shm).ok();
+        }
+        let Some((w, mapped)) = self.tracker.as_mut() else {
+            return;
+        };
+        if w != window || *mapped {
+            return;
+        }
+        let Some(pool) = self.pool.as_mut() else {
+            return;
+        };
+        if let Ok((buffer, canvas)) = pool.create_buffer(1, 1, 4, wl_shm::Format::Argb8888) {
+            canvas.fill(0);
+            let _ = buffer.attach_to(w.wl_surface());
+            w.wl_surface().damage_buffer(0, 0, 1, 1);
+            w.commit();
+            *mapped = true;
+        }
+    }
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        cap: Capability,
+    ) {
+        match cap {
+            Capability::Keyboard => self.keyboards.push(seat.get_keyboard(qh, Input)),
+            Capability::Pointer => self.pointers.push(seat.get_pointer(qh, Input)),
+            _ => {}
+        }
+    }
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        cap: Capability,
+    ) {
+        match cap {
+            Capability::Keyboard => self.keyboards.drain(..).for_each(|k| k.release()),
+            Capability::Pointer => self.pointers.drain(..).for_each(|p| p.release()),
+            _ => {}
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+/// User data for the raw keyboard and pointer: dismissal only needs "something happened",
+/// so there's no keymap handling.
+struct Input;
+
+impl smithay_client_toolkit::dispatch2::Dispatch2<wl_keyboard::WlKeyboard, App> for Input {
+    fn event(
+        &self,
+        app: &mut App,
+        _: &wl_keyboard::WlKeyboard,
+        ev: wl_keyboard::Event,
+        _: &Connection,
+        _: &QueueHandle<App>,
+    ) {
+        if let wl_keyboard::Event::Key {
+            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+            ..
+        } = ev
+        {
+            app.input(true);
+        }
+    }
+}
+
+impl smithay_client_toolkit::dispatch2::Dispatch2<wl_pointer::WlPointer, App> for Input {
+    fn event(
+        &self,
+        app: &mut App,
+        ptr: &wl_pointer::WlPointer,
+        ev: wl_pointer::Event,
+        _: &Connection,
+        _: &QueueHandle<App>,
+    ) {
+        match ev {
+            wl_pointer::Event::Enter { serial, .. } => {
+                // No cursor over the screensaver.
+                if app.state.saver.is_some() {
+                    ptr.set_cursor(serial, None, 0, 0);
+                }
+            }
+            wl_pointer::Event::Motion { .. } => app.input(false),
+            wl_pointer::Event::Button {
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => app.input(true),
+            wl_pointer::Event::Axis { .. } => app.input(true),
+            _ => {}
+        }
+    }
+}
+
+/// User data for objects with no events we care about (the input region).
+struct NoEvents;
+impl smithay_client_toolkit::dispatch2::Dispatch2<wl_region::WlRegion, App> for NoEvents {
+    fn event(
+        &self,
+        _: &mut App,
+        _: &wl_region::WlRegion,
+        _: wl_region::Event,
+        _: &Connection,
+        _: &QueueHandle<App>,
+    ) {
+    }
+}
+impl smithay_client_toolkit::dispatch2::Dispatch2<WpViewporter, App> for NoEvents {
+    fn event(
+        &self,
+        _: &mut App,
+        _: &WpViewporter,
+        _: wayland_protocols::wp::viewporter::client::wp_viewporter::Event,
+        _: &Connection,
+        _: &QueueHandle<App>,
+    ) {
+    }
+}
+impl smithay_client_toolkit::dispatch2::Dispatch2<WpViewport, App> for NoEvents {
+    fn event(
+        &self,
+        _: &mut App,
+        _: &WpViewport,
+        _: wayland_protocols::wp::viewporter::client::wp_viewport::Event,
+        _: &Connection,
+        _: &QueueHandle<App>,
+    ) {
+    }
+}
+
+delegate_registry!(App);
+smithay_client_toolkit::delegate_dispatch2!(App);
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}

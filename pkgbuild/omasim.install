@@ -1,0 +1,19 @@
+# Removing Omasim puts each user's desktop back as it was: the theme's own border and bar
+# colours, and Hyprland's blur if Omasim had paused it. pacman runs this as root, so it
+# acts in each running daemon's session, with that daemon's environment.
+pre_remove() {
+  local pid uid env
+  for pid in $(pgrep -x omasim); do
+    uid=$(stat -c %u "/proc/$pid") || continue
+    env=$(tr '\0' '\n' < "/proc/$pid/environ" | grep -E '^(HOME|XDG_RUNTIME_DIR|WAYLAND_DISPLAY|HYPRLAND_INSTANCE_SIGNATURE|OMARCHY_PATH|DBUS_SESSION_BUS_ADDRESS)=') || continue
+    # Stopping the user service runs `omasim restore-colors` (ExecStopPost); running it
+    # again covers a daemon started by hand. Both are harmless when there's nothing to do.
+    runuser -u "$(id -nu "$uid")" -- env $env systemctl --user stop omasim.service 2>/dev/null || true
+    runuser -u "$(id -nu "$uid")" -- env $env /usr/bin/omasim restore-colors 2>/dev/null || true
+  done
+}
+
+post_remove() {
+  echo ":: If you linked Omasim's bar widget, remove ~/.config/omarchy/plugins/omasim and restart the shell."
+  echo ":: Themes made live keep their live/ folder; delete it to return a theme to its own wallpaper."
+}

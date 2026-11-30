@@ -1,0 +1,1294 @@
+import QtQuick
+import QtQuick.Controls
+import Quickshell
+import Quickshell.Io
+import Quickshell.Hyprland
+import qs.Ui
+import qs.Commons
+import qs.Commons as Commons
+
+// Bar widget for Omasim, the live particle wallpaper. The panel shows the running
+// formation and adjusts it while it renders through `omasim set`; nothing reaches the
+// theme's omasim.toml until Save. Scroll on the icon to switch formations. Clicking the
+// formation's name swaps the sliders for the formation list (order, on/off, import).
+Panel {
+  id: root
+  moduleName: "omasim.panel"
+  ipcTarget: "omasim.panel"
+
+  // The panel's text in the language picked under Setup > Language, from i18n/<code>.json;
+  // a string with no translation stays in English (the key is the English text).
+  property var strings: Commons.Translations { directory: Qt.resolvedUrl("i18n") }
+  property var status: ({})
+  property bool available: false
+  property real wheelAccumulator: 0
+  readonly property var opts: status.options || ({})
+  readonly property bool live: available && !!status.active
+  readonly property bool performance: available && !!status.performance
+  readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
+  readonly property color dim: Qt.darker(fg, 1.4)
+
+  // Slider moves arrive far faster than a process per move is worth; send the latest
+  // value for each key every 60 ms while dragging.
+  property var pending: ({})
+  // The last import's outcome, shown under the Import button.
+  property string importMessage: ""
+  property bool importFailed: false
+  // "main" (sliders) or "formations" (the list). Each fits without scrolling.
+  property string view: "main"
+
+  function send(key, value) {
+    var p = root.pending
+    p[key] = value
+    root.pending = p
+    if (!sendTimer.running) sendTimer.start()
+  }
+
+  function flush() {
+    var p = root.pending
+    root.pending = ({})
+    for (var key in p) root.run(["set", key, String(p[key])])
+  }
+
+  // The formation whose delete button has been clicked once (a second click deletes).
+  property string armedDelete: ""
+  Timer { id: disarmTimer; interval: 3000; onTriggered: root.armedDelete = "" }
+
+  // Commands run one at a time, so each one's answer can be read: the daemon replies
+  // with its status, or with what went wrong, which the panel shows for a few seconds.
+  // A newer `set` of the same setting replaces one still waiting.
+  // Independent screens: the monitor that clicking a formation gives it to ("" = the
+  // rotation, every screen that follows it).
+  property string screenTarget: ""
+  readonly property var screenList: root.status.screens || []
+  readonly property bool manyScreens: screenList.length > 1
+  readonly property bool independent: root.status.screens_mode === "independent"
+  // A screen that's been unplugged can't be picked any more.
+  onScreenListChanged: if (root.screenTarget !== "" && !root.screenShows(root.screenTarget)) root.screenTarget = ""
+  function screenShows(name) {
+    for (var i = 0; i < root.screenList.length; i++) if (root.screenList[i].name === name) return root.screenList[i]
+    return null
+  }
+
+  property var runQueue: []
+  property string errorMessage: ""
+  Timer { id: errorTimer; interval: 6000; onTriggered: root.errorMessage = "" }
+
+  function showError(message) {
+    var m = String(message || "").trim().replace(/^omasim: /, "")
+    if (!m) return
+    root.errorMessage = m.charAt(0).toUpperCase() + m.slice(1)
+    errorTimer.restart()
+  }
+
+  function run(args) {
+    var q = root.runQueue.filter(function(a) { return !(args[0] === "set" && a[0] === "set" && a[1] === args[1]) })
+    root.runQueue = q.concat([args])
+    if (!runProc.running) runNext()
+  }
+
+  function runNext() {
+    if (!root.runQueue.length) { refreshSoon.restart(); return }
+    runProc.command = ["omasim"].concat(root.runQueue[0])
+    root.runQueue = root.runQueue.slice(1)
+    runProc.answered = false
+    runProc.running = true
+  }
+
+  Process {
+    id: runProc
+    property bool answered: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var line = String(text || "").trim().split("\n").pop()
+        if (!line) return
+        try {
+          var r = JSON.parse(line)
+          runProc.answered = true
+          if (r.error) root.showError(r.error)
+          else if (r.theme !== undefined) { root.status = r; root.available = true }
+        } catch (e) {}
+      }
+    }
+    stderr: StdioCollector { id: runErr; waitForEnd: true }
+    onExited: function(code) {
+      if (code !== 0 && !runProc.answered) root.showError(runErr.text || "omasim couldn't do that")
+      root.runNext()
+    }
+  }
+
+  // Refresh rate of the screen the bar is on, rounded (59.95 Hz counts as 60).
+  function refreshRate() {
+    var screen = root.bar && root.bar.screen ? root.bar.screen : (Quickshell.screens.length ? Quickshell.screens[0] : null)
+    var hz = 60
+    for (var i = 0; i < Hyprland.monitors.values.length; i++) {
+      var m = Hyprland.monitors.values[i]
+      if (!screen || m.name === screen.name) { hz = m.lastIpcObject && m.lastIpcObject.refreshRate ? m.lastIpcObject.refreshRate : hz; break }
+    }
+    return Math.round(hz)
+  }
+
+  // The first number in typed text ("×1.5" -> 1.5), or NaN.
+  function number(text) {
+    var m = String(text).match(/-?\d*\.?\d+/)
+    return m ? parseFloat(m[0]) : NaN
+  }
+
+  function refresh() {
+    if (!statusProc.running) statusProc.running = true
+  }
+
+  function prettyName(name) {
+    // "0-ocean-grid" -> "Ocean Grid"
+    var s = String(name || "").replace(/^\d+[-_]/, "").replace(/[-_]+/g, " ")
+    return s.replace(/\b\w/g, function(c) { return c.toUpperCase() })
+  }
+
+  function subtitle() {
+    if (!root.available) return strings.t("OMASIM ISN'T RUNNING")
+    if (!root.status.active) return strings.t("THIS THEME ISN'T LIVE")
+    var parts = [(root.status.index + 1) + " / " + root.status.count]
+    if (root.view === "apps") {
+      if (root.status.performance_battery) return strings.t("ON · LOW BATTERY")
+      if (!root.status.auto_performance) return strings.t("OFF")
+      var on = (root.status.performance_apps || []).filter(function(a) { return a.on && a.running })
+      return on.length ? strings.t("%1 RUNNING").arg(on.map(function(a) { return a.name }).join(", ").toUpperCase()) : strings.t("WATCHING · NOTHING RUNNING")
+    }
+    // One word, so it fits beside the hold and the buttons; the auto button's colour says
+    // whether an app turned it on.
+    if (root.performance) parts.push(root.status.performance_battery ? strings.t("LOW BATTERY") : root.status.performance_motion ? strings.t("PERFORMANCE") : strings.t("FROZEN"))
+    else if (root.status.paused) parts.push(strings.t("PAUSED · %1").arg(strings.t(String(root.status.pause_reason)).toUpperCase()))
+    return parts.join(" · ")
+  }
+
+  // The rotation countdown, which holds and resumes the rotation when clicked. A hold
+  // shows whatever else is going on, so it's never forgotten.
+  function timerText() {
+    if (!root.available || !root.status.active || root.view === "apps") return ""
+    if (root.status.held) return "󰏤 " + strings.t("HELD")
+    if (root.performance || root.status.paused || root.status.next_in_s < 0) return ""
+    var s = root.status.next_in_s
+    return strings.t("NEXT IN %1").arg(root.clock(s))
+  }
+
+  // The countdown in fewer letters, for when the subtitle doesn't fit beside the buttons.
+  function shortTimer(t) {
+    var s = root.status.next_in_s
+    return s >= 0 && t === strings.t("NEXT IN %1").arg(root.clock(s)) ? strings.t("NEXT %1").arg(root.clock(s)) : t
+  }
+
+  // Seconds as m:ss.
+  function clock(s) {
+    return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2)
+  }
+
+  function subtitleTail() {
+    return root.available && root.status.active && root.view !== "apps" && root.status.unsaved ? "UNSAVED" : ""
+  }
+
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  Component.onCompleted: refresh()
+  onOpenedChanged: if (opened) { view = "main"; refresh() }
+
+  Timer {
+    interval: 1000
+    running: root.opened
+    repeat: true
+    onTriggered: root.refresh()
+  }
+  Timer { id: sendTimer; interval: 60; onTriggered: root.flush() }
+  Timer { id: refreshSoon; interval: 150; onTriggered: root.refresh() }
+
+  // Import from the clipboard: a formation file or formation code (exports from
+  // particles.casberry.in are read too, for the user's own use). Omasim checks it can draw it, adds it to the theme and shows it.
+  Process {
+    id: importProc
+    command: ["sh", "-c", "wl-paste --no-newline 2>/dev/null | omasim import - 2>&1"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var out = String(text || "").trim()
+        try {
+          var r = JSON.parse(out.split("\n").pop())
+          root.importFailed = !!r.error
+          root.importMessage = r.error ? r.error : strings.t("Added %1").arg(root.prettyName(r.imported))
+        } catch (e) {
+          root.importFailed = true
+          root.importMessage = out.replace(/^omasim: /, "") || "Import failed"
+        }
+        root.refresh()
+      }
+    }
+  }
+
+  Process {
+    id: statusProc
+    command: ["omasim", "status"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          root.status = JSON.parse(String(text || "").trim())
+          root.available = true
+        } catch (e) {
+          root.available = false
+        }
+      }
+    }
+    onExited: function(code) { if (code !== 0) root.available = false }
+  }
+
+  BarIconButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    // A speedometer while performance mode is on.
+    text: root.performance ? "󰓅" : "󰙴"
+    onPressed: function(b) { root.toggle() }
+    onWheelMoved: function(delta) {
+      var wheel = Util.wheelSteps(root.wheelAccumulator, delta)
+      root.wheelAccumulator = wheel.remainder
+      if (wheel.steps !== 0) root.run([wheel.steps > 0 ? "prev" : "next"])
+    }
+  }
+
+  KeyboardPanel {
+    id: panel
+    anchorItem: button
+    owner: root
+    bar: root.bar
+    open: root.opened
+    focusTarget: panel.loadedContent
+    contentWidth: panel.fittedContentWidth(Style.space(360))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(720))
+
+    content: PanelKeyCatcher {
+      implicitHeight: column.implicitHeight
+      anchors.fill: parent
+      onCloseRequested: root.close()
+      onTabRequested: function(direction) { root.switchPanel(direction) }
+      onMoveRequested: function(dx, dy) { if (dx !== 0 && root.live) root.run([dx > 0 ? "next" : "prev"]) }
+
+      // Scrolls when the content is taller than the panel can be (performance mode shows
+      // its settings above the sliders), instead of spilling past the panel's edge.
+      Flickable {
+        id: panelFlick
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: column.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        flickableDirection: Flickable.VerticalFlick
+        interactive: contentHeight > height
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+        Column {
+          id: column
+          width: panelFlick.width
+          spacing: Style.space(12)
+
+          // ---------- Hero: formation · position, and prev/next over the mode buttons ----------
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight, navButtons.visible ? navButtons.implicitHeight : 0)
+
+            Text {
+              id: heroIcon
+              textFormat: Text.PlainText
+              text: root.view === "formations" ? "󰁍" : root.view === "apps" ? "󰓅" : "󰙴"
+              color: root.fg
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.display
+              width: Style.font.display * 1.2
+              horizontalAlignment: Text.AlignHCenter
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            // The icon, name and "1 / 7" all switch between the sliders and the list.
+            MouseArea {
+              id: heroHit
+              enabled: root.live
+              hoverEnabled: true
+              cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+              anchors.left: parent.left
+              anchors.right: heroLabels.right
+              anchors.top: parent.top
+              anchors.bottom: parent.bottom
+              onClicked: root.view = root.view === "main" ? "formations" : "main"
+            }
+
+            Column {
+              id: heroLabels
+              anchors.left: heroIcon.right
+              anchors.leftMargin: Style.space(14)
+              anchors.right: navButtons.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(2)
+
+              Row {
+                width: parent.width
+                spacing: Style.space(6)
+                Text {
+                  id: heroName
+                  text: root.view === "apps" ? strings.t("Auto performance") : root.live ? root.prettyName(root.status.current) : "Omasim"
+                  textFormat: Text.PlainText
+                  color: root.fg
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.title
+                  font.bold: true
+                  font.underline: heroHit.containsMouse
+                  elide: Text.ElideRight
+                  width: Math.min(implicitWidth, parent.width - heroChevron.width - parent.spacing)
+                }
+                Text {
+                  id: heroChevron
+                  visible: root.live
+                  text: root.view !== "main" ? "󰅃" : "󰅀"
+                  textFormat: Text.PlainText
+                  color: root.dim
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.body
+                  anchors.verticalCenter: heroName.verticalCenter
+                }
+              }
+              Row {
+                id: subtitleRow
+                width: parent.width
+                clip: true
+                property string head: root.subtitle()
+                property string fullTimer: root.timerText()
+                property string tail: root.subtitleTail()
+                // The parts share the width: the countdown shortens first, then the head
+                // and the tail cut off with an ellipsis, so nothing runs under the buttons.
+                readonly property string headText: head + (fullTimer || tail ? " · " : "")
+                readonly property string tailText: (fullTimer ? " · " : "") + tail
+                readonly property bool roomy: allMetrics.advanceWidth <= width
+                property string timer: roomy ? fullTimer : root.shortTimer(fullTimer)
+                readonly property real timerWidth: timer ? timerMetrics.advanceWidth : 0
+                TextMetrics {
+                  id: allMetrics
+                  text: subtitleRow.headText + subtitleRow.fullTimer + (subtitleRow.tail ? subtitleRow.tailText : "")
+                  font: subtitleHead.font
+                }
+                TextMetrics {
+                  id: timerMetrics
+                  text: subtitleRow.timer
+                  font: subtitleHead.font
+                }
+                Text {
+                  id: subtitleHead
+                  text: subtitleRow.headText
+                  textFormat: Text.PlainText
+                  color: root.dim
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  font.letterSpacing: 1.2
+                  elide: Text.ElideRight
+                  width: Math.max(0, Math.min(implicitWidth, subtitleRow.width - subtitleRow.timerWidth))
+                }
+                Text {
+                  id: timerLabel
+                  visible: subtitleRow.timer !== ""
+                  text: subtitleRow.timer
+                  textFormat: Text.PlainText
+                  color: timerMouse.containsMouse || root.status.held ? root.fg : root.dim
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  font.letterSpacing: 1.2
+                  font.underline: timerMouse.containsMouse
+                  MouseArea {
+                    id: timerMouse
+                    anchors.fill: parent
+                    anchors.margins: -4
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      // Show it straight away; the next refresh confirms it.
+                      root.status = Object.assign({}, root.status, { held: !root.status.held })
+                      root.run(["hold", "toggle"])
+                    }
+                  }
+                }
+                Text {
+                  visible: subtitleRow.tail !== ""
+                  text: subtitleRow.tailText
+                  elide: Text.ElideRight
+                  width: Math.max(0, Math.min(implicitWidth, subtitleRow.width - subtitleRow.timerWidth - subtitleHead.width))
+                  textFormat: Text.PlainText
+                  color: root.dim
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  font.letterSpacing: 1.2
+                }
+              }
+              Text {
+                visible: root.errorMessage !== ""
+                width: parent.width
+                text: "󰀦 " + root.errorMessage
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                color: Commons.Color.urgent
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.caption
+                MouseArea { anchors.fill: parent; onClicked: root.errorMessage = "" }
+              }
+            }
+
+            // A 2x2 grid: previous and next above, auto performance and performance mode
+            // below them. When performance mode hides the arrows their cells keep their
+            // space, so the buttons under them never move.
+            Grid {
+              id: navButtons
+              visible: root.live
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              columns: 2
+              columnSpacing: Style.space(4)
+              rowSpacing: 0
+              readonly property bool arrows: root.view !== "apps" && !root.performance && root.status.count > 1
+              PanelActionButton {
+                iconText: "󰒮"
+                tooltipText: strings.t("Previous formation")
+                foreground: root.dim
+                hoverColor: root.fg
+                opacity: navButtons.arrows ? 1 : 0
+                enabled: navButtons.arrows
+                onClicked: root.run(["prev"])
+              }
+              PanelActionButton {
+                iconText: "󰒭"
+                tooltipText: strings.t("Next formation")
+                foreground: root.dim
+                hoverColor: root.fg
+                opacity: navButtons.arrows ? 1 : 0
+                enabled: navButtons.arrows
+                onClicked: root.run(["next"])
+              }
+              // Which apps turn performance mode on by themselves.
+              PanelActionButton {
+                iconText: "󰁨"
+                tooltipText: strings.t("Auto performance mode: the apps and the low battery that turn it on")
+                foreground: root.view === "apps" || root.status.performance_auto ? Commons.Color.accent : root.dim
+                hoverColor: root.view === "apps" ? Commons.Color.accent : root.fg
+                onClicked: root.view = root.view === "apps" ? "main" : "apps"
+              }
+              // Performance mode: a lighter (or frozen) wallpaper while gaming.
+              PanelActionButton {
+                iconText: "󰓅"
+                tooltipText: (root.performance ? strings.t("Leave performance mode: back to the full wallpaper") : strings.t("Performance mode: a lighter or frozen wallpaper, to stay out of a game's way"))
+                  + (root.status.battery !== null && root.status.battery !== undefined ? "\nShift-click: " + (root.performance ? "and never on low battery" : "and always on low battery") : "")
+                foreground: root.performance ? Commons.Color.accent : root.dim
+                hoverColor: root.performance ? Commons.Color.accent : root.fg
+                onClicked: root.run(["performance", "toggle"])
+                // Shift-click makes the choice stick for low battery too (--always). The
+                // button's own click carries no modifiers, so this reads them.
+                MouseArea {
+                  anchors.fill: parent
+                  acceptedButtons: Qt.LeftButton
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: function(mouse) {
+                    var to = root.performance ? "off" : "on"
+                    root.run((mouse.modifiers & Qt.ShiftModifier) ? ["performance", to, "--always"] : ["performance", to])
+                  }
+                }
+              }
+            }
+          }
+
+          // ---------- Not live yet: offer Omasim's own formations ----------
+          Column {
+            visible: root.available && !root.live
+            width: parent.width
+            spacing: Style.space(12)
+            PanelSeparator { foreground: root.fg }
+            Text {
+              width: parent.width
+              wrapMode: Text.Wrap
+              textFormat: Text.PlainText
+              text: strings.t("This theme has no live wallpaper yet. Start it with Omasim's own six formations (a wave grid, a magnetic field, a star tunnel and more), then import your own from the formations list.")
+              color: root.dim
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.body
+            }
+            Button {
+              anchors.right: parent.right
+              text: strings.t("Make this theme live")
+              iconText: "󰐊"
+              foreground: root.fg
+              fontFamily: root.bar.fontFamily
+              bordered: true
+              onClicked: root.run(["init"])
+            }
+          }
+
+          // ---------- Apps view: what turns performance mode on by itself ----------
+          Column {
+            visible: root.live && root.view === "apps"
+            width: parent.width
+            spacing: Style.space(8)
+
+            PanelSeparator { foreground: root.fg }
+
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(autoLabel.implicitHeight, autoSwitch.implicitHeight)
+              Column {
+                id: autoLabel
+                anchors.left: parent.left
+                anchors.right: autoSwitch.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                PanelSectionHeader {
+                  text: strings.t("Turn on automatically")
+                  foreground: root.fg
+                  fontFamily: root.bar.fontFamily
+                }
+                Text {
+                  width: parent.width
+                  wrapMode: Text.Wrap
+                  text: root.status.auto_performance
+                    ? strings.t("While a switched-on app below runs; off again once the apps that turned it on have closed")
+                    : strings.t("Off: performance mode only changes when you click the speedometer")
+                  color: root.dim
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
+              ToggleSwitch {
+                id: autoSwitch
+                checked: !!root.status.auto_performance
+                foreground: root.fg
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                onToggled: root.run(["set", "auto_performance", checked ? "false" : "true"])
+              }
+            }
+
+            // Low battery: on by itself at the level, off again on the charger.
+            Item {
+              visible: root.status.battery !== null && root.status.battery !== undefined
+              width: parent.width
+              implicitHeight: Math.max(batteryLabel.implicitHeight, batterySwitch.implicitHeight)
+              Column {
+                id: batteryLabel
+                anchors.left: parent.left
+                anchors.right: batterySwitch.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                PanelSectionHeader {
+                  text: strings.t("On low battery")
+                  foreground: root.fg
+                  fontFamily: root.bar.fontFamily
+                }
+                Text {
+                  width: parent.width
+                  wrapMode: Text.Wrap
+                  text: (root.status.low_battery
+                    ? strings.t("At %1% or less on battery; off again on the charger. Shift-click the speedometer to set this for good").arg(Math.round(root.status.low_battery_level || 20))
+                    : strings.t("Off: a low battery leaves the wallpaper as it is"))
+                    + " · " + (root.status.on_battery ? strings.t("now %1%") : strings.t("now %1%, charging")).arg(Math.round(root.status.battery || 0))
+                  color: root.dim
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
+              ToggleSwitch {
+                id: batterySwitch
+                checked: !!root.status.low_battery
+                foreground: root.fg
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                onToggled: root.run(["set", "low_battery", checked ? "false" : "true"])
+              }
+            }
+
+            // The battery level that turns it on; written once the slider is let go.
+            OmasimSlider {
+              visible: root.status.low_battery && root.status.battery !== null && root.status.battery !== undefined
+              bar: root.bar
+              label: strings.t("Level")
+              minimum: 5; maximum: 50; step: 1
+              typedMinimum: 1; typedMaximum: 99
+              value: root.status.low_battery_level || 20
+              format: function(v) { return Math.round(v) + "%" }
+              onReleased: function(v) { root.run(["set", "low_battery_level", String(Math.round(v))]) }
+            }
+
+            PanelSeparator { foreground: root.fg }
+
+            Repeater {
+              model: root.status.performance_apps || []
+              delegate: Item {
+                required property var modelData
+                width: column.width
+                implicitHeight: Math.max(appName.implicitHeight, appSwitch.implicitHeight)
+                opacity: root.status.auto_performance ? 1 : 0.5
+
+                Column {
+                  anchors.left: parent.left
+                  anchors.right: appRemove.left
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  Text {
+                    id: appName
+                    text: modelData.name
+                    textFormat: Text.PlainText
+                    color: modelData.on ? root.fg : root.dim
+                    font.family: root.bar.fontFamily
+                    font.pixelSize: Style.font.body
+                    elide: Text.ElideRight
+                    width: parent.width
+                  }
+                  Text {
+                    visible: !!modelData.running
+                    text: modelData.on ? "● " + strings.t("Running") : strings.t("Running, ignored")
+                    textFormat: Text.PlainText
+                    color: modelData.on ? Commons.Color.accent : root.dim
+                    font.family: root.bar.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+                }
+                PanelActionButton {
+                  id: appRemove
+                  readonly property bool armed: root.armedDelete === "app:" + modelData.name
+                  anchors.right: appSwitch.left
+                  anchors.rightMargin: Style.space(6)
+                  anchors.verticalCenter: parent.verticalCenter
+                  iconText: armed ? "󰗨" : "󰆴"
+                  tooltipText: armed ? strings.t("Click again to remove %1").arg(modelData.name) : strings.t("Remove from the list")
+                  foreground: armed ? Commons.Color.urgent : root.dim
+                  hoverColor: armed ? Commons.Color.urgent : root.fg
+                  onClicked: {
+                    if (armed) {
+                      root.armedDelete = ""
+                      root.run(["app", "remove", modelData.name])
+                    } else {
+                      root.armedDelete = "app:" + modelData.name
+                      disarmTimer.restart()
+                    }
+                  }
+                }
+                ToggleSwitch {
+                  id: appSwitch
+                  checked: !!modelData.on
+                  foreground: root.fg
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  onToggled: root.run(["app", checked ? "disable" : "enable", modelData.name])
+                }
+              }
+            }
+
+            // Add a program: its name as it runs (what `ps` or the window's app shows).
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(addBox.height, addButton.implicitHeight)
+              Rectangle {
+                id: addBox
+                anchors.left: parent.left
+                anchors.right: addButton.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                height: addField.implicitHeight + Style.space(12)
+                radius: Math.min(4, Style.cornerRadius)
+                color: addField.activeFocus ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.08) : "transparent"
+                border.width: 1
+                border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, addField.activeFocus ? 0.5 : 0.25)
+                TextInput {
+                  id: addField
+                  anchors.fill: parent
+                  anchors.leftMargin: Style.space(8)
+                  anchors.rightMargin: Style.space(8)
+                  verticalAlignment: TextInput.AlignVCenter
+                  color: root.fg
+                  selectionColor: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.3)
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.body
+                  clip: true
+                  selectByMouse: true
+                  function add() {
+                    var n = text.trim()
+                    if (n.length) { root.run(["app", "add"].concat(n.split(/\s+/))); text = "" }
+                  }
+                  onAccepted: add()
+                  Keys.onEscapePressed: function(event) { text = ""; focus = false; event.accepted = true }
+                  Keys.onLeftPressed: function(event) { cursorPosition = Math.max(0, cursorPosition - 1); event.accepted = true }
+                  Keys.onRightPressed: function(event) { cursorPosition = Math.min(length, cursorPosition + 1); event.accepted = true }
+                  Text {
+                    visible: !addField.text && !addField.activeFocus
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: strings.t("Program name, e.g. lutris")
+                    color: root.dim
+                    font: addField.font
+                  }
+                }
+              }
+              Button {
+                id: addButton
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: strings.t("Add")
+                iconText: "󰐕"
+                foreground: root.fg
+                fontFamily: root.bar.fontFamily
+                bordered: true
+                onClicked: addField.add()
+              }
+            }
+          }
+
+          // ---------- Formations view: which ones rotate, in what order; import ----------
+          Column {
+            visible: root.live && root.view === "formations"
+            width: parent.width
+            spacing: Style.space(8)
+
+            PanelSeparator { visible: root.available && !!root.status.theme; foreground: root.fg }
+
+            // Several monitors: one simulation on all of them, or one each with a
+            // formation of its own.
+            Item {
+              visible: root.manyScreens
+              width: parent.width
+              implicitHeight: Math.max(screensLabel.implicitHeight, screensSwitch.implicitHeight)
+              Column {
+                id: screensLabel
+                anchors.left: parent.left
+                anchors.right: screensSwitch.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                Text {
+                  text: strings.t("Same on every screen")
+                  textFormat: Text.PlainText
+                  color: root.fg
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.body
+                }
+                Text {
+                  width: parent.width
+                  wrapMode: Text.Wrap
+                  text: root.independent ? strings.t("Each screen runs its own; pick a screen below to give it a formation") : strings.t("One simulation, shown on all %1 screens").arg(root.screenList.length)
+                  textFormat: Text.PlainText
+                  color: root.dim
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
+              ToggleSwitch {
+                id: screensSwitch
+                checked: !root.independent
+                foreground: root.fg
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                onToggled: { root.screenTarget = ""; root.run(["screens", checked ? "independent" : "mirror"]) }
+              }
+            }
+            Flow {
+              visible: root.manyScreens && root.independent
+              width: parent.width
+              spacing: Style.space(6)
+              Button {
+                text: strings.t("Rotation")
+                foreground: root.screenTarget === "" ? Commons.Color.accent : root.dim
+                fontFamily: root.bar.fontFamily
+                bordered: root.screenTarget === ""
+                onClicked: root.screenTarget = ""
+              }
+              Repeater {
+                model: root.independent ? root.screenList : []
+                delegate: Button {
+                  required property var modelData
+                  text: modelData.name + (modelData.own ? " · " + strings.t("own") : "")
+                  foreground: root.screenTarget === modelData.name ? Commons.Color.accent : root.dim
+                  fontFamily: root.bar.fontFamily
+                  bordered: root.screenTarget === modelData.name
+                  onClicked: root.screenTarget = modelData.name
+                }
+              }
+              Button {
+                visible: root.screenTarget !== "" && !!(root.screenShows(root.screenTarget) || {}).own
+                text: strings.t("Back to the rotation")
+                iconText: "󰑐"
+                foreground: root.fg
+                fontFamily: root.bar.fontFamily
+                onClicked: root.run(["screen", root.screenTarget, "follow"])
+              }
+            }
+
+            PanelSectionHeader {
+              visible: root.available && !!root.status.theme
+              text: root.screenTarget !== "" ? strings.t("Formations · click one to show it on %1").arg(root.screenTarget) : strings.t("Formations · click a name to show it")
+              foreground: root.fg
+              fontFamily: root.bar.fontFamily
+            }
+
+            Repeater {
+              model: root.available ? (root.status.formations || []) : []
+              delegate: Item {
+                required property var modelData
+                required property int index
+                width: column.width
+                implicitHeight: Math.max(nameColumn.implicitHeight, rowSwitch.implicitHeight)
+
+                Column {
+                  id: nameColumn
+                  anchors.left: parent.left
+                  anchors.right: orderButtons.left
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  Text {
+                    // With a screen picked, the dot marks what that screen shows.
+                    readonly property bool shown: root.screenTarget !== "" ? (root.screenShows(root.screenTarget) || {}).formation === modelData.name : !!modelData.current
+                    text: (shown ? "● " : "") + root.prettyName(modelData.name)
+                    textFormat: Text.PlainText
+                    color: modelData.enabled && modelData.supported ? root.fg : root.dim
+                    font.family: root.bar.fontFamily
+                    font.pixelSize: Style.font.body
+                    font.bold: shown
+                    elide: Text.ElideRight
+                    width: parent.width
+                    MouseArea {
+                      anchors.fill: parent
+                      enabled: modelData.supported && !parent.shown && (root.screenTarget !== "" || modelData.enabled)
+                      cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                      onClicked: root.screenTarget !== "" ? root.run(["screen", root.screenTarget, modelData.name]) : root.run(["goto", modelData.name])
+                    }
+                  }
+                  Text {
+                    visible: !modelData.supported
+                    text: strings.t("Can't be drawn: %1").arg(modelData.reason || "")
+                    textFormat: Text.PlainText
+                    color: root.dim
+                    font.family: root.bar.fontFamily
+                    font.pixelSize: Style.font.caption
+                    wrapMode: Text.Wrap
+                    width: parent.width
+                  }
+                }
+                // Rotation order: one place earlier or later, and delete (click twice:
+                // the first click arms it for three seconds).
+                Row {
+                  id: orderButtons
+                  anchors.right: rowSwitch.left
+                  anchors.rightMargin: Style.space(6)
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(2)
+                  PanelActionButton {
+                    iconText: "󰁝"
+                    tooltipText: strings.t("Earlier in the rotation")
+                    foreground: root.fg
+                    hoverColor: root.fg
+                    opacity: index > 0 ? 1 : 0.3
+                    onClicked: if (index > 0) root.run(["move", modelData.name, "up"])
+                  }
+                  PanelActionButton {
+                    iconText: "󰁅"
+                    tooltipText: strings.t("Later in the rotation")
+                    foreground: root.fg
+                    hoverColor: root.fg
+                    opacity: index < (root.status.formations || []).length - 1 ? 1 : 0.3
+                    onClicked: if (index < (root.status.formations || []).length - 1) root.run(["move", modelData.name, "down"])
+                  }
+                  PanelActionButton {
+                    readonly property bool armed: root.armedDelete === modelData.name
+                    iconText: armed ? "󰗨" : "󰆴"
+                    tooltipText: armed ? strings.t("Click again to delete %1 (it goes to the trash)").arg(root.prettyName(modelData.name)) : strings.t("Delete this formation")
+                    foreground: armed ? Commons.Color.urgent : root.dim
+                    hoverColor: armed ? Commons.Color.urgent : root.fg
+                    opacity: (root.status.formations || []).length > 1 ? 1 : 0.3
+                    onClicked: {
+                      if ((root.status.formations || []).length <= 1) return
+                      if (armed) {
+                        root.armedDelete = ""
+                        root.run(["delete", modelData.name])
+                      } else {
+                        root.armedDelete = modelData.name
+                        disarmTimer.restart()
+                      }
+                    }
+                  }
+                }
+                ToggleSwitch {
+                  id: rowSwitch
+                  interactive: !!modelData.supported
+                  opacity: modelData.supported ? 1 : 0.3
+                  checked: !!modelData.enabled
+                  foreground: root.fg
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  onToggled: root.run([checked ? "disable" : "enable", modelData.name])
+                }
+              }
+            }
+
+            Item {
+              visible: root.available && !!root.status.theme
+              width: parent.width
+              implicitHeight: importButton.implicitHeight + (importNote.visible ? importNote.implicitHeight + Style.space(4) : 0)
+              Text {
+                id: importNote
+                visible: root.importMessage !== ""
+                text: root.importMessage
+                textFormat: Text.PlainText
+                color: root.importFailed ? Commons.Color.urgent : root.dim
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.Wrap
+                anchors.left: parent.left
+                anchors.right: importButton.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: importButton.verticalCenter
+              }
+              Button {
+                id: importButton
+                anchors.right: parent.right
+                text: importProc.running ? strings.t("Importing…") : strings.t("Import from clipboard")
+                iconText: "󰆒"
+                foreground: root.fg
+                fontFamily: root.bar.fontFamily
+                bordered: true
+                tooltipText: strings.t("Copy a .formation.js file or formation code, then click here")
+                onClicked: if (!importProc.running) { root.importMessage = ""; importProc.running = true }
+              }
+            }
+          }
+
+          // ---------- Main view: the settings ----------
+          // One list. In performance mode the settings it changes (frame rate, particles)
+          // show and edit its values, in the accent colour, and its own (keep it moving,
+          // resolution) appear with them.
+          Column {
+            id: settingsColumn
+            visible: root.live && root.view === "main"
+            width: parent.width
+            spacing: Style.space(8)
+            readonly property bool lightened: root.performance && !!root.status.performance_motion
+  
+          // ---------- Performance mode: moving or frozen ----------
+          PanelSeparator { visible: root.performance; foreground: root.fg }
+          Item {
+            visible: root.performance
+            width: parent.width
+            implicitHeight: Math.max(motionLabel.implicitHeight, motionSwitch.implicitHeight)
+            Column {
+              id: motionLabel
+              anchors.left: parent.left
+              anchors.right: motionSwitch.left
+              anchors.verticalCenter: parent.verticalCenter
+              PanelSectionHeader {
+                text: strings.t("Keep it moving")
+                foreground: Commons.Color.accent
+                fontFamily: root.bar.fontFamily
+              }
+            }
+            ToggleSwitch {
+              id: motionSwitch
+              checked: !!root.status.performance_motion
+              foreground: root.fg
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              onToggled: root.run(["set", "performance_motion", checked ? "false" : "true"])
+            }
+          }
+
+          // ---------- Motion ----------
+          PanelSeparator { visible: root.live; foreground: root.fg }
+
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            label: strings.t("Speed")
+            minimum: 0; maximum: 3; step: 0.05
+            value: root.opts.speed !== undefined ? root.opts.speed : 1
+            typedMaximum: 5
+            format: function(v) { return v <= 0.001 ? strings.t("FROZEN") : "×" + Number(v).toFixed(2) }
+            parse: function(t) { return /froz|stop/i.test(t) ? 0 : root.number(t) }
+            onMoved: function(v) { root.send("speed", v.toFixed(2)) }
+            onReleased: function(v) { root.send("speed", v.toFixed(2)) }
+          }
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            label: strings.t("Orbit")
+            minimum: 0; maximum: 10; step: 0.1
+            value: root.opts.orbit >= 0 ? root.opts.orbit : 2
+            typedMaximum: 30
+            format: function(v) { return v <= 0.001 ? strings.t("STILL") : Number(v).toFixed(1) }
+            parse: function(t) { return /still|off/i.test(t) ? 0 : root.number(t) }
+            onMoved: function(v) { root.send("orbit", v.toFixed(1)) }
+            onReleased: function(v) { root.send("orbit", v.toFixed(1)) }
+          }
+
+          // ---------- Framing ----------
+          PanelSeparator { visible: root.live; foreground: root.fg }
+
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            label: strings.t("Distance")
+            minimum: 20; maximum: 400; step: 5
+            typedMinimum: 5; typedMaximum: 2000
+            value: root.opts.distance > 0 ? root.opts.distance : 100
+            format: function(v) { return Math.round(v) }
+            onMoved: function(v) { root.send("distance", Math.round(v)) }
+            onReleased: function(v) { root.send("distance", Math.round(v)) }
+          }
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            label: strings.t("Height")
+            minimum: -150; maximum: 150; step: 5
+            typedMinimum: -2000; typedMaximum: 2000
+            value: root.opts.height || 0
+            format: function(v) { return Math.round(v) }
+            onMoved: function(v) { root.send("height", Math.round(v)) }
+            onReleased: function(v) { root.send("height", Math.round(v)) }
+          }
+
+          // ---------- Light ----------
+          PanelSeparator { visible: root.live; foreground: root.fg }
+
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            label: strings.t("Brightness")
+            minimum: 0.05; maximum: 2; step: 0.05
+            value: root.opts.brightness !== undefined ? root.opts.brightness : 1
+            format: function(v) { return Math.round(v * 100) + "%" }
+            // Typed as a percentage ("80" or "80%"); 2 or less reads as a gain.
+            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 2 ? n / 100 : n }
+            onMoved: function(v) { root.send("brightness", v.toFixed(2)) }
+            onReleased: function(v) { root.send("brightness", v.toFixed(2)) }
+          }
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            label: strings.t("Soften highlights")
+            minimum: 0; maximum: 2; step: 0.05
+            value: root.opts.highlights || 0
+            typedMaximum: 4
+            format: function(v) { return v <= 0.001 ? strings.t("OFF") : Number(v).toFixed(2) }
+            parse: function(t) { return /off/i.test(t) ? 0 : root.number(t) }
+            onMoved: function(v) { root.send("highlights", v.toFixed(2)) }
+            onReleased: function(v) { root.send("highlights", v.toFixed(2)) }
+          }
+          // How much of the wallpaper is hidden behind windows, so see-through terminals
+          // stay readable over moving particles (0: as the glass leaves them, 100%: solid).
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            label: strings.t("Window opacity")
+            minimum: 0; maximum: 1; step: 0.05
+            value: root.status.window_shade !== undefined ? root.status.window_shade : 0.5
+            format: function(v) { return v <= 0.001 ? strings.t("GLASS") : v >= 0.999 ? strings.t("SOLID") : "+" + Math.round(v * 100) + "%" }
+            parse: function(t) { if (/glass|off/i.test(t)) return 0; if (/solid/i.test(t)) return 1; var n = root.number(t); return /%/.test(t) || n > 1 ? n / 100 : n }
+            onMoved: function(v) { root.send("window_shade", v.toFixed(2)) }
+            onReleased: function(v) { root.send("window_shade", v.toFixed(2)) }
+          }
+
+          // Discs or squares.
+          Item {
+            visible: root.live
+            width: parent.width
+            implicitHeight: Math.max(shapeLabel.implicitHeight, shapeSwitch.implicitHeight)
+            PanelSectionHeader {
+              id: shapeLabel
+              text: strings.t("Square particles")
+              foreground: root.fg
+              fontFamily: root.bar.fontFamily
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+            }
+            ToggleSwitch {
+              id: shapeSwitch
+              checked: root.status.particle_shape === "square"
+              foreground: root.fg
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              onToggled: root.run(["set", "particle_shape", checked ? "circle" : "square"])
+            }
+          }
+
+          Item {
+            visible: root.live
+            width: parent.width
+            implicitHeight: Math.max(followLabel.implicitHeight, followSwitch.implicitHeight)
+            Column {
+              id: followLabel
+              anchors.left: parent.left
+              anchors.right: followSwitch.left
+              anchors.verticalCenter: parent.verticalCenter
+              PanelSectionHeader {
+                text: strings.t("Dim with screen brightness")
+                foreground: root.fg
+                fontFamily: root.bar.fontFamily
+              }
+            }
+            ToggleSwitch {
+              id: followSwitch
+              checked: !!root.status.follow_brightness
+              foreground: root.fg
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              onToggled: root.run(["set", "follow_brightness", checked ? "false" : "true"])
+            }
+          }
+
+          Item {
+            visible: root.live
+            width: parent.width
+            implicitHeight: Math.max(colorsLabel.implicitHeight, colorsSwitch.implicitHeight)
+            Column {
+              id: colorsLabel
+              anchors.left: parent.left
+              anchors.right: colorsSwitch.left
+              anchors.verticalCenter: parent.verticalCenter
+              PanelSectionHeader {
+                text: strings.t("Match window colours")
+                foreground: root.fg
+                fontFamily: root.bar.fontFamily
+              }
+            }
+            ToggleSwitch {
+              id: colorsSwitch
+              checked: !!root.status.follow_colors
+              foreground: root.fg
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              onToggled: root.run(["set", "follow_colors", checked ? "false" : "true"])
+            }
+          }
+
+          // ---------- Performance ----------
+          PanelSeparator { visible: root.live; foreground: root.fg }
+
+          // How much of each formation is drawn: fewer particles, less GPU work. In
+          // performance mode, its own (smaller) share instead.
+          OmasimSlider {
+            visible: root.live && settingsColumn.lightened
+            highlighted: true
+            bar: root.bar
+            label: strings.t("Particles")
+            minimum: 0.05; maximum: 1; step: 0.05
+            typedMinimum: 0.02
+            value: root.status.performance_particles || 0.25
+            format: function(v) { return Math.round(v * 100) + "%" }
+            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 1 ? n / 100 : n }
+            onMoved: function(v) { root.send("performance_particles", v.toFixed(2)) }
+            onReleased: function(v) { root.send("performance_particles", v.toFixed(2)) }
+          }
+          OmasimSlider {
+            visible: root.live && settingsColumn.lightened
+            highlighted: true
+            bar: root.bar
+            label: strings.t("Resolution")
+            minimum: 0.25; maximum: 1; step: 0.05
+            value: root.status.performance_scale || 0.5
+            format: function(v) { return Math.round(v * 100) + "%" }
+            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 1 ? n / 100 : n }
+            onMoved: function(v) { root.send("performance_scale", v.toFixed(2)) }
+            onReleased: function(v) { root.send("performance_scale", v.toFixed(2)) }
+          }
+          OmasimSlider {
+            visible: root.live && !settingsColumn.lightened
+            bar: root.bar
+            label: strings.t("Particles")
+            minimum: 0.5; maximum: 1; step: 0.05
+            value: root.status.particles || 0.75
+            format: function(v) { return Math.round(v * 100) + "%" }
+            parse: function(t) { var n = root.number(t); return isNaN(n) ? NaN : (n > 1 ? n / 100 : n) }
+            onMoved: function(v) { root.send("particles", v.toFixed(2)) }
+            onReleased: function(v) { root.send("particles", v.toFixed(2)) }
+          }
+
+          OmasimSlider {
+            visible: root.live && settingsColumn.lightened
+            highlighted: true
+            bar: root.bar
+            label: strings.t("Frame rate")
+            minimum: 5; maximum: 30; step: 1
+            typedMinimum: 1; typedMaximum: 60
+            value: root.status.performance_fps || 15
+            format: function(v) { return strings.t("%1 FPS").arg(Math.round(v)) }
+            onMoved: function(v) { root.send("performance_fps", Math.round(v)) }
+            onReleased: function(v) { root.send("performance_fps", Math.round(v)) }
+          }
+
+          // Only rates that divide the display's refresh give evenly spaced frames, so the
+          // slider steps through those: 60 Hz gives 15, 20, 30 and 60. Below 15 the camera's
+          // motion visibly strobes, so it stops there.
+          OmasimSlider {
+            readonly property real refresh: root.refreshRate()
+            readonly property var rates: {
+              var out = []
+              for (var n = Math.floor(refresh / 15); n >= 1; n--) out.push(Math.round(refresh / n))
+              return out
+            }
+            function nearest(v) {
+              var best = 0
+              for (var i = 1; i < rates.length; i++) if (Math.abs(rates[i] - v) < Math.abs(rates[best] - v)) best = i
+              return best
+            }
+            visible: root.live && !settingsColumn.lightened
+            bar: root.bar
+            label: strings.t("Frame rate")
+            minimum: 0; maximum: rates.length - 1; step: 1
+            value: nearest(root.status.fps || 30)
+            format: function(v) { return strings.t("%1 FPS").arg(rates[Math.round(v)]) }
+            // A typed rate snaps to the nearest even one (25 becomes 20 or 30).
+            parse: function(t) { var n = root.number(t); return isNaN(n) ? NaN : nearest(n) }
+            onMoved: function(v) { root.send("fps", rates[Math.round(v)]) }
+            onReleased: function(v) { root.send("fps", rates[Math.round(v)]) }
+          }
+
+          // ---------- Save / reset ----------
+          Row {
+            visible: root.live
+            anchors.right: parent.right
+            spacing: Style.space(8)
+            Button {
+              visible: root.performance
+              text: strings.t("Leave")
+              iconText: "󰐊"
+              foreground: Commons.Color.accent
+              fontFamily: root.bar.fontFamily
+              bordered: true
+              tooltipText: strings.t("Leave performance mode: back to the full wallpaper")
+              onClicked: root.run(["performance", "off"])
+            }
+            Button {
+              text: strings.t("Reset")
+              iconText: "󰑓"
+              foreground: root.fg
+              fontFamily: root.bar.fontFamily
+              bordered: true
+              opacity: root.status.unsaved ? 1 : 0.4
+              tooltipText: strings.t("Drop this formation's unsaved changes")
+              onClicked: if (root.status.unsaved) root.run(["reset"])
+            }
+            Button {
+              text: strings.t("Save to theme")
+              iconText: "󰆓"
+              foreground: root.fg
+              fontFamily: root.bar.fontFamily
+              bordered: true
+              active: !!root.status.unsaved
+              opacity: root.status.unsaved ? 1 : 0.4
+              tooltipText: strings.t("Write these settings into the theme's live/omasim.toml")
+              onClicked: if (root.status.unsaved) root.run(["save"])
+            }
+          }
+          }
+        }
+      }
+    }
+  }
+}

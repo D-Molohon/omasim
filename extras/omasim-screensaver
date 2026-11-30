@@ -1,0 +1,13 @@
+#!/bin/bash
+# Starts Omasim's screensaver: the wallpaper's formation fades in over the windows and the
+# bar on every screen. Exits 1 when the wallpaper isn't live, so the caller can fall back
+# to the stock screensaver:
+#   omasim-screensaver || omarchy-launch-screensaver
+set -u
+command -v omasim >/dev/null || exit 1
+omasim status 2>/dev/null | jq -e '.active' >/dev/null || exit 1
+# The daemon draws the screensaver itself, from the simulation already on the wallpaper,
+# with a stand-in window carrying Omarchy's screensaver app id (how the idle service
+# tracks and dismisses it). This only asks it to start, and fails while locked.
+omasim screensaver >/dev/null 2>&1 || exit 1
+exit 0

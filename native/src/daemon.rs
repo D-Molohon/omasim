@@ -1,0 +1,2531 @@
+//! The daemon's state, independent of Wayland: the active theme and its exports, the
+//! rotation, omasim.toml plus the bar widget's unsaved adjustments, the pause policy, and
+//! the control socket's commands. The Wayland side (wl.rs) reads this every frame.
+
+use crate::config::{self, Config, ExportOptions};
+use crate::export::{self, Export};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+pub fn socket_path() -> PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    dir.join("omasim.sock")
+}
+
+/// The screensaver's fade, driven by frame time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Saver {
+    /// Fading in since `since`.
+    In { since: Instant },
+    /// Fading out from `from` opacity since `since`.
+    Out { since: Instant, from: f64 },
+}
+
+pub const FADE_IN: f64 = 2.5;
+/// Waking should be immediate: the screensaver and the wallpaper are the same simulation,
+/// so there's nothing to catch up, only the overlay to remove.
+pub const FADE_OUT: f64 = 0.2;
+/// Pointer movement only dismisses after this long (the pointer often drifts as the
+/// screensaver starts).
+pub const ARM_AFTER: f64 = 1.5;
+
+fn ease_in_out_sine(t: f64) -> f64 {
+    -(std::f64::consts::PI * t.clamp(0.0, 1.0)).cos() / 2.0 + 0.5
+}
+
+impl Saver {
+    /// Current overlay opacity, and whether the fade-out has finished.
+    pub fn opacity(&self, now: Instant) -> (f64, bool) {
+        match *self {
+            Saver::In { since } => (
+                ease_in_out_sine((now - since).as_secs_f64() / FADE_IN),
+                false,
+            ),
+            Saver::Out { since, from } => {
+                let t = (now - since).as_secs_f64() / (FADE_OUT * from.max(0.05));
+                (from * (1.0 - t.clamp(0.0, 1.0)), t >= 1.0)
+            }
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Cadence {
+    pub refresh: f64,
+    pub every: u32,
+}
+
+pub struct State {
+    state_dir: PathBuf,
+    theme_dir: PathBuf,
+    /// Where installed themes live (~/.config/omarchy/themes): saves and imports go there
+    /// as well as to the active copy.
+    pub themes_dir: PathBuf,
+    pub theme: String,
+    /// Exports the native renderer can draw, in rotation order (file names).
+    pub exports: Vec<String>,
+    /// Exports it can't, with the reason.
+    pub unsupported: Vec<(String, String)>,
+    /// Every formation file, supported or not, in rotation order (for the selector).
+    ordered: Vec<String>,
+    pub index: usize,
+    file_config: Config,
+    pub config: Config,
+    live_global: BTreeMap<String, f64>,
+    /// The particle share the current formation was loaded with.
+    loaded_share: f64,
+    /// Hyprland's blur, off while the wallpaper moves.
+    blur: crate::blur::Blur,
+    live_export: BTreeMap<String, BTreeMap<String, f64>>,
+    rotation_start: Instant,
+    /// The rotation is held: seconds of the countdown left for when it resumes.
+    held: Option<f64>,
+    /// ~/.config/omasim/config.toml: the global settings.
+    config_path: PathBuf,
+    owe_reason: String,
+    pub saver: Option<Saver>,
+    pub saver_started: Option<Instant>,
+    /// Bumped whenever the formation itself changes (export or const.* overrides).
+    pub export_gen: u64,
+    loaded: Option<Export>,
+    pub backlight: Option<f64>,
+    backlight_dev: Option<PathBuf>,
+    signature: String,
+    pending_reload: bool,
+    still: String,
+    children: Vec<std::process::Child>,
+    pub anim_ms: f64,
+    pub cadence: Cadence,
+    /// Performance mode: nothing drawn, the GPU renderer released, housekeeping at a minimum.
+    pub performance: bool,
+    /// What Omasim last sent to Hyprland and the shell: None while the theme's own colours
+    /// are untouched, Some(None) after restoring them, Some(Some(p)) for a palette.
+    colors_applied: Option<Option<crate::colors::Palette>>,
+    /// Palettes sampled from formations that have none in omasim.toml (None: no colour
+    /// worth using, keep the theme's).
+    sampled: HashMap<String, Option<crate::colors::Palette>>,
+    /// The palette read from the wallpaper as it runs, for the formation named, once it
+    /// has drifted from the colours applied.
+    live_palette: Option<(String, crate::colors::Palette)>,
+    /// A change seen once; it applies if the next reading agrees.
+    live_candidate: Option<crate::colors::Palette>,
+    last_probe: Instant,
+    loaded_at: Instant,
+    /// After a theme switch, Omarchy is still recolouring Hyprland and the shell itself.
+    colors_hold_until: Instant,
+    /// Some once frozen performance mode has put the formation's still up.
+    performance_still_path: Option<String>,
+    /// The `omasim palette` process working out a formation's colours ahead of time.
+    presampling: Option<(String, std::process::Child)>,
+    /// The `omasim still` process rendering a still for a formation that has none:
+    /// (formation, the PNG it writes, child).
+    stilling: Option<(String, PathBuf, std::process::Child)>,
+    /// Formations whose still couldn't be rendered (not retried until Omasim restarts).
+    no_still: std::collections::HashSet<String>,
+    /// The first screen's size in pixels, for generated stills.
+    pub screen: (u32, u32),
+    /// The monitors' names, in the Wayland side's order (set by it).
+    pub outputs: Vec<String>,
+    /// Formations given to particular screens (independent screens), compiled: file →
+    /// (generation, export).
+    pinned: HashMap<String, (u64, Export)>,
+    next_gen: u64,
+    /// The apps that turned performance mode on by themselves (None: off, or turned on
+    /// by hand, which auto mode leaves alone).
+    auto_started: Option<Vec<String>>,
+    /// Performance mode was turned off by hand while listed apps ran: it stays off until
+    /// they have all closed.
+    auto_held_off: bool,
+    /// Listed apps running at the last scan (switched on, and all of them), and when.
+    running_apps: Vec<String>,
+    running_listed: Vec<String>,
+    last_scan: Option<Instant>,
+    /// The battery (None without one), whether it's low, and whether that turned
+    /// performance mode on, or the user turned it off by hand while low.
+    battery: Option<crate::battery::Reading>,
+    battery_low: bool,
+    battery_started: bool,
+    battery_held_off: bool,
+}
+
+/// What the borders and the bar's accent should show.
+#[derive(Debug, PartialEq)]
+pub enum Wanted {
+    Theme,
+    Palette(crate::colors::Palette),
+    /// The formation has no palette yet: sample one from a frame.
+    Sample,
+}
+
+fn mtime(p: &Path) -> String {
+    std::fs::metadata(p)
+        .ok()
+        .and_then(|m| m.modified().ok().map(|t| (t, m.len())))
+        .map(|(t, len)| {
+            format!(
+                "{:?}/{}",
+                t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default(),
+                len
+            )
+        })
+        .unwrap_or_default()
+}
+
+fn pick_backlight() -> Option<PathBuf> {
+    // The same device the shell's brightness keys use, if omarchy-hw-display names one.
+    if let Ok(out) = std::process::Command::new("omarchy-hw-display").output() {
+        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let p = PathBuf::from("/sys/class/backlight").join(&name);
+        if out.status.success() && !name.is_empty() && p.join("brightness").exists() {
+            return Some(p);
+        }
+    }
+    let mut all: Vec<_> = std::fs::read_dir("/sys/class/backlight")
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    all.sort();
+    all.into_iter().next()
+}
+
+/// ~/.config/omasim/config.toml, or under $XDG_CONFIG_HOME.
+fn global_config_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_default();
+    base.join("omasim/config.toml")
+}
+
+fn read_num(p: &Path) -> Option<f64> {
+    std::fs::read_to_string(p).ok()?.trim().parse().ok()
+}
+
+impl State {
+    pub fn new(state_dir: PathBuf) -> State {
+        let theme_dir = state_dir.join("theme");
+        let mut s = State {
+            state_dir,
+            theme_dir,
+            themes_dir: std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".config/omarchy/themes"))
+                .unwrap_or_default(),
+            theme: String::new(),
+            exports: vec![],
+            unsupported: vec![],
+            ordered: vec![],
+            index: 0,
+            file_config: Config::default(),
+            config: Config::default(),
+            live_global: BTreeMap::new(),
+            loaded_share: 0.0,
+            blur: Default::default(),
+            live_export: BTreeMap::new(),
+            rotation_start: Instant::now(),
+            held: None,
+            config_path: if cfg!(test) {
+                PathBuf::new()
+            } else {
+                global_config_path()
+            },
+            owe_reason: String::new(),
+            saver: None,
+            saver_started: None,
+            export_gen: 0,
+            loaded: None,
+            backlight: None,
+            backlight_dev: pick_backlight(),
+            signature: String::new(),
+            pending_reload: false,
+            still: String::new(),
+            children: vec![],
+            anim_ms: 0.0,
+            cadence: Cadence::default(),
+            performance: false,
+            colors_applied: None,
+            sampled: HashMap::new(),
+            live_palette: None,
+            live_candidate: None,
+            last_probe: Instant::now(),
+            loaded_at: Instant::now(),
+            colors_hold_until: Instant::now(),
+            performance_still_path: None,
+            presampling: None,
+            stilling: None,
+            no_still: Default::default(),
+            screen: (1920, 1200),
+            outputs: vec![],
+            pinned: HashMap::new(),
+            next_gen: 1 << 32,
+            auto_started: None,
+            auto_held_off: false,
+            running_apps: vec![],
+            running_listed: vec![],
+            last_scan: None,
+            battery: None,
+            battery_low: false,
+            battery_started: false,
+            battery_held_off: false,
+        };
+        if cfg!(test) {
+            // Tests never touch the real ~/.config.
+            s.config_path = s.state_dir.join("omasim-config.toml");
+        }
+        s.signature = s.compute_signature();
+        s.reload();
+        if s.config.hold {
+            s.held = Some(if s.config.hold_left >= 0.0 {
+                s.config.hold_left.min(s.config.interval as f64)
+            } else {
+                s.config.interval as f64
+            });
+        }
+        s.poll_backlight();
+        s
+    }
+
+    /// The theme's omasim.toml with config.toml over it.
+    fn read_config(&mut self) {
+        let mut warnings = vec![];
+        let theme = std::fs::read_to_string(self.live_dir().join("omasim.toml"))
+            .map(|t| Config::parse(&t, &mut warnings))
+            .unwrap_or_default();
+        let global = std::fs::read_to_string(&self.config_path).unwrap_or_default();
+        self.file_config = theme.with_global(&global, &mut warnings);
+        for w in warnings {
+            eprintln!("omasim: {}", w);
+        }
+        self.apply_overrides();
+    }
+
+    /// Writes config.toml atomically.
+    fn write_global(&mut self, edit: impl Fn(String) -> String) -> Result<(), String> {
+        let path = self.config_path.clone();
+        let text = edit(std::fs::read_to_string(&path).unwrap_or_default());
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("couldn't make {}: {}", dir.display(), e))?;
+        }
+        let tmp = path.with_extension("toml.omasim-tmp");
+        std::fs::write(&tmp, &text)
+            .and_then(|_| std::fs::rename(&tmp, &path))
+            .map_err(|e| format!("couldn't write {}: {}", path.display(), e))?;
+        self.read_config();
+        self.signature = self.compute_signature();
+        Ok(())
+    }
+
+    /// Holds the rotation on the current formation, or resumes the countdown where it
+    /// stopped. Kept in config.toml, so a hold survives restarts.
+    fn hold(&mut self, on: bool) -> Result<(), String> {
+        if on == self.held.is_some() {
+            return Ok(());
+        }
+        let interval = self.config.interval as f64;
+        if on {
+            let left = (interval - self.rotation_start.elapsed().as_secs_f64())
+                .clamp(0.0, interval)
+                .ceil();
+            self.held = Some(left);
+            self.write_global(|t| {
+                Config::update_text(
+                    &Config::update_text(&t, "", "hold", "true"),
+                    "",
+                    "hold_left",
+                    &format!("{}", left as i64),
+                )
+            })
+        } else {
+            let left = self.held.take().unwrap_or(interval).min(interval);
+            self.rotation_start = Instant::now()
+                .checked_sub(Duration::from_secs_f64(interval - left))
+                .unwrap_or_else(Instant::now);
+            self.write_global(|t| Config::update_text(&t, "", "hold", "false"))
+        }
+    }
+
+    /// A formation chosen by hand while held starts a fresh countdown for when it resumes.
+    fn rehold(&mut self) {
+        if self.held.is_some() {
+            let left = self.config.interval as f64;
+            self.held = Some(left);
+            let _ = self.write_global(|t| {
+                Config::update_text(&t, "", "hold_left", &format!("{}", left as i64))
+            });
+        }
+    }
+
+    fn live_dir(&self) -> PathBuf {
+        self.theme_dir.join("live")
+    }
+
+    pub fn active(&self) -> bool {
+        !self.exports.is_empty()
+    }
+
+    fn enabled(&self, file: &str) -> bool {
+        !self.config.disabled.contains(export::stem(&file))
+    }
+
+    /// Indices of the formations in the rotation.
+    fn rotation(&self) -> Vec<usize> {
+        (0..self.exports.len())
+            .filter(|&i| self.enabled(&self.exports[i]))
+            .collect()
+    }
+
+    /// A formation by file stem ("4-star-tunnel") or by name without its number
+    /// ("star-tunnel"), case-insensitively.
+    fn resolve(&self, name: &str) -> Option<String> {
+        let want = export::stem(&name).to_lowercase();
+        let bare = |f: &str| {
+            export::stem(&f)
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start_matches(['-', '_'])
+                .to_lowercase()
+        };
+        let all = self
+            .exports
+            .iter()
+            .chain(self.unsupported.iter().map(|(f, _)| f));
+        all.clone()
+            .find(|f| export::stem(&f).to_lowercase() == want)
+            .or_else(|| all.clone().find(|f| bare(f) == want))
+            .cloned()
+    }
+
+    pub fn current_name(&self) -> String {
+        self.exports
+            .get(self.index)
+            .map(|f| export::stem(&f).to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn current_options(&self) -> ExportOptions {
+        self.config.for_export(&self.current_name())
+    }
+
+    /// One simulation for every monitor (the default), or one each.
+    pub fn mirrored(&self) -> bool {
+        self.config.mirror
+    }
+
+    /// The formation file given to a screen of its own, if it has one that isn't simply
+    /// the rotation's current one (independent screens only).
+    fn pinned_file(&self, screen: &str) -> Option<String> {
+        if self.config.mirror || !self.active() {
+            return None;
+        }
+        let (_, name) = self
+            .config
+            .screen_formations
+            .iter()
+            .find(|(s, _)| s == screen)?;
+        let file = self.resolve(name).filter(|f| self.exports.contains(f))?;
+        (Some(&file) != self.exports.get(self.index)).then_some(file)
+    }
+
+    /// Compiles the formations given to particular screens (the Wayland side calls this
+    /// before drawing); the rotation's own is already loaded.
+    pub fn prepare_views(&mut self) {
+        let want: Vec<String> = self
+            .outputs
+            .clone()
+            .iter()
+            .filter_map(|o| self.pinned_file(o))
+            .collect();
+        self.pinned.retain(|f, _| want.contains(f));
+        for file in want {
+            if self.pinned.contains_key(&file) {
+                continue;
+            }
+            let stem = export::stem(&file).to_string();
+            let consts: HashMap<String, f64> =
+                self.config.for_export(&stem).consts.into_iter().collect();
+            let loaded = std::fs::read_to_string(self.live_dir().join(&file))
+                .map_err(|e| e.to_string())
+                .and_then(|h| export::load(&h, &consts).map_err(|e| e.0));
+            match loaded.map(|e| self.thinned(e)) {
+                Ok(e) => {
+                    self.next_gen += 1;
+                    self.pinned.insert(file, (self.next_gen, e));
+                }
+                Err(e) => eprintln!("omasim: {}: {}", file, e),
+            }
+        }
+    }
+
+    /// What a screen shows: its formation, that formation's settings, and a generation
+    /// that changes whenever the formation does (a new one flies the particles over).
+    pub fn view(&self, screen: &str) -> Option<(u64, &Export, ExportOptions)> {
+        if let Some(file) = self.pinned_file(screen)
+            && let Some((g, e)) = self.pinned.get(&file)
+        {
+            return Some((*g, e, self.config.for_export(export::stem(&file))));
+        }
+        Some((
+            self.export_gen,
+            self.loaded.as_ref()?,
+            self.current_options(),
+        ))
+    }
+
+    /// Gives a screen its own formation, or (None) puts it back on the rotation. Kept in
+    /// config.toml; it applies while screens are independent.
+    fn set_screen(&mut self, screen: &str, formation: Option<&str>) -> Result<(), String> {
+        let mut list = self.config.screen_formations.clone();
+        list.retain(|(s, _)| s != screen);
+        if let Some(f) = formation {
+            let file = self
+                .resolve(f)
+                .ok_or_else(|| format!("no formation called {}", f))?;
+            if !self.exports.contains(&file) {
+                return Err(format!("{} can't be drawn by omasim", f));
+            }
+            list.push((screen.to_string(), export::stem(&file).to_string()));
+        }
+        let value = format!("\"{}\"", config::format_screens(&list));
+        self.write_global(|t| Config::update_text(&t, "", "screen_formations", &value))
+    }
+
+    /// Each monitor for the panel: its name, what it shows, and whether that's its own.
+    fn screens(&self) -> Vec<Value> {
+        self.outputs
+            .iter()
+            .map(|o| {
+                let own = self.pinned_file(o);
+                let shown = own
+                    .clone()
+                    .map(|f| export::stem(&f).to_string())
+                    .unwrap_or_else(|| self.current_name());
+                json!({ "name": o, "formation": shown, "own": own.is_some() })
+            })
+            .collect()
+    }
+
+    /// The loaded formation, if the theme is live.
+    pub fn export(&self) -> Option<&Export> {
+        self.loaded.as_ref()
+    }
+
+    pub fn paused(&self) -> bool {
+        self.performance_still() || !self.owe_reason.is_empty()
+    }
+
+    /// Performance mode with the wallpaper frozen as a still (nothing drawn, GPU released).
+    /// Whether the wallpaper should read its colours after this frame: every 3 s while
+    /// colours follow it, once the formation has settled, unless it has colours of its
+    /// own in omasim.toml.
+    pub fn want_probe(&self) -> bool {
+        self.config.follow_colors
+            && self.config.live_colors
+            && self.active()
+            && !self.paused()
+            && self.saver.is_none()
+            && self.loaded.is_some()
+            && self.last_probe.elapsed() >= Duration::from_secs(3)
+            && self.loaded_at.elapsed() >= Duration::from_secs(4)
+            && !self
+                .config
+                .palettes
+                .get(&self.current_name())
+                .is_some_and(|p| p.palette().is_some())
+    }
+
+    /// The colours read from the running wallpaper. They apply only when they have moved
+    /// well away from the ones on screen (the accent's hue by 24° or more, or the
+    /// border's colours changing) in two readings in a row, 3 s apart, so a passing
+    /// flicker never recolours the desktop.
+    pub fn probed(&mut self, pixels: Option<Vec<u8>>) {
+        self.last_probe = Instant::now();
+        let Some(px) = pixels else { return };
+        let Some(p) = crate::colors::from_pixels(&px) else {
+            return;
+        };
+        let name = self.current_name();
+        let current = match self.wanted_colors() {
+            Wanted::Palette(c) => c,
+            _ => {
+                // Nothing worked out yet: this is as good as a presample.
+                self.sampled.insert(name, Some(p));
+                self.sync_colors();
+                return;
+            }
+        };
+        if !crate::colors::moved(&current, &p) {
+            self.live_candidate = None;
+            return;
+        }
+        match self.live_candidate.take() {
+            Some(c) if !crate::colors::moved(&c, &p) => {
+                self.live_palette = Some((name, p));
+                self.sync_colors();
+            }
+            _ => self.live_candidate = Some(p),
+        }
+    }
+
+    pub fn performance_still(&self) -> bool {
+        self.performance && !self.config.performance_motion
+    }
+
+    /// Performance mode with the wallpaper still moving: capped frame rate, fewer particles.
+    pub fn performance_lite(&self) -> bool {
+        self.performance && self.config.performance_motion
+    }
+
+    /// Light performance mode's reductions (frame rate, particles, resolution) apply to the
+    /// screensaver too: performance mode may be on for the battery, not a game.
+    fn lightened(&self) -> bool {
+        self.performance_lite()
+    }
+
+    /// The share of each formation's particles drawn: `particles`, or performance mode's
+    /// own share while it keeps the wallpaper moving (the screensaver included). Either
+    /// way the formation is loaded with that many particles, so every percentage is a
+    /// real count, spread over the whole shape.
+    pub fn particle_share(&self) -> f64 {
+        if self.performance_lite() {
+            self.config.performance_particles.clamp(0.02, 1.0)
+        } else {
+            self.config.particles.clamp(0.5, 1.0)
+        }
+    }
+
+    /// How much sparser than usual the particles are (1 normally), for drawing them larger
+    /// so a thinned formation still reads.
+    pub fn sparseness(&self) -> f64 {
+        (self.config.particles.clamp(0.5, 1.0) / self.particle_share()).max(1.0)
+    }
+
+    /// How much of the wallpaper is hidden behind windows (none under the screensaver,
+    /// which covers them).
+    pub fn window_shade(&self) -> f64 {
+        if self.saver.is_some() {
+            0.0
+        } else {
+            self.config.window_shade.clamp(0.0, 1.0)
+        }
+    }
+
+    /// The wallpaper is moving (the screensaver included): Hyprland's blur goes off.
+    pub fn sync_blur(&mut self) {
+        let moving = self.config.pause_blur && self.active() && !self.paused();
+        self.blur.sync(moving);
+    }
+
+    /// Hyprland reloaded its config: its blur and border colours are the config's again,
+    /// so both are applied afresh.
+    pub fn hyprland_reloaded(&mut self) {
+        self.blur.reloaded();
+        self.sync_blur();
+        if self.colors_applied.is_some() {
+            self.colors_applied = Some(None);
+            self.sync_colors();
+        }
+    }
+
+    /// Reloads the formations when the particle share has changed (performance mode on or
+    /// off, its share moved).
+    fn sync_share(&mut self) {
+        if (self.particle_share() - self.loaded_share).abs() > 1e-9 && self.loaded.is_some() {
+            self.reload_formations();
+        }
+    }
+
+    /// The share of the screen's resolution rendered.
+    pub fn render_scale(&self) -> f64 {
+        if self.lightened() {
+            self.config.performance_scale
+        } else {
+            1.0
+        }
+    }
+
+    /// The frame-rate cap in effect.
+    pub fn fps(&self) -> f64 {
+        if self.lightened() {
+            self.config.fps.min(self.config.performance_fps)
+        } else {
+            self.config.fps
+        }
+    }
+
+    pub fn wants_performance_still(&self) -> bool {
+        self.performance_still() && self.performance_still_path.is_none()
+    }
+
+    /// Frozen performance mode shows the formation's own still from the theme's backgrounds/
+    /// (the same one owe shows whenever Omasim isn't drawing), set afresh in case
+    /// something else changed the background meanwhile.
+    pub fn show_performance_still(&mut self) {
+        self.performance_still_path = Some(String::new());
+        self.still.clear();
+        self.sync_still();
+    }
+
+    /// Out of the frozen still: owe goes back to the formation's own still.
+    fn end_performance_still(&mut self) {
+        if !self.performance_still() && self.performance_still_path.take().is_some() {
+            self.still.clear();
+            self.sync_still();
+        }
+    }
+
+    fn pause_reason(&self) -> &str {
+        if self.performance_still() {
+            "performance"
+        } else {
+            &self.owe_reason
+        }
+    }
+
+    pub fn wanted_colors(&self) -> Wanted {
+        if !self.config.follow_colors || !self.active() || self.loaded.is_none() {
+            return Wanted::Theme;
+        }
+        let name = self.current_name();
+        if let Some(p) = self.config.palettes.get(&name).and_then(|p| p.palette()) {
+            return Wanted::Palette(p);
+        }
+        if let Some((n, p)) = &self.live_palette
+            && *n == name
+        {
+            return Wanted::Palette(p.clone());
+        }
+        match self.sampled.get(&name) {
+            Some(Some(p)) => Wanted::Palette(p.clone()),
+            Some(None) => Wanted::Theme,
+            None => Wanted::Sample,
+        }
+    }
+
+    /// Works out formations' palettes ahead of time, so their colours apply the moment
+    /// they come on screen: the current one first, then the rest of the rotation, one at a
+    /// time, each in a `omasim palette` process (its own GPU context: the wallpaper's frames
+    /// never wait on it). Called every housekeeping tick.
+    fn presample(&mut self) {
+        if let Some((name, child)) = self.presampling.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return,
+                Ok(Some(_)) => {
+                    let mut out = String::new();
+                    if let Some(mut so) = child.stdout.take() {
+                        use std::io::Read;
+                        let _ = so.read_to_string(&mut out);
+                    }
+                    let name = name.clone();
+                    self.presampling = None;
+                    let p = serde_json::from_str::<Value>(out.trim())
+                        .ok()
+                        .and_then(|v| {
+                            let border: Option<Vec<[u8; 3]>> = v
+                                .get("border")?
+                                .as_array()?
+                                .iter()
+                                .map(|c| crate::colors::parse_hex(c.as_str()?))
+                                .collect();
+                            Some(crate::colors::Palette {
+                                border: border?,
+                                accent: crate::colors::parse_hex(v.get("accent")?.as_str()?)?,
+                            })
+                        });
+                    self.sampled.insert(name, p);
+                    self.sync_colors();
+                }
+                Err(_) => self.presampling = None,
+            }
+        }
+        // Frozen performance mode (paused) starts no GPU work at all; light performance mode may.
+        if cfg!(test) || !self.config.follow_colors || self.paused() || !self.active() {
+            return;
+        }
+        // The current formation, the rotation in order, then the rest (a disabled one can
+        // still be shown from the panel).
+        let order: Vec<usize> = std::iter::once(self.index)
+            .chain(self.rotation())
+            .chain(0..self.exports.len())
+            .collect();
+        for i in order {
+            let Some(file) = self.exports.get(i).cloned() else {
+                continue;
+            };
+            let name = export::stem(&file).to_string();
+            if self.sampled.contains_key(&name)
+                || self
+                    .config
+                    .palettes
+                    .get(&name)
+                    .and_then(|p| p.palette())
+                    .is_some()
+            {
+                continue;
+            }
+            let o = self.config.for_export(&name);
+            let mut args: Vec<String> = vec![
+                "palette".into(),
+                self.live_dir().join(&file).to_string_lossy().into_owned(),
+            ];
+            for (k, v) in [
+                ("--distance", o.distance),
+                ("--height", o.height),
+                ("--speed", o.speed),
+                ("--brightness", o.brightness),
+                ("--highlights", o.highlights),
+            ] {
+                args.extend([k.to_string(), v.to_string()]);
+            }
+            for (k, v) in &o.consts {
+                args.extend(["--const".to_string(), format!("{}={}", k, v)]);
+            }
+            if self.config.square {
+                args.extend(["--shape".to_string(), "square".to_string()]);
+            }
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("omasim"));
+            match std::process::Command::new(exe)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(c) => self.presampling = Some((name, c)),
+                Err(_) => {
+                    self.sampled.insert(name, None);
+                }
+            }
+            return;
+        }
+    }
+
+    /// Sends Hyprland and the shell new colours when what they should show has changed.
+    /// Nothing happens while performance, during a theme switch, or while a palette is still
+    /// being sampled (the last colours stay until then).
+    pub fn sync_colors(&mut self) {
+        // Performance mode recolours too (the still or the lighter wallpaper is still that
+        // formation), from palettes already worked out.
+        if Instant::now() < self.colors_hold_until {
+            return;
+        }
+        let want = match self.wanted_colors() {
+            Wanted::Sample => return,
+            Wanted::Theme => None,
+            Wanted::Palette(p) => Some(p),
+        };
+        let unchanged = match (&self.colors_applied, &want) {
+            // The theme's colours were never touched: nothing to restore.
+            (None, None) => true,
+            (Some(a), w) => a == w,
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        if cfg!(test) {
+            // Tests never recolour the desktop they run on.
+            self.colors_applied = Some(want);
+            return;
+        }
+        if let Some(theme) = crate::colors::Theme::load(&self.theme_dir) {
+            theme.apply(want.as_ref());
+            self.colors_applied = Some(want);
+        }
+    }
+
+    pub fn gain(&self) -> f64 {
+        self.current_options().brightness * self.config.backlight_scale(self.backlight)
+    }
+
+    fn compute_signature(&self) -> String {
+        let name = std::fs::read_to_string(self.state_dir.join("theme.name")).unwrap_or_default();
+        format!(
+            "{}|{}|{}|{}|{}",
+            name.trim(),
+            mtime(&self.theme_dir),
+            mtime(&self.live_dir()),
+            mtime(&self.live_dir().join("omasim.toml")),
+            mtime(&self.config_path)
+        )
+    }
+
+    /// A formation with `particle_share` of its particles.
+    fn thinned(&self, mut e: export::Export) -> export::Export {
+        e.count = ((e.count as f64 * self.particle_share()).round() as u32).max(1);
+        e
+    }
+
+    fn load_current(&mut self) {
+        self.loaded = None;
+        self.live_palette = None;
+        self.live_candidate = None;
+        let Some(file) = self.exports.get(self.index) else {
+            return;
+        };
+        let path = self.live_dir().join(file);
+        let consts: HashMap<String, f64> = self.current_options().consts.into_iter().collect();
+        self.loaded_share = self.particle_share();
+        match std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|h| export::load(&h, &consts).map_err(|e| e.0))
+        {
+            Ok(e) => self.loaded = Some(self.thinned(e)),
+            Err(e) => eprintln!("omasim: {}: {}", file, e),
+        }
+        self.export_gen += 1;
+        self.anim_ms = 0.0;
+        self.loaded_at = Instant::now();
+        self.sync_still();
+        self.sync_colors();
+    }
+
+    /// Points owe at the still matching the formation (backgrounds/<same name>.*), so what
+    /// shows whenever Omasim isn't drawing is the formation you were watching.
+    fn sync_still(&mut self) {
+        let base = self.current_name();
+        if base.is_empty() {
+            return;
+        }
+        let Some(path) = still_in(&self.theme_dir.join("backgrounds"), &base) else {
+            return;
+        };
+        let path = path.to_string_lossy().into_owned();
+        if path == self.still {
+            return;
+        }
+        self.still = path.clone();
+        if cfg!(test) {
+            return;
+        }
+        // owe moves the background link; the shell, which draws stills, is told directly
+        // (nothing watches the link: this is what `omarchy theme bg set` does too).
+        for args in [
+            vec!["owe", "set", &path],
+            vec!["omarchy-shell", "-q", "background", "set", &path],
+        ] {
+            if let Ok(c) = std::process::Command::new(args[0])
+                .args(&args[1..])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                self.children.push(c);
+            }
+        }
+    }
+
+    pub fn reload(&mut self) {
+        self.pinned.clear();
+        let theme = std::fs::read_to_string(self.state_dir.join("theme.name"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let previous = self.exports.get(self.index).cloned();
+        let before = (self.current_options(), previous.clone());
+        if theme != self.theme {
+            self.live_global.clear();
+            self.live_export.clear();
+            // The new theme's colours are being applied by Omarchy right now.
+            if !self.theme.is_empty() {
+                self.colors_applied = None;
+                self.sampled.clear();
+                self.colors_hold_until = Instant::now() + Duration::from_secs(4);
+            }
+        }
+        self.read_config();
+
+        let mut files: Vec<String> = std::fs::read_dir(self.live_dir())
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| export::is_formation_file(n))
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort_by(|a, b| by_number(a, b));
+        // Rotation order: `order` from omasim.toml, else the file's place by name.
+        let rank: HashMap<String, f64> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let stem = export::stem(&f);
+                (
+                    f.clone(),
+                    self.config.order.get(stem).copied().unwrap_or(i as f64),
+                )
+            })
+            .collect();
+        files.sort_by(|a, b| rank[a].total_cmp(&rank[b]).then_with(|| by_number(a, b)));
+        self.ordered = files.clone();
+        // Check each formation translates; ones that don't stay out of the rotation.
+        self.exports.clear();
+        self.unsupported.clear();
+        for f in files {
+            let html = std::fs::read_to_string(self.live_dir().join(&f)).unwrap_or_default();
+            let name = export::stem(&f);
+            let consts: HashMap<String, f64> =
+                self.config.for_export(name).consts.into_iter().collect();
+            match export::load(&html, &consts) {
+                Ok(_) => self.exports.push(f),
+                Err(e) => {
+                    eprintln!("omasim: {} can't be drawn natively: {}", f, e);
+                    self.unsupported.push((f, e.0));
+                }
+            }
+        }
+        let same = theme == self.theme
+            && previous
+                .as_ref()
+                .is_some_and(|p| self.exports.contains(p) && self.enabled(p));
+        let first = self.rotation().first().copied().unwrap_or(0);
+        self.index = if same {
+            self.exports
+                .iter()
+                .position(|e| Some(e) == previous.as_ref())
+                .unwrap_or(first)
+        } else {
+            first
+        };
+        if !same {
+            self.rotation_start = Instant::now();
+        }
+        self.theme = theme;
+        eprintln!(
+            "omasim: theme \"{}\" {}",
+            self.theme,
+            if self.active() {
+                format!("live, {} formations", self.exports.len())
+            } else {
+                "has no live formations; idle".into()
+            }
+        );
+        // Recompile only when the formation would come out different.
+        if !same || self.current_options().consts != before.0.consts || self.loaded.is_none() {
+            self.load_current();
+        }
+    }
+
+    fn apply_overrides(&mut self) {
+        self.config = self.file_config.clone();
+        for (k, v) in &self.live_global {
+            match k.as_str() {
+                "fps" => self.config.fps = *v,
+                "interval" => self.config.interval = *v as u64,
+                "follow_brightness" => self.config.follow_brightness = *v != 0.0,
+                "follow_colors" => self.config.follow_colors = *v != 0.0,
+                "live_colors" => self.config.live_colors = *v != 0.0,
+                "pause_blur" => self.config.pause_blur = *v != 0.0,
+                "window_shade" => self.config.window_shade = *v,
+                "particle_shape" => self.config.square = *v != 0.0,
+                "performance_motion" => self.config.performance_motion = *v != 0.0,
+                "performance_fps" => self.config.performance_fps = *v,
+                "particles" => self.config.particles = *v,
+                "performance_particles" => self.config.performance_particles = *v,
+                "performance_scale" => self.config.performance_scale = *v,
+                "brightness_floor" => self.config.brightness_floor = *v,
+                _ => {}
+            }
+        }
+        for (name, opts) in &self.live_export {
+            let mut o = self.config.for_export(name);
+            for (k, v) in opts {
+                o.set(k, *v);
+            }
+            self.config.exports.insert(name.clone(), o);
+        }
+    }
+
+    /// Moves through the rotation, skipping disabled formations. From a disabled one it
+    /// lands on the nearest enabled one in that direction.
+    pub fn next(&mut self, step: i64) {
+        let rot = self.rotation();
+        if rot.is_empty() || (rot.len() == 1 && rot[0] == self.index) {
+            return;
+        }
+        let n = self.exports.len() as i64;
+        let dir = if step < 0 { -1 } else { 1 };
+        let mut i = self.index as i64;
+        let mut left = step.abs().max(1);
+        while left > 0 {
+            i = (i + dir).rem_euclid(n);
+            if self.enabled(&self.exports[i as usize]) {
+                left -= 1;
+            }
+        }
+        self.index = i as usize;
+        self.rotation_start = Instant::now();
+        self.load_current();
+    }
+
+    /// `next`/`prev` from the user (the panel or the command line), not the rotation.
+    fn step(&mut self, n: i64) {
+        self.next(n);
+        self.rehold();
+    }
+
+    fn goto(&mut self, name: &str) -> Result<(), String> {
+        let file = self
+            .resolve(name)
+            .ok_or_else(|| format!("no formation called {}", name))?;
+        let i = self
+            .exports
+            .iter()
+            .position(|f| *f == file)
+            .ok_or_else(|| format!("{} can't be drawn by omasim", name))?;
+        if i != self.index {
+            self.index = i;
+            self.load_current();
+        }
+        self.rotation_start = Instant::now();
+        self.rehold();
+        Ok(())
+    }
+
+    /// Writes omasim.toml to the theme and the active copy, each atomically: the change
+    /// survives the next `omarchy theme set` and is what Omasim reads now.
+    fn write_toml(&mut self, edit: impl Fn(String) -> String) -> Result<(), String> {
+        let source = self.source_toml().ok_or_else(|| {
+            format!(
+                "theme {} isn't in ~/.config/omarchy/themes, so there's no omasim.toml to save to",
+                self.theme
+            )
+        })?;
+        let text = edit(std::fs::read_to_string(&source).unwrap_or_default());
+        for path in [source, self.live_dir().join("omasim.toml")] {
+            let tmp = path.with_extension("toml.omasim-tmp");
+            std::fs::write(&tmp, &text)
+                .and_then(|_| std::fs::rename(&tmp, &path))
+                .map_err(|e| format!("couldn't write {}: {}", path.display(), e))?;
+        }
+        self.read_config();
+        // Don't treat our own write as an external change.
+        self.signature = self.compute_signature();
+        Ok(())
+    }
+
+    /// Moves a formation one place earlier or later in the rotation, writing every
+    /// formation's `order` so the file stays unambiguous.
+    fn move_formation(&mut self, name: &str, dir: &str) -> Result<(), String> {
+        let file = self
+            .resolve(name)
+            .ok_or_else(|| format!("no formation called {}", name))?;
+        let mut list = self.ordered.clone();
+        let i = list
+            .iter()
+            .position(|f| *f == file)
+            .ok_or("not in the theme")?;
+        let j = match dir {
+            "up" | "earlier" => i.checked_sub(1),
+            "down" | "later" => (i + 1 < list.len()).then_some(i + 1),
+            "first" => Some(0),
+            "last" => Some(list.len() - 1),
+            _ => return Err("move up, down, first or last".into()),
+        };
+        let Some(j) = j else { return Ok(()) };
+        let f = list.remove(i);
+        list.insert(j, f);
+        self.write_toml(|mut t| {
+            for (n, f) in list.iter().enumerate() {
+                t = Config::update_text(&t, export::stem(&f), "order", &n.to_string());
+            }
+            t
+        })?;
+        self.reload();
+        self.signature = self.compute_signature();
+        Ok(())
+    }
+
+    /// Puts a formation in or out of the rotation, in the theme's omasim.toml.
+    fn set_enabled(&mut self, name: &str, on: bool) -> Result<(), String> {
+        let file = self
+            .resolve(name)
+            .ok_or_else(|| format!("no formation called {}", name))?;
+        let stem = export::stem(&file).to_string();
+        if !on && self.enabled(&file) && self.exports.contains(&file) && self.rotation().len() <= 1
+        {
+            return Err("at least one formation has to stay on".into());
+        }
+        self.write_toml(|t| {
+            Config::update_text(&t, &stem, "enabled", if on { "true" } else { "false" })
+        })?;
+        if !on && self.exports.get(self.index) == Some(&file) {
+            self.next(1);
+        }
+        Ok(())
+    }
+
+    /// Adds a formation to the theme: an Omasim formation file, bare formation code (which
+    /// gets Omasim's default settings and `@compat casberry`), or an export from
+    /// particles.casberry.in (page or module), kept for the user's own use.
+    fn import(&mut self, path: &str) -> Result<String, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path, e))?;
+        let native = export::native_header(&text).map(|(h, _)| h);
+        let is_export = native.is_none()
+            && (export::user_code(&text).is_some() || export::from_module(&text).is_some());
+        // Formation code always places its particle through `target`; anything else on
+        // the clipboard (a URL, a sentence) would otherwise become an empty formation.
+        if !text.contains("target.") {
+            return Err("that isn't formation code: copy a .formation.js file, formation code, or an export".into());
+        }
+        // Kept as it came: export pages as .html, everything else as a formation file.
+        let (body, ext) = if is_export {
+            (
+                export::from_module(&text).unwrap_or_else(|| text.clone()),
+                ".html",
+            )
+        } else if native.is_some() {
+            (text.clone(), export::NATIVE_EXT)
+        } else {
+            (
+                format!(
+                    "// @name Imported formation\n// @compat casberry\n{}",
+                    text.trim_start()
+                ),
+                export::NATIVE_EXT,
+            )
+        };
+        export::load(&body, &HashMap::new())
+            .map_err(|e| format!("omasim can't draw this formation: {}", e))?;
+
+        // Its name: a formation file's @name, setInfo's title, else the "// Simulation:"
+        // comment, else generic.
+        let title = native
+            .as_ref()
+            .and_then(|h| h.name.clone())
+            .unwrap_or_else(|| {
+                let after = |key: &str| text.find(key).map(|i| &text[i + key.len()..]);
+                // The first setInfo with a quoted title (the module export also has a stub
+                // `const setInfo = () => {};`).
+                text.match_indices("setInfo(")
+                    .find_map(|(i, _)| {
+                        let r = text[i + 8..].trim_start();
+                        let q = r.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+                        r[1..]
+                            .split(q)
+                            .next()
+                            .filter(|t| !t.is_empty())
+                            .map(String::from)
+                    })
+                    .or_else(|| {
+                        after("// Simulation:").map(|r| r.lines().next().unwrap_or("").to_string())
+                    })
+                    .unwrap_or_else(|| "Imported formation".into())
+            });
+        let slug: String = title
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let slug = slug
+            .split('-')
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        let slug = if slug.is_empty() {
+            "imported".to_string()
+        } else {
+            slug
+        };
+        if let Some(existing) = self.resolve(&slug) {
+            return Err(format!("the theme already has {}", export::stem(&existing)));
+        }
+        let all: Vec<String> = self
+            .exports
+            .iter()
+            .chain(self.unsupported.iter().map(|(f, _)| f))
+            .cloned()
+            .collect();
+        let number = all
+            .iter()
+            .filter_map(|f| f.split(['-', '_']).next()?.parse::<u32>().ok())
+            .max()
+            .map(|n| n + 1)
+            .unwrap_or(0);
+        let file = format!("{}-{}{}", number, slug, ext);
+
+        let source = self.themes_dir.join(&self.theme).join("live");
+        if !source.is_dir() {
+            return Err(format!(
+                "theme {} isn't in ~/.config/omarchy/themes, so there's nowhere to keep the formation",
+                self.theme
+            ));
+        }
+        for dir in [source, self.live_dir()] {
+            let (tmp, dest) = (dir.join(format!(".{}.omasim-tmp", file)), dir.join(&file));
+            std::fs::write(&tmp, &body)
+                .and_then(|_| std::fs::rename(&tmp, &dest))
+                .map_err(|e| format!("couldn't write {}: {}", dest.display(), e))?;
+        }
+        let stem = export::stem(&file).to_string();
+        // A formation file's suggested camera becomes its omasim.toml table.
+        if let Some(h) = &native {
+            let cam: Vec<(&str, f64)> = [("distance", h.distance), ("height", h.height)]
+                .into_iter()
+                .filter_map(|(k, v)| Some((k, v?)))
+                .collect();
+            if !cam.is_empty() {
+                self.write_toml(|mut t| {
+                    for (k, v) in &cam {
+                        t = Config::update_text(&t, &stem, k, &config::toml_value(k, *v));
+                    }
+                    t
+                })?;
+            }
+        }
+        self.reload();
+        self.signature = self.compute_signature();
+        self.goto(&stem)?;
+        Ok(stem)
+    }
+
+    /// The source theme's folder in ~/.config/omarchy/themes (the current one in
+    /// ~/.local/state is a copy `omarchy theme set` replaces).
+    fn source_dir(&self) -> Option<PathBuf> {
+        let dir = self.themes_dir.join(&self.theme);
+        dir.join("live").is_dir().then_some(dir)
+    }
+
+    /// Renders a still for each formation that has none in the theme's backgrounds/
+    /// (newly imported ones), one at a time in a `omasim still` process, so frozen performance
+    /// mode and anything else that shows the theme's stills has one. Not while performance:
+    /// rendering one is a second or two of GPU work.
+    fn make_stills(&mut self) {
+        if let Some((name, png, child)) = self.stilling.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return,
+                Ok(Some(status)) => {
+                    let (name, png) = (name.clone(), png.clone());
+                    self.stilling = None;
+                    let done = status.success() && self.install_still(&name, &png).is_ok();
+                    let _ = std::fs::remove_file(&png);
+                    if !done {
+                        self.no_still.insert(name);
+                    } else if name == self.current_name() {
+                        self.still.clear();
+                        self.sync_still();
+                    }
+                }
+                Err(_) => self.stilling = None,
+            }
+        }
+        if cfg!(test)
+            || self.performance
+            || self.paused()
+            || !self.active()
+            || self.saver.is_some()
+            || self.presampling.is_some()
+        {
+            return;
+        }
+        let Some(source) = self.source_dir() else {
+            return;
+        };
+        let order: Vec<usize> = std::iter::once(self.index)
+            .chain(0..self.exports.len())
+            .collect();
+        for i in order {
+            let Some(file) = self.exports.get(i).cloned() else {
+                continue;
+            };
+            let name = export::stem(&file).to_string();
+            if self.no_still.contains(&name)
+                || still_in(&self.theme_dir.join("backgrounds"), &name).is_some()
+                || still_in(&source.join("backgrounds"), &name).is_some()
+            {
+                continue;
+            }
+            let png = std::env::temp_dir().join(format!(
+                "omasim-still-{}-{}.png",
+                std::process::id(),
+                name
+            ));
+            let o = self.config.for_export(&name);
+            let mut args: Vec<String> = vec![
+                "still".into(),
+                self.live_dir().join(&file).to_string_lossy().into_owned(),
+                png.to_string_lossy().into_owned(),
+            ];
+            args.extend([
+                "--size".to_string(),
+                format!("{}x{}", self.screen.0.max(64), self.screen.1.max(64)),
+            ]);
+            for (k, v) in [
+                ("--distance", o.distance),
+                ("--height", o.height),
+                ("--speed", o.speed),
+                ("--brightness", o.brightness),
+                ("--highlights", o.highlights),
+            ] {
+                args.extend([k.to_string(), v.to_string()]);
+            }
+            for (k, v) in &o.consts {
+                args.extend(["--const".to_string(), format!("{}={}", k, v)]);
+            }
+            if self.config.square {
+                args.extend(["--shape".to_string(), "square".to_string()]);
+            }
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("omasim"));
+            match std::process::Command::new(exe)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(c) => self.stilling = Some((name, png, c)),
+                Err(_) => {
+                    self.no_still.insert(name);
+                }
+            }
+            return;
+        }
+    }
+
+    /// Puts a rendered still into the theme's backgrounds/, in the source theme and the
+    /// current copy, as `<formation>.png`.
+    fn install_still(&self, name: &str, png: &Path) -> Result<(), String> {
+        let source = self.source_dir().ok_or("no source theme")?;
+        for dir in [
+            source.join("backgrounds"),
+            self.theme_dir.join("backgrounds"),
+        ] {
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let (tmp, dest) = (
+                dir.join(format!(".{}.png.omasim-tmp", name)),
+                dir.join(format!("{}.png", name)),
+            );
+            std::fs::copy(png, &tmp)
+                .and_then(|_| std::fs::rename(&tmp, &dest))
+                .map_err(|e| format!("{}: {}", dest.display(), e))?;
+        }
+        Ok(())
+    }
+
+    /// Deletes a formation from the theme: its page, its still and its omasim.toml table,
+    /// moved to the trash (`gio trash`) so a mistake can be undone.
+    fn delete_formation(&mut self, name: &str) -> Result<(), String> {
+        let file = self
+            .resolve(name)
+            .ok_or_else(|| format!("no formation called {}", name))?;
+        let stem = export::stem(&file).to_string();
+        let total = self.exports.len() + self.unsupported.len();
+        if total <= 1 {
+            return Err("the theme's last formation can't be deleted".into());
+        }
+        if self.exports.contains(&file) && self.enabled(&file) && self.rotation().len() <= 1 {
+            return Err("at least one formation has to stay on: turn another on first".into());
+        }
+        let source = self.source_dir().ok_or_else(|| {
+            format!(
+                "theme {} isn't in ~/.config/omarchy/themes, so omasim can't change it",
+                self.theme
+            )
+        })?;
+        if self.exports.get(self.index) == Some(&file) {
+            self.next(1);
+        }
+        // The source theme's files go to the trash; the current copy's are just removed
+        // (they are the same files, and `omarchy theme set` would replace them anyway).
+        let mut trash: Vec<PathBuf> = vec![source.join("live").join(&file)];
+        trash.extend(still_in(&source.join("backgrounds"), &stem));
+        let ok = std::process::Command::new("gio")
+            .arg("trash")
+            .args(&trash)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return Err("couldn't move the formation to the trash (gio trash failed)".into());
+        }
+        let _ = std::fs::remove_file(self.live_dir().join(&file));
+        if let Some(p) = still_in(&self.theme_dir.join("backgrounds"), &stem) {
+            let _ = std::fs::remove_file(p);
+        }
+        self.write_toml(|t| Config::remove_section(&t, &stem))?;
+        self.sampled.remove(&stem);
+        self.reload();
+        self.signature = self.compute_signature();
+        Ok(())
+    }
+
+    /// Adds, removes, switches on or off one of the apps that turn performance mode on.
+    fn edit_apps(&mut self, op: &str, name: &str) -> Result<(), String> {
+        let name = crate::apps::valid_name(name)?;
+        let mut apps = self.config.performance_apps.clone();
+        let at = apps.iter().position(|a| a.name.eq_ignore_ascii_case(&name));
+        match (op, at) {
+            ("add", Some(_)) => return Err(format!("{} is already listed", name)),
+            ("add", None) => apps.push(crate::apps::App { name, on: true }),
+            ("remove", Some(i)) => {
+                apps.remove(i);
+            }
+            ("enable" | "disable", Some(i)) => apps[i].on = op == "enable",
+            ("remove" | "enable" | "disable", None) => {
+                return Err(format!("{} isn't listed", name));
+            }
+            _ => return Err("app add, remove, enable or disable NAME".into()),
+        }
+        let value = format!("\"{}\"", crate::apps::format(&apps));
+        self.write_global(|t| Config::update_text(&t, "", "performance_apps", &value))?;
+        self.last_scan = None;
+        self.scan_apps();
+        Ok(())
+    }
+
+    /// Auto performance mode: on when a listed, switched-on app starts, off once the apps
+    /// that turned it on have all closed. Scans every two seconds.
+    fn scan_apps(&mut self) {
+        if self
+            .last_scan
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(1900))
+        {
+            return;
+        }
+        self.last_scan = Some(Instant::now());
+        if cfg!(test) {
+            return;
+        }
+        self.apply_battery(crate::battery::read());
+        // Every listed app is looked for, so the panel can show a switched-off one running.
+        let all: Vec<crate::apps::App> = self
+            .config
+            .performance_apps
+            .iter()
+            .map(|a| crate::apps::App {
+                on: true,
+                ..a.clone()
+            })
+            .collect();
+        self.running_listed = if self.config.auto_performance && self.active() {
+            crate::apps::running(&all, &crate::apps::processes())
+        } else {
+            vec![]
+        };
+        self.running_apps = self
+            .config
+            .performance_apps
+            .iter()
+            .filter(|a| a.on && self.running_listed.contains(&a.name))
+            .map(|a| a.name.clone())
+            .collect();
+        if self.running_apps.is_empty() {
+            self.auto_held_off = false;
+            // Off once nothing else is keeping it on (a low battery).
+            if self.auto_started.take().is_some() && !self.battery_started {
+                self.set_performance(false);
+            }
+            return;
+        }
+        if self.auto_held_off {
+            return;
+        }
+        if !self.performance {
+            self.set_performance(true);
+            self.auto_started = Some(self.running_apps.clone());
+        } else if self.auto_started.is_some() || self.battery_started {
+            // (Taking over from a low battery, so the charger doesn't end it mid-game.)
+            self.auto_started = Some(self.running_apps.clone());
+        }
+    }
+
+    /// Low battery: performance mode on at or below the level while on battery, off again
+    /// on the charger or 5 points above the level (unless an app is keeping it on). Turned
+    /// off by hand while low, it stays off until the battery recovers.
+    fn apply_battery(&mut self, r: Option<crate::battery::Reading>) {
+        self.battery = r;
+        let level = self.config.low_battery_level;
+        self.battery_low = match r {
+            Some(r) if r.discharging => {
+                r.percent <= level || (self.battery_low && r.percent < level + 5.0)
+            }
+            _ => false,
+        };
+        if !self.battery_low || !self.config.low_battery {
+            if !self.battery_low {
+                self.battery_held_off = false;
+            }
+            if std::mem::take(&mut self.battery_started) && self.auto_started.is_none() {
+                self.set_performance(false);
+            }
+            return;
+        }
+        if !self.battery_held_off && !self.performance && self.active() {
+            self.set_performance(true);
+            self.battery_started = true;
+        }
+    }
+
+    pub fn next_in_s(&self) -> i64 {
+        if self.config.interval == 0 || self.rotation().len() < 2 {
+            return -1;
+        }
+        let left = self.held.unwrap_or_else(|| {
+            self.config.interval as f64 - self.rotation_start.elapsed().as_secs_f64()
+        });
+        left.max(0.0) as i64
+    }
+
+    fn set_option(&mut self, key: &str, value: &str) -> Result<(), String> {
+        if !self.active() {
+            return Err("the current theme isn't live".into());
+        }
+        let v = match (key, value) {
+            ("particle_shape", "circle") => 0.0,
+            ("particle_shape", "square") => 1.0,
+            ("particle_shape", _) => return Err("particle_shape is circle or square".into()),
+            (
+                "follow_brightness" | "follow_colors" | "live_colors" | "pause_blur"
+                | "performance_motion",
+                "true",
+            ) => 1.0,
+            (
+                "follow_brightness" | "follow_colors" | "live_colors" | "pause_blur"
+                | "performance_motion",
+                "false",
+            ) => 0.0,
+            _ => value
+                .parse::<f64>()
+                .map_err(|_| format!("not a number: {}", value))?,
+        };
+        let consts_before = self.current_options().consts;
+        match key {
+            "fps" => {
+                self.live_global.insert(key.into(), v.clamp(1.0, 240.0));
+            }
+            "interval" => {
+                self.live_global.insert(key.into(), v.max(0.0));
+            }
+            "brightness_floor" => {
+                self.live_global.insert(key.into(), v.clamp(0.0, 1.0));
+            }
+            "follow_brightness" | "follow_colors" | "live_colors" | "pause_blur"
+            | "performance_motion" => {
+                self.live_global
+                    .insert(key.into(), if v != 0.0 { 1.0 } else { 0.0 });
+            }
+            "performance_fps" => {
+                self.live_global
+                    .insert(key.into(), v.clamp(1.0, 240.0).trunc());
+            }
+            "performance_particles" => {
+                self.live_global.insert(key.into(), v.clamp(0.02, 1.0));
+            }
+            "particles" => {
+                self.live_global.insert(key.into(), v.clamp(0.5, 1.0));
+            }
+            "window_shade" => {
+                self.live_global.insert(key.into(), v.clamp(0.0, 1.0));
+            }
+            "particle_shape" => {
+                self.live_global.insert(key.into(), v);
+            }
+            "performance_scale" => {
+                self.live_global.insert(key.into(), v.clamp(0.25, 1.0));
+            }
+            _ => {
+                if !ExportOptions::default().set(key, v) {
+                    return Err(format!("unknown setting: {}", key));
+                }
+                self.live_export
+                    .entry(self.current_name())
+                    .or_default()
+                    .insert(key.into(), v);
+            }
+        }
+        self.apply_overrides();
+        if self.current_options().consts != consts_before {
+            // Constants are compiled into the formation's shader.
+            self.reload_formations();
+        }
+        // The particle count sizes its buffers.
+        self.sync_share();
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        let consts_before = self.current_options().consts;
+        self.live_global.clear();
+        self.live_export.remove(&self.current_name());
+        self.apply_overrides();
+        if self.current_options().consts != consts_before {
+            self.reload_formations();
+        }
+        self.sync_share();
+    }
+
+    /// Reloads the current formation and any screen's own, keeping the animation's place.
+    fn reload_formations(&mut self) {
+        let t = self.anim_ms;
+        self.load_current();
+        self.anim_ms = t;
+        self.pinned.clear();
+        self.prepare_views();
+    }
+
+    fn source_toml(&self) -> Option<PathBuf> {
+        // The theme as installed: ~/.local/state/omarchy/current/theme is a copy that
+        // `omarchy theme set` replaces.
+        let dir = self.themes_dir.join(&self.theme).join("live");
+        dir.is_dir().then(|| dir.join("omasim.toml"))
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        if self.live_global.is_empty() && self.live_export.is_empty() {
+            return Ok(());
+        }
+        let (global, per) = (self.live_global.clone(), self.live_export.clone());
+        // Formation settings to the theme, global ones to config.toml.
+        if !per.is_empty() {
+            self.write_toml(|mut text| {
+                for (name, opts) in &per {
+                    for (k, v) in opts {
+                        text = Config::update_text(&text, name, k, &config::toml_value(k, *v));
+                    }
+                }
+                text
+            })?;
+        }
+        if !global.is_empty() {
+            self.write_global(|mut text| {
+                for (k, v) in &global {
+                    text = Config::update_text(&text, "", k, &config::toml_value(k, *v));
+                }
+                text
+            })?;
+        }
+        self.live_global.clear();
+        self.live_export.clear();
+        self.apply_overrides();
+        Ok(())
+    }
+
+    /// Every formation in the theme's live/ folder, in order, for the panel's selector.
+    fn formations(&self) -> Vec<Value> {
+        self.ordered
+            .iter()
+            .map(|f| {
+                let reason = self
+                    .unsupported
+                    .iter()
+                    .find(|(u, _)| u == f)
+                    .map(|(_, e)| e);
+                let stem = export::stem(&f);
+                json!({
+                    "name": stem,
+                    "enabled": self.enabled(f),
+                    "supported": reason.is_none(),
+                    "reason": reason,
+                    "current": self.exports.get(self.index) == Some(f),
+                })
+            })
+            .collect()
+    }
+
+    pub fn status(&self) -> Value {
+        let o = self.current_options();
+        let file = self
+            .exports
+            .get(self.index)
+            .map(|f| self.live_dir().join(f).to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let refresh = if self.cadence.refresh > 0.0 {
+            self.cadence.refresh
+        } else {
+            60.0
+        };
+        let every = self.cadence.every.max(1);
+        json!({
+            "theme": self.theme,
+            "active": self.active(),
+            "current": self.current_name(),
+            "file": file,
+            "index": self.rotation().iter().position(|&i| i == self.index).unwrap_or(0),
+            "count": self.rotation().len(),
+            "formations": self.formations(),
+            "paused": self.paused(),
+            "pause_reason": self.pause_reason(),
+            "performance": self.performance,
+            "auto_performance": self.config.auto_performance,
+            "performance_auto": self.auto_started.is_some() || self.battery_started,
+            "performance_battery": self.battery_started,
+            "battery": self.battery.map(|b| b.percent),
+            "on_battery": self.battery.is_some_and(|b| b.discharging),
+            "battery_low": self.battery_low,
+            "low_battery": self.config.low_battery,
+            "low_battery_level": self.config.low_battery_level,
+            "performance_trigger": self.auto_started.clone().unwrap_or_default(),
+            "performance_apps": self.config.performance_apps.iter().map(|a| json!({ "name": a.name, "on": a.on, "running": self.running_listed.contains(&a.name) })).collect::<Vec<_>>(),
+            "performance_motion": self.config.performance_motion,
+            "performance_fps": self.config.performance_fps,
+            "particles": self.config.particles,
+            "performance_particles": self.config.performance_particles,
+            "performance_scale": self.config.performance_scale,
+            "follow_colors": self.config.follow_colors,
+            "live_colors": self.config.live_colors,
+            "pause_blur": self.config.pause_blur,
+            "window_shade": self.config.window_shade,
+            "particle_shape": if self.config.square { "square" } else { "circle" },
+            "screensaver": self.saver.is_some(),
+            "elapsed_ms": self.anim_ms,
+            "interval": self.config.interval,
+            "held": self.held.is_some(),
+            "screens_mode": if self.config.mirror { "mirror" } else { "independent" },
+            "screens": self.screens(),
+            "next_in_s": self.next_in_s(),
+            "fps": self.config.fps,
+            "effective_fps": self.fps(),
+            "follow_brightness": self.config.follow_brightness,
+            "backlight": self.backlight.unwrap_or(-1.0),
+            "gain": self.gain(),
+            "brightness_floor": self.config.brightness_floor,
+            "unsaved": !self.live_global.is_empty() || !self.live_export.is_empty(),
+            "cadence": { "refresh": refresh, "every": every, "effectiveFps": refresh / every as f64 },
+            "renderer": "native",
+            "unsupported": self.unsupported.iter().map(|(f, e)| json!({"file": f, "reason": e})).collect::<Vec<_>>(),
+            "options": {
+                "brightness": o.brightness, "highlights": o.highlights, "distance": o.distance,
+                "height": o.height, "orbit": o.orbit, "speed": o.speed,
+            },
+        })
+    }
+
+    /// Handles one socket command line; returns the reply line.
+    pub fn command(&mut self, line: &str) -> String {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let result = |r: Result<(), String>, s: &State| match r {
+            Ok(()) => s.status().to_string(),
+            Err(e) => json!({ "error": e }).to_string(),
+        };
+        match words.as_slice() {
+            ["status"] => self.status().to_string(),
+            ["next"] => {
+                self.step(1);
+                self.status().to_string()
+            }
+            ["prev"] => {
+                self.step(-1);
+                self.status().to_string()
+            }
+            ["hold", v @ ("on" | "off" | "toggle")] => {
+                let on = match *v {
+                    "on" => true,
+                    "off" => false,
+                    _ => self.held.is_none(),
+                };
+                let r = self.hold(on);
+                result(r, self)
+            }
+            ["screens", m @ ("mirror" | "independent")] => {
+                let m = m.to_string();
+                let r = self.write_global(|t| {
+                    Config::update_text(&t, "", "screens", &format!("\"{}\"", m))
+                });
+                result(r, self)
+            }
+            ["screen", screen, "follow"] => {
+                let r = self.set_screen(screen, None);
+                result(r, self)
+            }
+            ["screen", screen, formation] => {
+                let r = self.set_screen(screen, Some(formation));
+                result(r, self)
+            }
+            ["hold"] => {
+                let r = self.hold(self.held.is_none());
+                result(r, self)
+            }
+            ["reload"] => {
+                self.reload();
+                self.status().to_string()
+            }
+            ["set", "low_battery", v @ ("true" | "false")] => {
+                let r = self.write_global(|t| Config::update_text(&t, "", "low_battery", v));
+                if r.is_ok() {
+                    self.battery_held_off = false;
+                    self.apply_battery(if cfg!(test) {
+                        self.battery
+                    } else {
+                        crate::battery::read()
+                    });
+                }
+                result(r, self)
+            }
+            ["set", "low_battery_level", v] => {
+                let Ok(n) = v.parse::<f64>() else {
+                    return json!({ "error": format!("not a number: {}", v) }).to_string();
+                };
+                let n = n.clamp(1.0, 99.0);
+                let r = self.write_global(|t| {
+                    Config::update_text(&t, "", "low_battery_level", &format!("{}", n))
+                });
+                if r.is_ok() {
+                    self.apply_battery(if cfg!(test) {
+                        self.battery
+                    } else {
+                        crate::battery::read()
+                    });
+                }
+                result(r, self)
+            }
+            ["set", "auto_performance", v @ ("true" | "false")] => {
+                let on = *v == "true";
+                let r = self.write_global(|t| {
+                    Config::update_text(
+                        &t,
+                        "",
+                        "auto_performance",
+                        if on { "true" } else { "false" },
+                    )
+                });
+                if r.is_ok() {
+                    self.last_scan = None;
+                    self.scan_apps();
+                }
+                result(r, self)
+            }
+            ["set", k, v] => {
+                let r = self.set_option(k, v);
+                result(r, self)
+            }
+            ["save"] => {
+                let r = self.save();
+                result(r, self)
+            }
+            ["reset"] => {
+                self.reset();
+                self.status().to_string()
+            }
+            ["screensaver"] => {
+                let r = self.start_screensaver();
+                result(r, self)
+            }
+            ["enable", name] => {
+                let r = self.set_enabled(name, true);
+                result(r, self)
+            }
+            ["disable", name] => {
+                let r = self.set_enabled(name, false);
+                result(r, self)
+            }
+            ["move", name, dir] => {
+                let r = self.move_formation(name, dir);
+                result(r, self)
+            }
+            ["goto", name] => {
+                let r = self.goto(name);
+                result(r, self)
+            }
+            ["delete", name] => {
+                let r = self.delete_formation(name);
+                result(r, self)
+            }
+            ["import", path] => match self.import(path) {
+                Ok(name) => {
+                    let mut st = self.status();
+                    st["imported"] = json!(name);
+                    st.to_string()
+                }
+                Err(e) => json!({ "error": e }).to_string(),
+            },
+            ["performance", arg, rest @ ..] if rest.is_empty() || rest == ["--always"] => {
+                let on = match *arg {
+                    "on" => true,
+                    "off" => false,
+                    "toggle" => !self.performance,
+                    _ => return json!({ "error": "performance on, off or toggle" }).to_string(),
+                };
+                // By hand: auto mode neither turns this off later nor, while the apps that
+                // would turn it on are still running, back on.
+                self.auto_started = None;
+                self.auto_held_off = !on && !self.running_apps.is_empty();
+                // The same for a low battery, until it recovers.
+                self.battery_started = false;
+                self.battery_held_off = !on && self.battery_low;
+                self.set_performance(on);
+                // --always (or shift-click): low battery's switch follows this choice for
+                // good, remembered in the config: off never turns performance mode on by
+                // itself again, on brings the low-battery switch back.
+                if rest == ["--always"]
+                    && self.config.low_battery != on
+                    && let Err(e) = self.write_global(|t| {
+                        Config::update_text(
+                            &t,
+                            "",
+                            "low_battery",
+                            if on { "true" } else { "false" },
+                        )
+                    })
+                {
+                    return json!({ "error": e }).to_string();
+                }
+                self.status().to_string()
+            }
+            ["app", op, name @ ..] if !name.is_empty() => {
+                let r = self.edit_apps(op, &name.join(" "));
+                result(r, self)
+            }
+            ["screensaver", "stop"] => {
+                self.dismiss_screensaver();
+                self.status().to_string()
+            }
+            _ => json!({ "error": "unknown command" }).to_string(),
+        }
+    }
+
+    /// Performance mode stops the wallpaper outright (owe's still shows instead) and drops the
+    /// owe and backlight polling; leaving it picks up where the formation would be now.
+    fn set_performance(&mut self, on: bool) {
+        if on == self.performance {
+            return;
+        }
+        self.performance = on;
+        if on {
+            if !self.config.performance_motion {
+                self.end_screensaver();
+            }
+        } else {
+            self.end_performance_still();
+            self.poll_owe();
+            self.poll_backlight();
+            self.rotation_start = Instant::now();
+            self.sync_colors();
+        }
+        self.sync_share();
+    }
+
+    fn start_screensaver(&mut self) -> Result<(), String> {
+        if !self.active() {
+            return Err("the current theme isn't live".into());
+        }
+        // Frozen performance mode leaves the still on screen: nothing starts, and the idle
+        // service's lock timer carries on. Light performance mode runs the screensaver as usual,
+        // with its lighter settings.
+        if self.performance_still() {
+            return Ok(());
+        }
+        if self.owe_reason == "locked" || self.owe_reason == "display-off" {
+            return Err(format!("not while {}", self.owe_reason));
+        }
+        if self.saver.is_none() {
+            let now = Instant::now();
+            self.saver = Some(Saver::In { since: now });
+            self.saver_started = Some(now);
+        }
+        Ok(())
+    }
+
+    /// Any input: fade the overlay out from wherever it is.
+    pub fn dismiss_screensaver(&mut self) {
+        if let Some(s) = self.saver
+            && let Saver::In { .. } = s
+        {
+            let (from, _) = s.opacity(Instant::now());
+            self.saver = Some(Saver::Out {
+                since: Instant::now(),
+                from,
+            });
+        }
+    }
+
+    /// Pointer movement counts as input only once the screensaver has settled in.
+    pub fn saver_armed(&self) -> bool {
+        self.saver_started
+            .is_some_and(|t| t.elapsed() > Duration::from_secs_f64(ARM_AFTER))
+    }
+
+    pub fn end_screensaver(&mut self) {
+        self.saver = None;
+        self.saver_started = None;
+    }
+
+    /// Every half second: backlight, theme changes, rotation, and (every other call
+    /// pair) owe's pause policy.
+    pub fn tick(&mut self, n: u64) {
+        self.children
+            .retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
+        self.scan_apps();
+        self.sync_share();
+        self.sync_blur();
+        self.end_performance_still();
+        self.presample();
+        self.make_stills();
+        self.sync_colors();
+        if self.active() && !self.paused() && self.config.follow_brightness {
+            self.poll_backlight();
+        }
+        if n.is_multiple_of(2) {
+            let sig = self.compute_signature();
+            if sig != self.signature {
+                // A theme switch replaces files in a burst: settle for one more check.
+                self.signature = sig;
+                self.pending_reload = true;
+            } else if self.pending_reload {
+                self.pending_reload = false;
+                self.reload();
+            }
+        }
+        if self.config.interval > 0
+            && self.held.is_none()
+            && self.rotation().len() > 1
+            && self.rotation_start.elapsed().as_secs() >= self.config.interval
+            && !self.paused()
+        {
+            self.next(1);
+        }
+        // Performance mode spawns nothing: no owe status every 2 s.
+        if n.is_multiple_of(4) && !self.performance_still() {
+            self.poll_owe();
+        }
+    }
+
+    fn poll_backlight(&mut self) {
+        let Some(dev) = &self.backlight_dev else {
+            return;
+        };
+        if let (Some(b), Some(m)) = (
+            read_num(&dev.join("brightness")),
+            read_num(&dev.join("max_brightness")),
+        ) && m > 0.0
+        {
+            self.backlight = Some((b / m).clamp(0.0, 1.0));
+        }
+    }
+
+    /// owe already tracks fullscreen windows, the lock screen, display power and battery;
+    /// asking it keeps Omasim's pause rules identical to the video wallpaper's.
+    fn poll_owe(&mut self) {
+        let Ok(out) = std::process::Command::new("owe").arg("status").output() else {
+            return;
+        };
+        let Ok(s) = serde_json::from_slice::<Value>(&out.stdout) else {
+            return;
+        };
+        let b = |k: &str| s.get(k).and_then(Value::as_bool).unwrap_or(false);
+        self.owe_reason = if b("locked") {
+            "locked"
+        } else if b("monitors_off") {
+            "display-off"
+        } else if b("fullscreen") {
+            "fullscreen"
+        } else if self.config.pause_on_battery && b("on_battery") {
+            "battery"
+        } else {
+            ""
+        }
+        .into();
+        // Locking or turning the displays off ends the screensaver at once.
+        if self.saver.is_some() && (self.owe_reason == "locked" || self.owe_reason == "display-off")
+        {
+            self.end_screensaver();
+        }
+    }
+}
+
+/// File names in order of their leading number, so "10-x" comes after "2-y"; names
+/// without one follow, alphabetically.
+fn by_number(a: &str, b: &str) -> std::cmp::Ordering {
+    let num = |s: &str| {
+        s.split('-')
+            .next()
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(u64::MAX)
+    };
+    num(a).cmp(&num(b)).then_with(|| a.cmp(b))
+}
+
+/// A formation's still in a backgrounds/ folder: the first file named after it, any
+/// image type (`4-star-tunnel.webp`, `5-hypernova.png`).
+fn still_in(dir: &Path, base: &str) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_stem().is_some_and(|s| s.to_string_lossy() == base)
+                && p.extension().is_some_and(|e| {
+                    ["webp", "png", "jpg", "jpeg"]
+                        .contains(&e.to_string_lossy().to_lowercase().as_str())
+                })
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_sort_by_number() {
+        let mut v = vec!["10-b.html", "2-a.html", "x.html", "0-c.html"];
+        v.sort_by(|a, b| by_number(a, b));
+        assert_eq!(v, ["0-c.html", "2-a.html", "10-b.html", "x.html"]);
+    }
+
+    #[test]
+    fn saver_fades() {
+        let t0 = Instant::now();
+        let s = Saver::In { since: t0 };
+        assert!(s.opacity(t0).0 < 0.01);
+        assert!((s.opacity(t0 + Duration::from_secs_f64(FADE_IN)).0 - 1.0).abs() < 1e-9);
+        let o = Saver::Out {
+            since: t0,
+            from: 1.0,
+        };
+        assert_eq!(
+            o.opacity(t0 + Duration::from_secs_f64(FADE_OUT)),
+            (0.0, true)
+        );
+        // A half-faded overlay leaves in half the time.
+        let h = Saver::Out {
+            since: t0,
+            from: 0.5,
+        };
+        assert!(h.opacity(t0 + Duration::from_secs_f64(FADE_OUT * 0.5)).1);
+    }
+
+    /// A live theme laid out from Omasim's own formations, as `omasim init` makes one.
+    fn theme_state() -> Option<(tempdir::TempDir, State)> {
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../formations");
+        let tmp = tempdir::TempDir::new();
+        let live = tmp.0.join("theme/live");
+        crate::lay_out(&src, &live).unwrap();
+        std::fs::write(tmp.0.join("theme.name"), "test-theme").unwrap();
+        // The "installed" theme, a second copy, as ~/.config/omarchy/themes would hold.
+        let installed = tmp.0.join("themes/test-theme/live");
+        std::fs::create_dir_all(&installed).unwrap();
+        for e in std::fs::read_dir(&live).unwrap().flatten() {
+            std::fs::copy(e.path(), installed.join(e.file_name())).unwrap();
+        }
+        let mut s = State::new(tmp.0.clone());
+        s.themes_dir = tmp.0.join("themes");
+        Some((tmp, s))
+    }
+
+    mod tempdir {
+        pub struct TempDir(pub std::path::PathBuf);
+        impl TempDir {
+            pub fn new() -> Self {
+                let p = std::env::temp_dir().join(format!(
+                    "omasim-test-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                std::fs::create_dir_all(&p).unwrap();
+                TempDir(p)
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn commands_against_theme() {
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        assert!(s.active());
+        // Every formation in the theme draws (the theme grows as formations are imported).
+        assert!(
+            s.exports.len() >= 6 && s.unsupported.is_empty(),
+            "unsupported: {:?}",
+            s.unsupported
+        );
+        let st: Value = serde_json::from_str(&s.command("status")).unwrap();
+        assert_eq!(st["current"], "0-ocean-grid");
+        assert_eq!(st["options"]["distance"], 95.0);
+        let loaded_gen = s.export_gen;
+        let st: Value = serde_json::from_str(&s.command("next")).unwrap();
+        assert_eq!(st["index"], 1);
+        assert!(s.export_gen > loaded_gen);
+        let st: Value = serde_json::from_str(&s.command("set speed 0.5")).unwrap();
+        assert_eq!(st["options"]["speed"], 0.5);
+        assert_eq!(st["unsaved"], true);
+        let st: Value = serde_json::from_str(&s.command("set bogus 1")).unwrap();
+        assert!(st["error"].as_str().unwrap().contains("unknown"));
+        // Changing a const recompiles the formation.
+        let loaded_gen = s.export_gen;
+        s.command("set const.arms 5");
+        assert!(s.export_gen > loaded_gen);
+        // The particle share: 75% by default, and changing it reloads the formation.
+        let text = std::fs::read_to_string(s.live_dir().join(&s.exports[s.index])).unwrap();
+        let full = export::native_header(&text).unwrap().0.count;
+        assert_eq!(s.loaded.as_ref().unwrap().count, full * 3 / 4);
+        let st: Value = serde_json::from_str(&s.command("set particles 0.5")).unwrap();
+        assert_eq!(st["particles"], 0.5);
+        assert_eq!(s.loaded.as_ref().unwrap().count, full / 2);
+        s.command("set particles 0.2");
+        assert_eq!(s.loaded.as_ref().unwrap().count, full / 2, "clamped to 50%");
+        s.command("set particles 0.75");
+        // Low battery: on at the level while on battery, a manual "off" holds until it
+        // recovers, the charger ends it, and --always turns the switch off for good.
+        use crate::battery::Reading;
+        let low = Some(Reading {
+            percent: 15.0,
+            discharging: true,
+        });
+        s.apply_battery(low);
+        assert!(s.performance && s.battery_started);
+        s.command("performance off");
+        s.apply_battery(low);
+        assert!(
+            !s.performance,
+            "a manual off holds while the battery stays low"
+        );
+        s.apply_battery(Some(Reading {
+            percent: 15.0,
+            discharging: false,
+        }));
+        assert!(!s.battery_low && !s.battery_held_off);
+        s.apply_battery(low);
+        assert!(s.performance);
+        s.apply_battery(Some(Reading {
+            percent: 22.0,
+            discharging: true,
+        }));
+        assert!(s.performance, "5 points of hysteresis");
+        s.apply_battery(Some(Reading {
+            percent: 40.0,
+            discharging: false,
+        }));
+        assert!(!s.performance && !s.battery_started);
+        s.apply_battery(low);
+        s.command("performance off --always");
+        assert!(!s.performance && !s.config.low_battery);
+        s.apply_battery(Some(Reading {
+            percent: 40.0,
+            discharging: false,
+        }));
+        s.apply_battery(low);
+        assert!(!s.performance, "--always: low battery no longer switches");
+        s.command("performance on --always");
+        assert!(s.config.low_battery && s.performance);
+        s.command("performance off");
+        s.apply_battery(None);
+        // Performance mode's share is a real count too: 50% and 51% differ by 1%, not 2x.
+        s.command("performance on");
+        assert_eq!(
+            s.loaded.as_ref().unwrap().count,
+            (full as f64 * 0.25).round() as u32
+        );
+        s.command("set performance_particles 0.5");
+        let half = s.loaded.as_ref().unwrap().count;
+        s.command("set performance_particles 0.51");
+        let more = s.loaded.as_ref().unwrap().count;
+        assert_eq!(
+            (half, more),
+            (
+                (full as f64 * 0.5).round() as u32,
+                (full as f64 * 0.51).round() as u32
+            )
+        );
+        assert!(s.sparseness() > 1.0 && s.sparseness() < 2.0);
+        s.command("performance off");
+        assert_eq!(s.loaded.as_ref().unwrap().count, full * 3 / 4);
+        assert_eq!(s.sparseness(), 1.0);
+        let st: Value = serde_json::from_str(&s.command("set performance_particles 0.5")).unwrap();
+        assert_eq!(st["performance_particles"], 0.5);
+        let st: Value = serde_json::from_str(&s.command("reset")).unwrap();
+        assert_eq!(st["unsaved"], false);
+        assert_eq!(st["performance_particles"], 0.25);
+        assert_eq!(st["options"]["speed"], 1.0);
+        let st: Value = serde_json::from_str(&s.command("screensaver")).unwrap();
+        assert_eq!(st["screensaver"], true);
+        s.dismiss_screensaver();
+        assert!(matches!(s.saver, Some(Saver::Out { .. })));
+    }
+
+    #[test]
+    fn global_settings_and_hold() {
+        let Some((tmp, mut s)) = theme_state() else {
+            return;
+        };
+        let global = tmp.0.join("omasim-config.toml");
+        // Global settings save to config.toml, not the theme.
+        s.command("set fps 24");
+        s.command("save");
+        let g = std::fs::read_to_string(&global).unwrap();
+        assert!(g.contains("fps = 24"), "{}", g);
+        assert!(
+            !std::fs::read_to_string(tmp.0.join("theme/live/omasim.toml"))
+                .unwrap_or_default()
+                .contains("fps = 24")
+        );
+        s.command("app add Lutris");
+        assert!(std::fs::read_to_string(&global).unwrap().contains("Lutris"));
+        // Holding stops the countdown where it is; resuming carries on from there.
+        s.config.interval = 600;
+        s.rotation_start = Instant::now() - Duration::from_secs(100);
+        let first = s.current_name();
+        let st: Value = serde_json::from_str(&s.command("hold on")).unwrap();
+        assert_eq!(st["held"], true);
+        assert_eq!(st["next_in_s"], 500);
+        s.rotation_start = Instant::now() - Duration::from_secs(10_000);
+        s.tick(1);
+        assert_eq!(s.current_name(), first, "a held rotation doesn't switch");
+        assert!(
+            std::fs::read_to_string(&global)
+                .unwrap()
+                .contains("hold_left = 500")
+        );
+        // A restart keeps the hold.
+        let again = State::new(tmp.0.clone());
+        assert_eq!(again.held, Some(500.0));
+        let st: Value = serde_json::from_str(&s.command("hold toggle")).unwrap();
+        assert_eq!(st["held"], false);
+        assert!(
+            (499..=500).contains(&st["next_in_s"].as_i64().unwrap()),
+            "{}",
+            st
+        );
+        assert!(
+            std::fs::read_to_string(&global)
+                .unwrap()
+                .contains("hold = false")
+        );
+    }
+
+    #[test]
+    fn selector_and_import() {
+        let Some((tmp, mut s)) = theme_state() else {
+            return;
+        };
+        let st: Value = serde_json::from_str(&s.command("status")).unwrap();
+        let total = s.exports.len();
+        assert_eq!(st["formations"].as_array().unwrap().len(), total);
+        // Turning one off takes it out of the rotation and writes both omasim.toml copies.
+        s.command("goto breathing-lattice");
+        assert_eq!(s.current_name(), "2-breathing-lattice");
+        let st: Value = serde_json::from_str(&s.command("disable breathing-lattice")).unwrap();
+        assert_eq!(st["count"], total - 1);
+        assert_ne!(
+            s.current_name(),
+            "2-breathing-lattice",
+            "moved off the disabled formation"
+        );
+        for f in [
+            "theme/live/omasim.toml",
+            "themes/test-theme/live/omasim.toml",
+        ] {
+            let t = std::fs::read_to_string(tmp.0.join(f)).unwrap();
+            assert!(
+                t.contains("[2-breathing-lattice]") && t.contains("enabled = false"),
+                "{}: {}",
+                f,
+                t
+            );
+        }
+        for _ in 0..12 {
+            s.command("next");
+            assert_ne!(s.current_name(), "2-breathing-lattice");
+        }
+        s.command("enable 2-breathing-lattice");
+        assert_eq!(s.rotation().len(), total);
+        // The last one can't be turned off.
+        for f in s.exports.clone().iter().skip(1) {
+            s.command(&format!("disable {}", f));
+        }
+        let st: Value =
+            serde_json::from_str(&s.command(&format!("disable {}", s.exports[0]))).unwrap();
+        assert!(st["error"].as_str().unwrap().contains("at least one"));
+        for f in s.exports.clone() {
+            s.command(&format!("enable {}", f));
+        }
+
+        // Reordering: Star Tunnel to the front, Ocean Grid one later; rotation follows, and the
+        // order is in omasim.toml so it survives a reload.
+        s.command("move star-tunnel first");
+        let st: Value = serde_json::from_str(&s.command("move ocean-grid down")).unwrap();
+        let names: Vec<String> = st["formations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            &names[..3],
+            &["4-star-tunnel", "1-dipole-field", "0-ocean-grid"],
+            "{:?}",
+            names
+        );
+        s.command("goto star-tunnel");
+        s.command("next");
+        assert_eq!(s.current_name(), "1-dipole-field");
+        s.reload();
+        assert_eq!(s.exports[0], "4-star-tunnel.formation.js");
+
+        // Import just the formation code: it's wrapped in the theme's page, named from
+        // its setInfo title, numbered after the others, and becomes current.
+        let code = tmp.0.join("code.js");
+        std::fs::write(
+            &code,
+            "if (i === 0) { setInfo(\"Spinning Ring\", \"x\"); }\nconst a = i / count * 6.2831853 + time;\ntarget.set(Math.cos(a) * 40, 0, Math.sin(a) * 40);\ncolor.setHSL(0.6, 0.8, 0.5);\n",
+        )
+        .unwrap();
+        let st: Value =
+            serde_json::from_str(&s.command(&format!("import {}", code.display()))).unwrap();
+        let ring = format!("{}-spinning-ring", total);
+        assert_eq!(st["imported"], ring.as_str(), "{}", st);
+        assert_eq!(s.current_name(), ring);
+        assert!(
+            tmp.0
+                .join(format!("themes/test-theme/live/{}.formation.js", ring))
+                .exists()
+        );
+        // Importing it again is refused; so is code Omasim can't draw.
+        let st: Value =
+            serde_json::from_str(&s.command(&format!("import {}", code.display()))).unwrap();
+        assert!(st["error"].as_str().unwrap().contains("already"));
+        std::fs::write(&code, "not a formation").unwrap();
+        let st: Value =
+            serde_json::from_str(&s.command(&format!("import {}", code.display()))).unwrap();
+        assert!(
+            st["error"]
+                .as_str()
+                .unwrap()
+                .contains("isn't formation code"),
+            "{}",
+            st
+        );
+        std::fs::write(&code, "class X {}\ntarget.set(0, 0, 0);").unwrap();
+        let st: Value =
+            serde_json::from_str(&s.command(&format!("import {}", code.display()))).unwrap();
+        assert!(
+            st["error"].as_str().unwrap().contains("can't draw"),
+            "{}",
+            st
+        );
+        // An Omasim formation file: named from @name, its camera saved to omasim.toml.
+        std::fs::write(
+            &code,
+            "// @name Tilted Halo\n// @count 500\n// @distance 64\n// @height 12\nconst a = i / count * 6.2831853;\ntarget.set(Math.cos(a) * 20, Math.sin(a) * 5, Math.sin(a) * 20);\n",
+        )
+        .unwrap();
+        let st: Value =
+            serde_json::from_str(&s.command(&format!("import {}", code.display()))).unwrap();
+        let halo = format!("{}-tilted-halo", total + 1);
+        assert_eq!(st["imported"], halo.as_str(), "{}", st);
+        let toml =
+            std::fs::read_to_string(tmp.0.join("themes/test-theme/live/omasim.toml")).unwrap();
+        assert!(
+            toml.contains(&format!("[{}]\ndistance = 64\nheight = 12", halo)),
+            "{}",
+            toml
+        );
+        assert_eq!(s.current_options().distance, 64.0);
+    }
+}

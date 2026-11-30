@@ -1,0 +1,11 @@
+#!/bin/bash
+# Build the native daemon into native/target/release/omasim. Uses mise's Rust toolchain when
+# there is one, otherwise cargo from PATH.
+set -euo pipefail
+cd "$(dirname "$0")/../native"
+if command -v mise >/dev/null 2>&1; then
+  mise exec -- cargo build --release --locked
+else
+  cargo build --release --locked
+fi
+echo "built $(pwd)/target/release/omasim"

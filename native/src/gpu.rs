@@ -1,0 +1,2147 @@
+//! The renderer: a formation's compute shader, Omasim's spring physics, the instanced
+//! particles and the post-processing chain, all on the GPU. Per frame the CPU writes one
+//! small uniform block and records about a dozen Vulkan commands; nothing scales with
+//! particle count.
+
+use crate::export::{Export, Physics};
+use crate::vk::{self as v, Buffer, Gpu, Image, OUT_FORMAT, Swapchain};
+use crate::wgsl;
+use ash::vk;
+use bytemuck::{Pod, Zeroable};
+use std::rc::Rc;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct FrameUniform {
+    pub view_proj: [[f32; 4]; 4],
+    pub bg: [f32; 4],
+    pub time: f32,
+    pub dt: f32,
+    pub count: u32,
+    pub seed: u32,
+    pub m_ee: f32,
+    pub m_ev: f32,
+    pub swirl: f32,
+    pub mode: u32,
+    pub gain: f32,
+    pub k: f32,
+    pub trails: f32,
+    pub opacity: f32,
+    pub vig_offset: f32,
+    pub vig_dark: f32,
+    pub bloom_strength: f32,
+    pub bloom_radius: f32,
+    pub threshold: f32,
+    pub m_ve: f32,
+    pub flags: u32,
+    pub stride: u32,
+    pub grow: f32,
+    pub snap: u32,
+    pub crop_x: f32,
+    pub crop_y: f32,
+    pub m_vv: f32,
+    pub pad: [f32; 3],
+    /// The wallpaper darkened behind windows (see vk::Shade), in output pixels.
+    pub shade: f32,
+    pub shade_radius: f32,
+    pub shade_count: u32,
+    pub pad2: f32,
+    pub rects: [[f32; 4]; MAX_SHADE_RECTS],
+}
+
+/// Windows past this many on one screen aren't shaded (they're rarely all visible).
+pub const MAX_SHADE_RECTS: usize = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BlurUniform {
+    dir_inv: [f32; 4],
+    radius: u32,
+    pad: [u32; 3],
+}
+
+const COMMON: &str = include_str!("shaders/common.wgsl");
+const FORMATION: &str = include_str!("shaders/formation.wgsl");
+const PHYSICS: &str = include_str!("shaders/physics.wgsl");
+const SCENE: &str = include_str!("shaders/scene.wgsl");
+const POST: &str = include_str!("shaders/post.wgsl");
+
+const NMIPS: usize = 5;
+const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
+/// A frame can go to at most this many surfaces (the wallpaper and the screensaver).
+/// Surfaces one frame can be drawn to: a wallpaper and a screensaver overlay per monitor,
+/// for up to four mirrored monitors.
+pub const MAX_OUTPUTS: usize = 8;
+
+/// What the caller controls per frame.
+pub struct FrameParams {
+    pub time: f32,
+    pub dt: f32,
+    /// Physics steps per second (see `physics_rate`).
+    pub step_hz: f32,
+    pub view_proj: [[f32; 4]; 4],
+    pub gain: f32,
+    pub k: f32,
+}
+
+/// How much bigger particles draw when only every stride-th is drawn, at `scale` of the
+/// screen's resolution. Particles are around a pixel across, so at half resolution many
+/// would fall between pixels and vanish; growing them keeps the thinner formation's shape.
+/// The share of the scene an output of another shape shows, centred, so it fills the
+/// screen without stretching: a wider output shows the scene's full width and less of its
+/// height, a narrower one the full height and less width.
+pub fn cover(scene: (u32, u32), out: (u32, u32)) -> (f32, f32) {
+    let a_scene = scene.0.max(1) as f32 / scene.1.max(1) as f32;
+    let a_out = out.0.max(1) as f32 / out.1.max(1) as f32;
+    if a_out >= a_scene {
+        (1.0, a_scene / a_out)
+    } else {
+        (a_out / a_scene, 1.0)
+    }
+}
+
+/// How stiffly `lerp` pulls particles in: a critically damped spring this fast settles
+/// in about a quarter of a second, without overshooting.
+const LERP_OMEGA: f64 = 16.0;
+
+/// The exact solution of one physics step for a particle on a damped spring,
+/// offset'' = -w² offset - c offset', as a matrix [ee, ev, ve, vv] taking (offset,
+/// velocity) to their values `h` seconds later. `stiffness` is w², and `damping` the share
+/// of its speed a particle loses every 1/60 s, whatever the step rate.
+pub fn spring_step(physics: Physics, stiffness: f64, damping: f64, h: f64) -> [f32; 4] {
+    let (w2, c) = match physics {
+        Physics::Glide => (LERP_OMEGA * LERP_OMEGA, 2.0 * LERP_OMEGA),
+        _ => (
+            stiffness.max(0.0),
+            -(1.0 - damping.clamp(0.0, 0.999)).ln() * 60.0,
+        ),
+    };
+    let a = c / 2.0;
+    let disc = a * a - w2;
+    // cos/sin for an underdamped spring, cosh/sinh for an overdamped one, and the limit
+    // between them when it's critically damped.
+    let (co, si) = if disc < -1e-9 {
+        let wd = (-disc).sqrt();
+        ((wd * h).cos(), (wd * h).sin() / wd)
+    } else if disc > 1e-9 {
+        let b = disc.sqrt();
+        ((b * h).cosh(), (b * h).sinh() / b)
+    } else {
+        (1.0, h)
+    };
+    let decay = (-a * h).exp();
+    [
+        (decay * (co + a * si)) as f32,
+        (decay * si) as f32,
+        (decay * -w2 * si) as f32,
+        (decay * (co - a * si)) as f32,
+    ]
+}
+
+/// Turbulence strength: `noise` from the formation, and a gentle flow even without it in
+/// `fluid`, which is about swirling.
+pub fn swirl_strength(physics: Physics, noise: f64) -> f32 {
+    match physics {
+        Physics::Flow => (if noise > 0.0 { noise * 15.0 } else { 6.0 }) as f32,
+        _ => (noise * 6.0) as f32,
+    }
+}
+
+pub fn particle_grow(sparseness: f64, scale: f64) -> f32 {
+    (sparseness.max(1.0).powf(0.25) / scale.clamp(0.1, 1.0).powf(GROW_RES)) as f32
+}
+pub const GROW_RES: f64 = 1.0;
+
+/// The physics rate for a display: about 60 steps a second. On a display
+/// within 2% of a multiple of 60 Hz (59.95, 120, 240) it steps once every Nth refresh
+/// instead, so every frame takes the same whole number of steps; a 60 Hz rate against a
+/// 59.95 Hz display would add a step to one frame every 20 s, a visible hitch. Other rates
+/// (75, 144) step at 60 Hz and some frames take one step more than others.
+pub fn physics_rate(refresh_hz: f64) -> f32 {
+    let n = (refresh_hz / 60.0).round().max(1.0);
+    let locked = refresh_hz / n;
+    if (locked - 60.0).abs() <= 1.2 {
+        locked as f32
+    } else {
+        60.0
+    }
+}
+
+/// How many physics steps a frame of `dt` seconds takes, carrying the fraction of a step
+/// in `debt`. After a stall at most 8 steps catch up and the rest is dropped.
+pub fn physics_steps(debt: &mut f32, dt: f32, step_hz: f32) -> u32 {
+    *debt += dt * step_hz;
+    // The small allowance keeps float rounding (3.9999 steps) from dropping a step.
+    let steps = ((*debt + 1e-3).floor().max(0.0) as u32).min(8);
+    *debt = (*debt - steps as f32).clamp(-0.5, 1.0);
+    steps
+}
+
+/// The longest step turbulence and flocking take: their pushes are applied once per step,
+/// so they need short steps to stay smooth.
+const MAX_PUSHED_STEP: f32 = 1.0 / 30.0;
+
+/// How a frame's `owed` steps of `h0` seconds are dispatched: as (steps, step length).
+/// The formation's targets stay put through a frame and the spring step is exact for any
+/// length, so without turbulence or flocking one long step gives the same result as many
+/// short ones, at a fraction of the cost. With them, steps of at most MAX_PUSHED_STEP.
+pub fn dispatches(owed: u32, h0: f32, physics: Physics, noise: f64) -> (u32, f32) {
+    if owed == 0 {
+        return (0, h0);
+    }
+    let total = owed as f32 * h0;
+    let pushed = physics == Physics::Jostle || swirl_strength(physics, noise) > 0.0;
+    let n = if pushed {
+        (total / MAX_PUSHED_STEP - 1e-3).ceil().max(1.0) as u32
+    } else {
+        1
+    };
+    (n, total / n as f32)
+}
+
+/// OMASIM_TRACE_FRAMES=1 logs each frame's time step and physics steps (for checking pacing).
+pub fn trace_frames() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OMASIM_TRACE_FRAMES").is_some())
+}
+
+thread_local! {
+    static PROF: std::cell::RefCell<(f64, f64, u64, f64)> = const { std::cell::RefCell::new((0.0, 0.0, 0, 0.0)) };
+}
+
+type Stage = vk::PipelineStageFlags2;
+
+/// substeps, physics state, trails frame, and each output's id.
+type CacheKey = (u32, usize, usize, Vec<u64>);
+type Access = vk::AccessFlags2;
+
+struct Probe {
+    scene_id: u64,
+    images: Vec<Image>,
+    buf: Buffer,
+}
+
+struct Targets {
+    scene: Image,
+    depth: Image,
+    bright: Image,
+    h: Vec<Image>,
+    v: Vec<Image>,
+    history: [Image; 2],
+    _placeholder: Image,
+    sizes: Vec<(u32, u32)>,
+    highpass_set: vk::DescriptorSet,
+    blur_sets: Vec<vk::DescriptorSet>,
+    final_sets: [vk::DescriptorSet; 2],
+}
+
+/// A frame's destination: a swapchain image or an offscreen image, and the layout it's
+/// left in for whoever uses it next.
+struct Out {
+    /// Unique for the image's lifetime (handles can be reused), for the command cache.
+    id: u64,
+    image: vk::Image,
+    view: vk::ImageView,
+    after: (vk::ImageLayout, Stage, Access),
+    /// Its size in pixels; the final pass draws at it.
+    extent: (u32, u32),
+    shade: crate::vk::Shade,
+}
+
+pub struct Renderer {
+    gpu: Rc<Gpu>,
+    pub export: Export,
+    width: u32,
+    height: u32,
+    uniforms: Vec<Buffer>,
+    blur_u: Vec<Buffer>,
+    _storage: Vec<Buffer>,
+    layouts: Vec<vk::DescriptorSetLayout>,
+    formation_l: vk::DescriptorSetLayout,
+    post_tex_l: vk::DescriptorSetLayout,
+    formation_pl: vk::PipelineLayout,
+    physics_pl: vk::PipelineLayout,
+    scene_pl: vk::PipelineLayout,
+    post_pl: vk::PipelineLayout,
+    formation: vk::Pipeline,
+    physics: vk::Pipeline,
+    scene: vk::Pipeline,
+    highpass: vk::Pipeline,
+    blur: vk::Pipeline,
+    final_plain: vk::Pipeline,
+    final_trails: vk::Pipeline,
+    finish_history: vk::Pipeline,
+    static_pool: vk::DescriptorPool,
+    target_pool: vk::DescriptorPool,
+    formation_set: vk::DescriptorSet,
+    physics_sets: [vk::DescriptorSet; 2],
+    frame_sets: Vec<vk::DescriptorSet>,
+    scene_sets: [vk::DescriptorSet; 2],
+    blur_u_sets: Vec<vk::DescriptorSet>,
+    sampler: vk::Sampler,
+    targets: Option<Targets>,
+    /// The small images and buffer `probe` reads the frame's colours through, for the
+    /// scene image they were made for.
+    probe: Option<Probe>,
+    /// Recorded frames, replayed as they are: a frame only differs by its outputs, the
+    /// number of physics substeps and the two ping-pong parities, so after the first few
+    /// frames nothing is recorded at all.
+    cache: std::collections::HashMap<CacheKey, vk::CommandBuffer>,
+    /// Physics steps owed, as a fraction carried between frames (see `submit`).
+    step_debt: f32,
+    /// Simulate and draw only every stride-th particle (performance mode's lighter wallpaper).
+    stride: u32,
+    grow: f32,
+    square: bool,
+    /// Places unsimulated particles on their targets in the next frame that steps (see
+    /// physics.wgsl).
+    snap: u32,
+    fence: vk::Fence,
+    state: usize,   // which position/velocity buffer is current
+    history: usize, // which trails texture holds the last frame
+    seed: u32,
+}
+
+fn vkerr(what: &'static str) -> impl Fn(vk::Result) -> String {
+    move |e| format!("{}: {}", what, e)
+}
+
+fn set_layout(
+    gpu: &Gpu,
+    entries: &[(vk::DescriptorType, vk::ShaderStageFlags)],
+) -> Result<vk::DescriptorSetLayout, String> {
+    let b: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, &(t, s))| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(i as u32)
+                .descriptor_type(t)
+                .descriptor_count(1)
+                .stage_flags(s)
+        })
+        .collect();
+    unsafe {
+        gpu.device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&b),
+            None,
+        )
+    }
+    .map_err(vkerr("vkCreateDescriptorSetLayout"))
+}
+
+fn pipeline_layout(
+    gpu: &Gpu,
+    sets: &[vk::DescriptorSetLayout],
+) -> Result<vk::PipelineLayout, String> {
+    unsafe {
+        gpu.device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().set_layouts(sets),
+            None,
+        )
+    }
+    .map_err(vkerr("vkCreatePipelineLayout"))
+}
+
+fn compute_pipeline(
+    gpu: &Gpu,
+    layout: vk::PipelineLayout,
+    src: &str,
+) -> Result<vk::Pipeline, String> {
+    let module = gpu.shader_module(&Gpu::spirv(src)?)?;
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(c"main");
+    let r = unsafe {
+        gpu.device.create_compute_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(layout)],
+            None,
+        )
+    };
+    unsafe { gpu.device.destroy_shader_module(module, None) };
+    r.map(|p| p[0])
+        .map_err(|(_, e)| format!("compute pipeline: {}", e))
+}
+
+struct GraphicsDesc<'a> {
+    vs: &'a str,
+    fs: &'a str,
+    colors: &'a [vk::Format],
+    depth: bool,
+    cull: bool,
+}
+
+fn graphics_pipeline(
+    gpu: &Gpu,
+    layout: vk::PipelineLayout,
+    module: vk::ShaderModule,
+    d: &GraphicsDesc,
+) -> Result<vk::Pipeline, String> {
+    let (vs, fs) = (v::cstring(d.vs), v::cstring(d.fs));
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(module)
+            .name(&vs),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(module)
+            .name(&fs),
+    ];
+    let vi = vk::PipelineVertexInputStateCreateInfo::default();
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let vp = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    // wgpu's defaults, which the shaders were written against: counter-clockwise front
+    // faces, with the viewport flipped (see `viewport`).
+    let rs = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(if d.cull {
+            vk::CullModeFlags::BACK
+        } else {
+            vk::CullModeFlags::NONE
+        })
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(d.depth)
+        .depth_write_enable(d.depth)
+        .depth_compare_op(vk::CompareOp::LESS);
+    let blend: Vec<_> = d
+        .colors
+        .iter()
+        .map(|_| {
+            vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+        })
+        .collect();
+    let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
+    let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+    let mut rendering = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(d.colors)
+        .depth_attachment_format(if d.depth {
+            DEPTH
+        } else {
+            vk::Format::UNDEFINED
+        });
+    let ci = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vi)
+        .input_assembly_state(&ia)
+        .viewport_state(&vp)
+        .rasterization_state(&rs)
+        .multisample_state(&ms)
+        .depth_stencil_state(&ds)
+        .color_blend_state(&cb)
+        .dynamic_state(&dy)
+        .layout(layout)
+        .push_next(&mut rendering);
+    unsafe {
+        gpu.device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[ci], None)
+    }
+    .map(|p| p[0])
+    .map_err(|(_, e)| format!("{}: {}", d.fs, e))
+}
+
+fn formation_src(export: &Export) -> String {
+    format!(
+        "{}\nconst LOOP_BUDGET: u32 = {}u;\n{}\n{}\n{}",
+        COMMON,
+        wgsl::LOOP_BUDGET,
+        wgsl::PRELUDE,
+        export.compiled.wgsl,
+        FORMATION
+    )
+}
+
+fn as_bytes(data: &[[f32; 4]]) -> &[u8] {
+    bytemuck::cast_slice(data)
+}
+
+impl Renderer {
+    pub fn new(gpu: Rc<Gpu>, export: Export, width: u32, height: u32) -> Result<Self, String> {
+        let g = &*gpu;
+        let d = &g.device;
+        let count = export.count as usize;
+        let ub = vk::BufferUsageFlags::UNIFORM_BUFFER;
+        let sb = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let uniforms = (0..MAX_OUTPUTS)
+            .map(|_| Buffer::mapped(&gpu, std::mem::size_of::<FrameUniform>() as u64, ub))
+            .collect::<Result<Vec<_>, _>>()?;
+        let blur_u = (0..2 * NMIPS)
+            .map(|_| Buffer::mapped(&gpu, std::mem::size_of::<BlurUniform>() as u64, ub))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Particles start scattered through a 100-unit cube and fly into the formation.
+        let mut rng = 0x9e3779b9u32;
+        let mut rand = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng as f32 / 4294967296.0
+        };
+        let start: Vec<[f32; 4]> = (0..count)
+            .map(|_| {
+                [
+                    (rand() - 0.5) * 100.0,
+                    (rand() - 0.5) * 100.0,
+                    (rand() - 0.5) * 100.0,
+                    1.0,
+                ]
+            })
+            .collect();
+        let zeros = vec![[0.0f32; 4]; count];
+        let green = wgsl::hex_to_linear(0x00ff88);
+        let colors0: Vec<[f32; 4]> =
+            vec![[green[0] as f32, green[1] as f32, green[2] as f32, 1.0]; count];
+        // targets, colors, pos0, pos1, vel0, vel1
+        let storage = [&start, &colors0, &start, &start, &zeros, &zeros]
+            .iter()
+            .map(|data| Buffer::with_data(&gpu, sb, as_bytes(data)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (targets_b, colors_b, pos, vel) = (
+            &storage[0],
+            &storage[1],
+            [&storage[2], &storage[3]],
+            [&storage[4], &storage[5]],
+        );
+
+        let cs = vk::ShaderStageFlags::COMPUTE;
+        let vs = vk::ShaderStageFlags::VERTEX;
+        let fs = vk::ShaderStageFlags::FRAGMENT;
+        let u = vk::DescriptorType::UNIFORM_BUFFER;
+        let s = vk::DescriptorType::STORAGE_BUFFER;
+        let tex = vk::DescriptorType::SAMPLED_IMAGE;
+        let formation_l = set_layout(g, &[(u, cs), (s, cs), (s, cs)])?;
+        let physics_l = set_layout(g, &[(u, cs), (s, cs), (s, cs), (s, cs), (s, cs), (s, cs)])?;
+        let frame_l = set_layout(g, &[(u, vs | fs)])?;
+        let scene_l = set_layout(g, &[(s, vs), (s, vs), (s, vs)])?;
+        let post_tex_l = set_layout(
+            g,
+            &[
+                (tex, fs),
+                (vk::DescriptorType::SAMPLER, fs),
+                (tex, fs),
+                (tex, fs),
+                (tex, fs),
+                (tex, fs),
+                (tex, fs),
+                (tex, fs),
+            ],
+        )?;
+        let blur_l = set_layout(g, &[(u, fs)])?;
+        let formation_pl = pipeline_layout(g, &[formation_l])?;
+        let physics_pl = pipeline_layout(g, &[physics_l])?;
+        let scene_pl = pipeline_layout(g, &[frame_l, scene_l])?;
+        let post_pl = pipeline_layout(g, &[frame_l, post_tex_l, blur_l])?;
+
+        let formation = compute_pipeline(g, formation_pl, &formation_src(&export))?;
+        let physics = compute_pipeline(g, physics_pl, &format!("{}\n{}", COMMON, PHYSICS))?;
+        let scene_mod = g.shader_module(&Gpu::spirv(&format!("{}\n{}", COMMON, SCENE))?)?;
+        let scene = graphics_pipeline(
+            g,
+            scene_pl,
+            scene_mod,
+            &GraphicsDesc {
+                vs: "vs_scene",
+                fs: "fs_scene",
+                colors: &[g.hdr],
+                depth: true,
+                cull: false,
+            },
+        );
+        unsafe { d.destroy_shader_module(scene_mod, None) };
+        let scene = scene?;
+        let post_mod = g.shader_module(&Gpu::spirv(&format!("{}\n{}", COMMON, POST))?)?;
+        let quad = |fs: &str, colors: &[vk::Format]| {
+            graphics_pipeline(
+                g,
+                post_pl,
+                post_mod,
+                &GraphicsDesc {
+                    vs: "vs_quad",
+                    fs,
+                    colors,
+                    depth: false,
+                    cull: false,
+                },
+            )
+        };
+        let pipes = [
+            quad("fs_highpass", &[g.hdr]),
+            quad("fs_blur", &[g.hdr]),
+            quad("fs_final", &[OUT_FORMAT]),
+            quad("fs_final_trails", &[OUT_FORMAT, g.hdr]),
+            quad("fs_finish_history", &[OUT_FORMAT]),
+        ];
+        unsafe { d.destroy_shader_module(post_mod, None) };
+        let [highpass, blur, final_plain, final_trails, finish_history] = pipes;
+        let (highpass, blur, final_plain, final_trails, finish_history) = (
+            highpass?,
+            blur?,
+            final_plain?,
+            final_trails?,
+            finish_history?,
+        );
+
+        let sizes = |list: &[(vk::DescriptorType, u32)]| {
+            list.iter()
+                .map(|&(t, n)| vk::DescriptorPoolSize {
+                    ty: t,
+                    descriptor_count: n,
+                })
+                .collect::<Vec<_>>()
+        };
+        let static_pool = unsafe {
+            d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(32)
+                    .pool_sizes(&sizes(&[(u, 32), (s, 24)])),
+                None,
+            )
+        }
+        .map_err(vkerr("vkCreateDescriptorPool"))?;
+        let target_pool = unsafe {
+            d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(16)
+                    .pool_sizes(&sizes(&[(tex, 112), (vk::DescriptorType::SAMPLER, 16)])),
+                None,
+            )
+        }
+        .map_err(vkerr("vkCreateDescriptorPool"))?;
+        let alloc = |pool: vk::DescriptorPool, layouts: &[vk::DescriptorSetLayout]| unsafe {
+            d.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(layouts),
+            )
+            .map_err(vkerr("vkAllocateDescriptorSets"))
+        };
+        let formation_set = alloc(static_pool, &[formation_l])?[0];
+        let ps = alloc(static_pool, &[physics_l, physics_l])?;
+        let frame_sets = alloc(static_pool, &[frame_l; MAX_OUTPUTS])?;
+        let ss = alloc(static_pool, &[scene_l, scene_l])?;
+        let blur_u_sets = alloc(static_pool, &[blur_l; 2 * NMIPS])?;
+
+        // Static descriptors: they never change, so nothing is bound per frame beyond the
+        // sets themselves.
+        let buf = |set: vk::DescriptorSet, binding: u32, ty: vk::DescriptorType, b: &Buffer| {
+            (set, binding, ty, b.info())
+        };
+        let mut writes = vec![
+            buf(formation_set, 0, u, &uniforms[0]),
+            buf(formation_set, 1, s, targets_b),
+            buf(formation_set, 2, s, colors_b),
+        ];
+        for st in 0..2 {
+            let dst = 1 - st;
+            writes.extend([
+                buf(ps[st], 0, u, &uniforms[0]),
+                buf(ps[st], 1, s, targets_b),
+                buf(ps[st], 2, s, pos[st]),
+                buf(ps[st], 3, s, vel[st]),
+                buf(ps[st], 4, s, pos[dst]),
+                buf(ps[st], 5, s, vel[dst]),
+                buf(ss[st], 0, s, pos[st]),
+                buf(ss[st], 1, s, targets_b),
+                buf(ss[st], 2, s, colors_b),
+            ]);
+        }
+        for k in 0..MAX_OUTPUTS {
+            writes.push(buf(frame_sets[k], 0, u, &uniforms[k]));
+        }
+        for i in 0..2 * NMIPS {
+            writes.push(buf(blur_u_sets[i], 0, u, &blur_u[i]));
+        }
+        let infos: Vec<[vk::DescriptorBufferInfo; 1]> = writes.iter().map(|w| [w.3]).collect();
+        let vw: Vec<_> = writes
+            .iter()
+            .zip(&infos)
+            .map(|(w, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(w.0)
+                    .dst_binding(w.1)
+                    .descriptor_type(w.2)
+                    .buffer_info(info)
+            })
+            .collect();
+        unsafe { d.update_descriptor_sets(&vw, &[]) };
+
+        let sampler = unsafe {
+            d.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .max_lod(0.25),
+                None,
+            )
+        }
+        .map_err(vkerr("vkCreateSampler"))?;
+        let fence = unsafe {
+            d.create_fence(
+                &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                None,
+            )
+        }
+        .map_err(vkerr("vkCreateFence"))?;
+
+        let mut r = Renderer {
+            gpu: gpu.clone(),
+            export,
+            width,
+            height,
+            uniforms,
+            blur_u,
+            _storage: storage,
+            layouts: vec![formation_l, physics_l, frame_l, scene_l, post_tex_l, blur_l],
+            formation_l,
+            post_tex_l,
+            formation_pl,
+            physics_pl,
+            scene_pl,
+            post_pl,
+            formation,
+            physics,
+            scene,
+            highpass,
+            blur,
+            final_plain,
+            final_trails,
+            finish_history,
+            static_pool,
+            target_pool,
+            formation_set,
+            physics_sets: [ps[0], ps[1]],
+            frame_sets,
+            scene_sets: [ss[0], ss[1]],
+            blur_u_sets,
+            sampler,
+            targets: None,
+            probe: None,
+            cache: Default::default(),
+            step_debt: 0.0,
+            stride: 1,
+            grow: 1.0,
+            square: false,
+            snap: 0,
+            fence,
+            state: 0,
+            history: 0,
+            seed: 1,
+        };
+        let _ = r.formation_l;
+        r.make_targets()?;
+        Ok(r)
+    }
+
+    /// Forgets the recorded frames (the targets or a pipeline changed).
+    fn invalidate(&mut self) {
+        self.wait();
+        let cmds: Vec<_> = self.cache.drain().map(|(_, c)| c).collect();
+        if !cmds.is_empty() {
+            unsafe { self.gpu.device.free_command_buffers(self.gpu.pool, &cmds) };
+        }
+    }
+
+    fn wait(&self) {
+        unsafe {
+            let _ = self
+                .gpu
+                .device
+                .wait_for_fences(&[self.fence], true, u64::MAX);
+        }
+    }
+
+    /// Switches formation without resetting the particles, so they fly from the old
+    /// formation into the new one. Returns false when it can't (a different particle
+    /// count, or the shader failed to build); build a new Renderer then.
+    pub fn set_export(&mut self, export: Export) -> bool {
+        if export.count != self.export.count {
+            return false;
+        }
+        let Ok(p) = compute_pipeline(&self.gpu, self.formation_pl, &formation_src(&export)) else {
+            return false;
+        };
+        self.invalidate();
+        unsafe { self.gpu.device.destroy_pipeline(self.formation, None) };
+        self.formation = p;
+        self.export = export;
+        true
+    }
+
+    fn make_targets(&mut self) -> Result<(), String> {
+        let gpu = self.gpu.clone();
+        let d = &gpu.device;
+        let (w, h) = (self.width.max(1), self.height.max(1));
+        let color = vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_DST;
+        let tex =
+            |size: (u32, u32)| Image::new(&gpu, size, gpu.hdr, color, vk::ImageAspectFlags::COLOR);
+        self.targets = None;
+        unsafe { d.reset_descriptor_pool(self.target_pool, vk::DescriptorPoolResetFlags::empty()) }
+            .map_err(vkerr("vkResetDescriptorPool"))?;
+
+        // The scene is also read by `probe`.
+        let scene = Image::new(
+            &gpu,
+            (w, h),
+            gpu.hdr,
+            color | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+        let depth = Image::new(
+            &gpu,
+            (w, h),
+            DEPTH,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            vk::ImageAspectFlags::DEPTH,
+        )?;
+        // Bloom works from a quarter of the resolution down, halving per level. (Three's
+        // UnrealBloomPass starts at half; at a quarter, with kernels half as many texels
+        // wide, each level spans the same distance on screen for about a quarter of the
+        // work, and looks the same.)
+        let mut sizes = Vec::new();
+        let (mut rx, mut ry) = (
+            ((w as f32) / 4.0).round() as u32,
+            ((h as f32) / 4.0).round() as u32,
+        );
+        for _ in 0..NMIPS {
+            sizes.push((rx.max(1), ry.max(1)));
+            rx = ((rx as f32) / 2.0).round() as u32;
+            ry = ((ry as f32) / 2.0).round() as u32;
+        }
+        let bright = tex(sizes[0])?;
+        let hs = sizes
+            .iter()
+            .map(|&s| tex(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        let vs = sizes
+            .iter()
+            .map(|&s| tex(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        let history = [tex((w, h))?, tex((w, h))?];
+        // Unused slots get a 1x1 placeholder that no pass ever renders into.
+        let placeholder = tex((1, 1))?;
+
+        // Every sampled image starts cleared to black and ready to sample: the trails
+        // frame is read before it's first written.
+        gpu.one_time(|cmd| unsafe {
+            let all: Vec<_> = [&scene, &bright, &history[0], &history[1], &placeholder]
+                .into_iter()
+                .chain(hs.iter())
+                .chain(vs.iter())
+                .collect();
+            let to_dst: Vec<_> = all
+                .iter()
+                .map(|i| {
+                    barrier(
+                        i.image,
+                        vk::ImageAspectFlags::COLOR,
+                        (vk::ImageLayout::UNDEFINED, Stage::NONE, Access::NONE),
+                        (
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            Stage::CLEAR,
+                            Access::TRANSFER_WRITE,
+                        ),
+                    )
+                })
+                .collect();
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+            );
+            for i in &all {
+                d.cmd_clear_color_image(
+                    cmd,
+                    i.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &vk::ClearColorValue { float32: [0.0; 4] },
+                    &[v::range(vk::ImageAspectFlags::COLOR)],
+                );
+            }
+            let to_read: Vec<_> = all
+                .iter()
+                .map(|i| {
+                    barrier(
+                        i.image,
+                        vk::ImageAspectFlags::COLOR,
+                        (
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            Stage::CLEAR,
+                            Access::TRANSFER_WRITE,
+                        ),
+                        (
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            Stage::FRAGMENT_SHADER,
+                            Access::SHADER_SAMPLED_READ,
+                        ),
+                    )
+                })
+                .collect();
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_read),
+            );
+        })?;
+
+        let layouts = [self.post_tex_l; 3 + 2 * NMIPS];
+        let sets = unsafe {
+            d.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(self.target_pool)
+                    .set_layouts(&layouts),
+            )
+        }
+        .map_err(vkerr("vkAllocateDescriptorSets"))?;
+        let f = &placeholder;
+        let mut groups: Vec<(vk::DescriptorSet, [&Image; 7])> =
+            vec![(sets[0], [&scene, f, f, f, f, f, f])];
+        // Each level: horizontal from the level above (or the bright pass), then vertical.
+        for i in 0..NMIPS {
+            groups.push((
+                sets[1 + 2 * i],
+                [if i == 0 { &bright } else { &vs[i - 1] }, f, f, f, f, f, f],
+            ));
+            groups.push((sets[2 + 2 * i], [&hs[i], f, f, f, f, f, f]));
+        }
+        // Final: scene, the five bloom levels (composited there), and a trails frame.
+        let fin = 1 + 2 * NMIPS;
+        for k in 0..2 {
+            groups.push((
+                sets[fin + k],
+                [&scene, &vs[1], &vs[2], &vs[3], &vs[4], &vs[0], &history[k]],
+            ));
+        }
+        let ro = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        let infos: Vec<(
+            vk::DescriptorSet,
+            Vec<[vk::DescriptorImageInfo; 1]>,
+            [vk::DescriptorImageInfo; 1],
+        )> = groups
+            .iter()
+            .map(|(set, imgs)| {
+                let t = imgs
+                    .iter()
+                    .map(|i| {
+                        [vk::DescriptorImageInfo {
+                            sampler: vk::Sampler::null(),
+                            image_view: i.view,
+                            image_layout: ro,
+                        }]
+                    })
+                    .collect();
+                (
+                    *set,
+                    t,
+                    [vk::DescriptorImageInfo {
+                        sampler: self.sampler,
+                        image_view: vk::ImageView::null(),
+                        image_layout: vk::ImageLayout::UNDEFINED,
+                    }],
+                )
+            })
+            .collect();
+        let mut writes = vec![];
+        for (set, texes, samp) in &infos {
+            for (k, info) in texes.iter().enumerate() {
+                let binding = if k == 0 { 0 } else { k as u32 + 1 };
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(*set)
+                        .dst_binding(binding)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(info),
+                );
+            }
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(*set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(samp),
+            );
+        }
+        unsafe { d.update_descriptor_sets(&writes, &[]) };
+
+        let kernels = [2u32, 3, 4, 5, 6];
+        for i in 0..NMIPS {
+            let (bw, bh) = sizes[i];
+            let hu = BlurUniform {
+                dir_inv: [1.0 / bw as f32, 0.0, 0.0, 0.0],
+                radius: kernels[i],
+                pad: [0; 3],
+            };
+            let vu = BlurUniform {
+                dir_inv: [0.0, 1.0 / bh as f32, 0.0, 0.0],
+                radius: kernels[i],
+                pad: [0; 3],
+            };
+            self.blur_u[2 * i].write(0, bytemuck::bytes_of(&hu));
+            self.blur_u[2 * i + 1].write(0, bytemuck::bytes_of(&vu));
+        }
+        self.targets = Some(Targets {
+            scene,
+            depth,
+            bright,
+            h: hs,
+            v: vs,
+            history,
+            _placeholder: placeholder,
+            sizes,
+            highpass_set: sets[0],
+            blur_sets: sets[1..fin].to_vec(),
+            final_sets: [sets[fin], sets[fin + 1]],
+        });
+        self.history = 0;
+        Ok(())
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if (width, height) == (self.width, self.height) || width == 0 || height == 0 {
+            return;
+        }
+        self.invalidate();
+        self.width = width;
+        self.height = height;
+        if let Err(e) = self.make_targets() {
+            eprintln!("omasim: {}", e);
+        }
+    }
+
+    fn uniform(
+        &self,
+        p: &FrameParams,
+        dt: f32,
+        opacity: f32,
+        crop: (f32, f32),
+        out: &Out,
+    ) -> FrameUniform {
+        // Window rectangles from the surface's logical size to the output's pixels.
+        let sh = &out.shade;
+        let (sx, sy) = (
+            out.extent.0 as f32 / sh.logical.0.max(1.0),
+            out.extent.1 as f32 / sh.logical.1.max(1.0),
+        );
+        let mut rects = [[0.0f32; 4]; MAX_SHADE_RECTS];
+        let n = sh.rects.len().min(MAX_SHADE_RECTS);
+        for (r, s) in rects.iter_mut().zip(&sh.rects) {
+            *r = [s[0] * sx, s[1] * sy, s[2] * sx, s[3] * sy];
+        }
+        let e = &self.export;
+        let bloom = e.bloom;
+        let mut flags = 0;
+        if e.trails.is_some() {
+            flags |= 1;
+        }
+        if e.vignette.is_some() {
+            flags |= 2;
+        }
+        if bloom.is_some() {
+            flags |= 4;
+        }
+        if self.square {
+            flags |= 8;
+        }
+        let m = spring_step(e.physics, e.stiffness, e.damping, dt as f64);
+        FrameUniform {
+            view_proj: p.view_proj,
+            bg: [e.bg[0] as f32, e.bg[1] as f32, e.bg[2] as f32, 1.0],
+            time: p.time,
+            dt,
+            count: e.count,
+            seed: self.seed,
+            m_ee: m[0],
+            m_ev: m[1],
+            swirl: swirl_strength(e.physics, e.noise),
+            mode: match e.physics {
+                Physics::Glide => 0,
+                Physics::Elastic => 1,
+                Physics::Jostle => 2,
+                Physics::Flow => 3,
+            },
+            gain: p.gain,
+            k: p.k,
+            // AfterimagePass fades the last frame by `damp` once per frame, so trails would
+            // last longer at low frame rates. Scale it to the frame's length so a trail lasts
+            // as long as it does at 15 fps (the theme's rate), whatever the fps.
+            trails: e.trails.map(|d| d.powf(p.dt as f64 * 15.0)).unwrap_or(0.0) as f32,
+            opacity,
+            vig_offset: e.vignette.map(|v| v.0).unwrap_or(1.0) as f32,
+            vig_dark: e.vignette.map(|v| v.1).unwrap_or(0.0) as f32,
+            bloom_strength: bloom.map(|b| b.strength).unwrap_or(0.0) as f32,
+            bloom_radius: bloom.map(|b| b.radius).unwrap_or(0.0) as f32,
+            threshold: bloom.map(|b| b.threshold).unwrap_or(1.0) as f32,
+            m_ve: m[2],
+            flags,
+            stride: self.stride,
+            grow: self.grow,
+            snap: self.snap,
+            crop_x: crop.0,
+            crop_y: crop.1,
+            m_vv: m[3],
+            pad: [0.0; 3],
+            shade: if n > 0 {
+                sh.amount.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            shade_radius: sh.radius * sx,
+            shade_count: n as u32,
+            pad2: 0.0,
+            rects,
+        }
+    }
+
+    /// Advances the simulation by `p.dt` and draws the frame to each swapchain at its
+    /// opacity (premultiplied), then presents. The simulation, scene and bloom run once
+    /// however many outputs there are; each extra output costs one full-screen pass.
+    /// `before_present` runs between the submit and the present (presenting commits the
+    /// Wayland surface, so a frame callback has to be requested before it). Returns false
+    /// if nothing could be drawn.
+    pub fn frame(
+        &mut self,
+        outs: &mut [(&mut Swapchain, f32)],
+        p: &FrameParams,
+        before_present: impl FnOnce(),
+    ) -> bool {
+        assert!(outs.len() <= MAX_OUTPUTS);
+        self.wait();
+        let mut ready = vec![];
+        for (k, (sc, opacity)) in outs.iter_mut().enumerate() {
+            if let Some(i) = sc.acquire() {
+                ready.push((k, i, *opacity));
+            }
+        }
+        if ready.is_empty() {
+            return false;
+        }
+        let targets: Vec<(Out, f32)> = ready
+            .iter()
+            .map(|&(k, i, a)| {
+                let sc = &outs[k].0;
+                (
+                    Out {
+                        id: sc.ids[i as usize],
+                        image: sc.images[i as usize],
+                        view: sc.views[i as usize],
+                        after: (vk::ImageLayout::PRESENT_SRC_KHR, Stage::NONE, Access::NONE),
+                        extent: sc.extent,
+                        shade: sc.shade.clone(),
+                    },
+                    a,
+                )
+            })
+            .collect();
+        let waits: Vec<_> = ready.iter().map(|&(k, _, _)| outs[k].0.acquired).collect();
+        let signals: Vec<_> = ready
+            .iter()
+            .map(|&(k, i, _)| outs[k].0.drawn[i as usize])
+            .collect();
+        if let Err(e) = self.submit(&targets, p, &waits, &signals) {
+            eprintln!("omasim: {}", e);
+            return false;
+        }
+        before_present();
+        let swapchains: Vec<_> = ready.iter().map(|&(k, _, _)| outs[k].0.handle()).collect();
+        let indices: Vec<_> = ready.iter().map(|&(_, i, _)| i).collect();
+        let mut results = vec![vk::Result::SUCCESS; ready.len()];
+        let sd = self.gpu.swapchain_d.as_ref().expect("swapchain support");
+        let r = unsafe {
+            sd.queue_present(
+                self.gpu.queue,
+                &vk::PresentInfoKHR::default()
+                    .wait_semaphores(&signals)
+                    .swapchains(&swapchains)
+                    .image_indices(&indices)
+                    .results(&mut results),
+            )
+        };
+        for (n, &(k, _, _)) in ready.iter().enumerate() {
+            if matches!(
+                results[n],
+                vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR
+            ) || matches!(r, Err(vk::Result::ERROR_OUT_OF_DATE_KHR))
+            {
+                outs[k].0.stale = true;
+            }
+        }
+        true
+    }
+
+    /// Draws a frame into an offscreen image (screenshots and benchmarks), leaving it
+    /// ready to copy from.
+    pub fn frame_offscreen(&mut self, target: &Image, p: &FrameParams) -> Result<(), String> {
+        self.wait();
+        let out = Out {
+            id: target.id,
+            image: target.image,
+            view: target.view,
+            after: (
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                Stage::COPY,
+                Access::TRANSFER_READ,
+            ),
+            extent: target.extent,
+            shade: Default::default(),
+        };
+        self.submit(&[(out, 1.0)], p, &[], &[])
+    }
+
+    /// Waits for the last frame to finish (benchmarks).
+    pub fn finish(&self) {
+        let t = std::time::Instant::now();
+        self.wait();
+        PROF.with(|p| p.borrow_mut().3 += t.elapsed().as_secs_f64());
+    }
+
+    pub fn profile() -> String {
+        PROF.with(|p| {
+            let p = p.borrow();
+            let n = p.2.max(1) as f64;
+            format!(
+                "record {:.0}us submit {:.0}us wait {:.0}us",
+                p.0 / n * 1e6,
+                p.1 / n * 1e6,
+                p.3 / n * 1e6
+            )
+        })
+    }
+
+    fn submit(
+        &mut self,
+        outs: &[(Out, f32)],
+        p: &FrameParams,
+        waits: &[vk::Semaphore],
+        signals: &[vk::Semaphore],
+    ) -> Result<(), String> {
+        let t_start = std::time::Instant::now();
+        let gpu = self.gpu.clone();
+        let d = &gpu.device;
+        // Physics runs in fixed steps of about 1/60 s, whatever the frame rate: carry the fraction of a
+        // step over to the next frame. Above 60 fps some frames take no step, which keeps
+        // the simulation at its own speed rather than running it faster. After a stall
+        // (at most 8 steps catch up) the backlog is dropped rather than replayed.
+        let owed = physics_steps(&mut self.step_debt, p.dt, p.step_hz);
+        let (steps, h) = dispatches(
+            owed,
+            1.0 / p.step_hz,
+            self.export.physics,
+            self.export.noise,
+        );
+        if trace_frames() {
+            eprintln!(
+                "frame dt={:.5} owed={} steps={} h={:.5}",
+                p.dt, owed, steps, h
+            );
+        }
+        self.seed = self.seed.wrapping_mul(1103515245).wrapping_add(12345);
+        let scene = self
+            .targets
+            .as_ref()
+            .map(|t| t.scene.extent)
+            .unwrap_or((1, 1));
+        for (k, (o, opacity)) in outs.iter().enumerate() {
+            let u = self.uniform(p, h, *opacity, cover(scene, o.extent), o);
+            self.uniforms[k].write(0, bytemuck::bytes_of(&u));
+        }
+        let trails = self.export.trails.is_some();
+        let key: CacheKey = (
+            steps,
+            self.state,
+            self.history,
+            outs.iter().map(|(o, _)| o.id).collect(),
+        );
+        let cmd = match self.cache.get(&key) {
+            Some(&c) => c,
+            None => {
+                // Outputs come and go (swapchains are recreated): don't let old ones pile up.
+                if self.cache.len() >= 32 {
+                    self.invalidate();
+                }
+                let c = unsafe {
+                    d.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(gpu.pool)
+                            .command_buffer_count(1),
+                    )
+                }
+                .map_err(vkerr("vkAllocateCommandBuffers"))?[0];
+                self.record(c, outs, steps)?;
+                self.cache.insert(key, c);
+                c
+            }
+        };
+        if steps > 0 {
+            self.snap = 0;
+        }
+        self.state ^= (steps & 1) as usize;
+        if trails {
+            self.history = 1 - self.history;
+        }
+        let t_rec = std::time::Instant::now();
+        unsafe {
+            let wait_infos: Vec<_> = waits
+                .iter()
+                .map(|&s| {
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(s)
+                        .stage_mask(Stage::COLOR_ATTACHMENT_OUTPUT)
+                })
+                .collect();
+            let signal_infos: Vec<_> = signals
+                .iter()
+                .map(|&s| {
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(s)
+                        .stage_mask(Stage::ALL_COMMANDS)
+                })
+                .collect();
+            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+            d.reset_fences(&[self.fence])
+                .map_err(vkerr("vkResetFences"))?;
+            d.queue_submit2(
+                gpu.queue,
+                &[vk::SubmitInfo2::default()
+                    .wait_semaphore_infos(&wait_infos)
+                    .command_buffer_infos(&cbs)
+                    .signal_semaphore_infos(&signal_infos)],
+                self.fence,
+            )
+            .map_err(vkerr("vkQueueSubmit2"))?;
+        }
+        let t_sub = std::time::Instant::now();
+        PROF.with(|p| {
+            let mut p = p.borrow_mut();
+            p.0 += (t_rec - t_start).as_secs_f64();
+            p.1 += (t_sub - t_rec).as_secs_f64();
+            p.2 += 1;
+        });
+        Ok(())
+    }
+
+    /// Starts with every particle already in the formation instead of flying in.
+    pub fn settle(&mut self) {
+        self.snap = 1;
+    }
+
+    /// Particles simulated and drawn: all of them, or every stride-th.
+    fn drawn(&self) -> u32 {
+        self.export.count.div_ceil(self.stride)
+    }
+
+    /// Thins the particles out (1 = all of them) and sizes the rest (see particle_grow).
+    /// Recorded frames bake the counts in, so a new stride re-records them.
+    /// Square particles instead of discs.
+    pub fn set_square(&mut self, square: bool) {
+        self.square = square;
+    }
+
+    pub fn set_thinning(&mut self, stride: u32, grow: f32) {
+        self.grow = grow;
+        let stride = stride.clamp(1, 64);
+        if stride < self.stride && self.snap != 1 {
+            // Particles off the new grid haven't moved since thinning began.
+            self.snap = if stride == 1 { self.stride } else { 1 };
+        }
+        if stride != self.stride {
+            self.stride = stride;
+            self.invalidate();
+        }
+    }
+
+    /// Records a whole frame: simulation, scene, bloom and the final pass to each output.
+    fn record(
+        &self,
+        cmd: vk::CommandBuffer,
+        outs: &[(Out, f32)],
+        steps: u32,
+    ) -> Result<(), String> {
+        let d = &self.gpu.device;
+        let t = self.targets.as_ref().ok_or("no render targets")?;
+        let mut state = self.state;
+        let groups = self.drawn().div_ceil(64);
+        let color = vk::ImageAspectFlags::COLOR;
+        let attach = (
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            Stage::COLOR_ATTACHMENT_OUTPUT,
+            Access::COLOR_ATTACHMENT_WRITE,
+        );
+        let sampled = (
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            Stage::FRAGMENT_SHADER,
+            Access::SHADER_SAMPLED_READ,
+        );
+        let undefined = (
+            vk::ImageLayout::UNDEFINED,
+            Stage::COLOR_ATTACHMENT_OUTPUT,
+            Access::NONE,
+        );
+        let mem_barrier = |src: Stage, sa: Access, dst: Stage, da: Access| {
+            let m = [vk::MemoryBarrier2::default()
+                .src_stage_mask(src)
+                .src_access_mask(sa)
+                .dst_stage_mask(dst)
+                .dst_access_mask(da)];
+            unsafe {
+                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&m))
+            };
+        };
+        let images = |b: &[vk::ImageMemoryBarrier2]| unsafe {
+            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(b))
+        };
+        let viewport = |(w, h): (u32, u32)| unsafe {
+            // Flipped, as wgpu does, so the shaders' coordinates mean what they did there.
+            d.cmd_set_viewport(
+                cmd,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: h as f32,
+                    width: w as f32,
+                    height: -(h as f32),
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            d.cmd_set_scissor(
+                cmd,
+                0,
+                &[vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D {
+                        width: w,
+                        height: h,
+                    },
+                }],
+            );
+        };
+        let clear = vk::ClearValue {
+            color: vk::ClearColorValue { float32: [0.0; 4] },
+        };
+        let color_att = |view: vk::ImageView| {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(clear)
+        };
+        let render = |atts: &[vk::RenderingAttachmentInfo],
+                      size: (u32, u32),
+                      pipe: vk::Pipeline,
+                      sets: &[vk::DescriptorSet],
+                      layout: vk::PipelineLayout,
+                      draw: (u32, u32)| unsafe {
+            let area = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: size.0,
+                    height: size.1,
+                },
+            };
+            d.cmd_begin_rendering(
+                cmd,
+                &vk::RenderingInfo::default()
+                    .render_area(area)
+                    .layer_count(1)
+                    .color_attachments(atts),
+            );
+            viewport(size);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, sets, &[]);
+            d.cmd_draw(cmd, draw.0, draw.1, 0, 0);
+            d.cmd_end_rendering(cmd);
+        };
+        // A full-screen pass into an HDR target, left ready to sample.
+        let quad = |target: &Image,
+                    pipe: vk::Pipeline,
+                    tex: vk::DescriptorSet,
+                    blur: vk::DescriptorSet| {
+            images(&[barrier(target.image, color, undefined, attach)]);
+            render(
+                &[color_att(target.view)],
+                target.extent,
+                pipe,
+                &[self.frame_sets[0], tex, blur],
+                self.post_pl,
+                (3, 1),
+            );
+            images(&[barrier(target.image, color, attach, sampled)]);
+        };
+
+        unsafe {
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+                .map_err(vkerr("vkBeginCommandBuffer"))?;
+            // The previous frame's work is done (the fence); make its writes visible.
+            mem_barrier(
+                Stage::ALL_COMMANDS,
+                Access::MEMORY_WRITE,
+                Stage::ALL_COMMANDS,
+                Access::MEMORY_READ | Access::MEMORY_WRITE,
+            );
+
+            // Formation, then the physics substeps, each reading the last one's output.
+            let step = || {
+                mem_barrier(
+                    Stage::COMPUTE_SHADER,
+                    Access::SHADER_WRITE,
+                    Stage::COMPUTE_SHADER,
+                    Access::SHADER_READ | Access::SHADER_WRITE,
+                )
+            };
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.formation);
+            d.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.formation_pl,
+                0,
+                &[self.formation_set],
+                &[],
+            );
+            d.cmd_dispatch(cmd, groups, 1, 1);
+            step();
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.physics);
+            for _ in 0..steps {
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.physics_pl,
+                    0,
+                    &[self.physics_sets[state]],
+                    &[],
+                );
+                d.cmd_dispatch(cmd, groups, 1, 1);
+                step();
+                state = 1 - state;
+            }
+            mem_barrier(
+                Stage::COMPUTE_SHADER,
+                Access::SHADER_WRITE,
+                Stage::VERTEX_SHADER,
+                Access::SHADER_STORAGE_READ,
+            );
+            // The particles.
+            let depth_att = (
+                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS,
+                Access::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            );
+            images(&[
+                barrier(t.scene.image, color, undefined, attach),
+                barrier(
+                    t.depth.image,
+                    vk::ImageAspectFlags::DEPTH,
+                    (
+                        vk::ImageLayout::UNDEFINED,
+                        Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS,
+                        Access::NONE,
+                    ),
+                    depth_att,
+                ),
+            ]);
+            let size = t.scene.extent;
+            let area = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: size.0,
+                    height: size.1,
+                },
+            };
+            let catt = [color_att(t.scene.view)];
+            let datt = vk::RenderingAttachmentInfo::default()
+                .image_view(t.depth.view)
+                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .clear_value(vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: 1.0,
+                        stencil: 0,
+                    },
+                });
+            d.cmd_begin_rendering(
+                cmd,
+                &vk::RenderingInfo::default()
+                    .render_area(area)
+                    .layer_count(1)
+                    .color_attachments(&catt)
+                    .depth_attachment(&datt),
+            );
+            viewport(size);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.scene);
+            d.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.scene_pl,
+                0,
+                &[self.frame_sets[0], self.scene_sets[state]],
+                &[],
+            );
+            d.cmd_draw(cmd, 6, self.drawn(), 0, 0);
+            d.cmd_end_rendering(cmd);
+            images(&[barrier(t.scene.image, color, attach, sampled)]);
+            // Bloom.
+            if self.export.bloom.is_some() {
+                quad(
+                    &t.bright,
+                    self.highpass,
+                    t.highpass_set,
+                    self.blur_u_sets[0],
+                );
+                for i in 0..NMIPS {
+                    quad(
+                        &t.h[i],
+                        self.blur,
+                        t.blur_sets[2 * i],
+                        self.blur_u_sets[2 * i],
+                    );
+                    quad(
+                        &t.v[i],
+                        self.blur,
+                        t.blur_sets[2 * i + 1],
+                        self.blur_u_sets[2 * i + 1],
+                    );
+                }
+            }
+            // Final: scene + bloom, trails, background, vignette and tone, to each output.
+            let present = |o: &Out| barrier(o.image, color, attach, o.after);
+            let (prev, next) = (self.history, 1 - self.history);
+            let trails = self.export.trails.is_some();
+            for (k, (o, _)) in outs.iter().enumerate() {
+                let size = o.extent;
+                if trails && k == 0 {
+                    // The first output's pass also writes the new trails frame.
+                    let h = &t.history[next];
+                    images(&[
+                        barrier(o.image, color, undefined, attach),
+                        barrier(
+                            h.image,
+                            color,
+                            (
+                                vk::ImageLayout::UNDEFINED,
+                                Stage::FRAGMENT_SHADER,
+                                Access::NONE,
+                            ),
+                            attach,
+                        ),
+                    ]);
+                    render(
+                        &[color_att(o.view), color_att(h.view)],
+                        size,
+                        self.final_trails,
+                        &[self.frame_sets[0], t.final_sets[prev], self.blur_u_sets[0]],
+                        self.post_pl,
+                        (3, 1),
+                    );
+                    images(&[present(o), barrier(h.image, color, attach, sampled)]);
+                } else {
+                    // Without trails, from the scene; with them, any other output finishes
+                    // from the trails frame just written.
+                    let (pipe, set) = if trails {
+                        (self.finish_history, t.final_sets[next])
+                    } else {
+                        (self.final_plain, t.final_sets[0])
+                    };
+                    images(&[barrier(o.image, color, undefined, attach)]);
+                    render(
+                        &[color_att(o.view)],
+                        size,
+                        pipe,
+                        &[self.frame_sets[k], set, self.blur_u_sets[0]],
+                        self.post_pl,
+                        (3, 1),
+                    );
+                    images(&[present(o)]);
+                }
+            }
+            d.end_command_buffer(cmd)
+                .map_err(vkerr("vkEndCommandBuffer"))?;
+        }
+        Ok(())
+    }
+
+    /// A render target in the output format, for drawing frames that aren't shown.
+    pub fn offscreen(&self, w: u32, h: u32) -> Result<Image, String> {
+        Image::new(
+            &self.gpu,
+            (w, h),
+            OUT_FORMAT,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageAspectFlags::COLOR,
+        )
+    }
+
+    /// Draws a frame offscreen and returns it as RGBA8 pixels (screenshots and tests).
+    pub fn snapshot(&mut self, p: &FrameParams) -> Result<Vec<u8>, String> {
+        let (w, h) = (self.width, self.height);
+        let img = self.offscreen(w, h)?;
+        self.frame_offscreen(&img, p)?;
+        self.wait();
+        let buf = Buffer::mapped(
+            &self.gpu,
+            (w * h * 4) as u64,
+            vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        let d = &self.gpu.device;
+        self.gpu.one_time(|cmd| unsafe {
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: w,
+                    height: h,
+                    depth: 1,
+                });
+            d.cmd_copy_image_to_buffer(
+                cmd,
+                img.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                buf.buf,
+                &[region],
+            );
+        })?;
+        Ok(buf
+            .read()
+            .chunks(4)
+            .flat_map(|px| [px[2], px[1], px[0], 255])
+            .collect())
+    }
+
+    /// The last frame's colours, cheaply: the scene (the particles, before bloom and the
+    /// background) point-sampled by one blit to about 320 pixels wide and read back, the
+    /// same density the palette sampler uses. (Averaging down instead blends neighbouring
+    /// particles into hues that aren't on screen.) Called every few seconds after a frame,
+    /// it costs well under a millisecond of GPU time and leaves the frames themselves
+    /// untouched. RGBA8 in sRGB; None if the GPU can't blit the HDR format.
+    pub fn probe(&mut self) -> Option<Vec<u8>> {
+        let gpu = self.gpu.clone();
+        let need = vk::FormatFeatureFlags::BLIT_SRC;
+        let props = unsafe {
+            gpu.instance
+                .get_physical_device_format_properties(gpu.pdev, gpu.hdr)
+        };
+        if !props.optimal_tiling_features.contains(need) {
+            return None;
+        }
+        let (scene_id, extent) = self
+            .targets
+            .as_ref()
+            .map(|t| (t.scene.id, t.scene.extent))?;
+        if self.probe.as_ref().map(|p| p.scene_id) != Some(scene_id) {
+            self.probe = None;
+            let lw = extent.0.min(320);
+            let lh = ((extent.1 as u64 * lw as u64 / extent.0.max(1) as u64) as u32).max(1);
+            let usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+            // The blit also converts to 8 bits, so nothing has to decode half floats.
+            let images = vec![
+                Image::new(
+                    &gpu,
+                    (lw, lh),
+                    vk::Format::R8G8B8A8_UNORM,
+                    usage,
+                    vk::ImageAspectFlags::COLOR,
+                )
+                .ok()?,
+            ];
+            let buf = Buffer::mapped(
+                &gpu,
+                (lw * lh * 4) as u64,
+                vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .ok()?;
+            self.probe = Some(Probe {
+                scene_id,
+                images,
+                buf,
+            });
+        }
+        self.wait();
+        let t = self.targets.as_ref()?;
+        let p = self.probe.as_ref()?;
+        let d = &gpu.device;
+        let color = vk::ImageAspectFlags::COLOR;
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: color,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let corner = |(w, h): (u32, u32)| {
+            [
+                vk::Offset3D { x: 0, y: 0, z: 0 },
+                vk::Offset3D {
+                    x: w as i32,
+                    y: h as i32,
+                    z: 1,
+                },
+            ]
+        };
+        let sampled = (
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            Stage::FRAGMENT_SHADER,
+            Access::SHADER_SAMPLED_READ,
+        );
+        let src = (
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            Stage::BLIT | Stage::COPY,
+            Access::TRANSFER_READ,
+        );
+        let dst = (
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            Stage::BLIT,
+            Access::TRANSFER_WRITE,
+        );
+        let undefined = (vk::ImageLayout::UNDEFINED, Stage::NONE, Access::NONE);
+        gpu.one_time(|cmd| unsafe {
+            let images = |b: &[vk::ImageMemoryBarrier2]| {
+                d.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(b),
+                )
+            };
+            // The frame left the scene ready to sample; the next frame starts it afresh.
+            let mut b = vec![barrier(t.scene.image, color, sampled, src)];
+            b.extend(
+                p.images
+                    .iter()
+                    .map(|i| barrier(i.image, color, undefined, dst)),
+            );
+            images(&b);
+            let mut from = (t.scene.image, t.scene.extent);
+            for img in &p.images {
+                let blit = vk::ImageBlit::default()
+                    .src_subresource(layers)
+                    .src_offsets(corner(from.1))
+                    .dst_subresource(layers)
+                    .dst_offsets(corner(img.extent));
+                d.cmd_blit_image(
+                    cmd,
+                    from.0,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    img.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[blit],
+                    vk::Filter::NEAREST,
+                );
+                images(&[barrier(img.image, color, dst, src)]);
+                from = (img.image, img.extent);
+            }
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(layers)
+                .image_extent(vk::Extent3D {
+                    width: from.1.0,
+                    height: from.1.1,
+                    depth: 1,
+                });
+            d.cmd_copy_image_to_buffer(
+                cmd,
+                from.0,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                p.buf.buf,
+                &[region],
+            );
+        })
+        .ok()?;
+        let px = p.buf.read();
+        // Linear light to sRGB.
+        let level = |v: u8| ((v as f64 / 255.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+        Some(
+            px.chunks(4)
+                .flat_map(|c| [level(c[0]), level(c[1]), level(c[2]), 255])
+                .collect(),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn sizes(&self) -> Vec<(u32, u32)> {
+        self.targets
+            .as_ref()
+            .map(|t| t.sizes.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// An image layout transition with its synchronisation.
+fn barrier(
+    image: vk::Image,
+    aspect: vk::ImageAspectFlags,
+    from: (vk::ImageLayout, Stage, Access),
+    to: (vk::ImageLayout, Stage, Access),
+) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(from.1)
+        .src_access_mask(from.2)
+        .dst_stage_mask(to.1)
+        .dst_access_mask(to.2)
+        .old_layout(from.0)
+        .new_layout(to.0)
+        .image(image)
+        .subresource_range(v::range(aspect))
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        self.wait();
+        self.targets = None;
+        self.probe = None;
+        let d = &self.gpu.device;
+        unsafe {
+            for p in [
+                self.formation,
+                self.physics,
+                self.scene,
+                self.highpass,
+                self.blur,
+                self.final_plain,
+                self.final_trails,
+                self.finish_history,
+            ] {
+                d.destroy_pipeline(p, None);
+            }
+            for l in [
+                self.formation_pl,
+                self.physics_pl,
+                self.scene_pl,
+                self.post_pl,
+            ] {
+                d.destroy_pipeline_layout(l, None);
+            }
+            d.destroy_descriptor_pool(self.static_pool, None);
+            d.destroy_descriptor_pool(self.target_pool, None);
+            for l in &self.layouts {
+                d.destroy_descriptor_set_layout(*l, None);
+            }
+            d.destroy_sampler(self.sampler, None);
+            d.destroy_fence(self.fence, None);
+            let cmds: Vec<_> = self.cache.drain().map(|(_, c)| c).collect();
+            if !cmds.is_empty() {
+                d.free_command_buffers(self.gpu.pool, &cmds);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_merge_when_exact() {
+        let h = 1.0 / 60.0;
+        assert_eq!(dispatches(4, h, Physics::Elastic, 0.0).0, 1);
+        assert!((dispatches(4, h, Physics::Elastic, 0.0).1 - 4.0 * h).abs() < 1e-6);
+        assert_eq!(dispatches(4, h, Physics::Elastic, 0.5).0, 2);
+        assert_eq!(dispatches(2, h, Physics::Jostle, 0.0).0, 1);
+        assert_eq!(dispatches(4, h, Physics::Flow, 0.0).0, 2);
+        assert_eq!(dispatches(0, h, Physics::Elastic, 0.0).0, 0);
+        // One long step is the same as the short ones it replaces.
+        let one = spring_step(Physics::Elastic, 3.0, 0.1, 4.0 * h as f64);
+        let s = spring_step(Physics::Elastic, 3.0, 0.1, h as f64);
+        let (mut x, mut v) = (1.0f32, 0.3f32);
+        for _ in 0..4 {
+            (x, v) = (s[0] * x + s[1] * v, s[2] * x + s[3] * v);
+        }
+        assert!(
+            (one[0] + one[1] * 0.3 - x).abs() < 1e-5 && (one[2] + one[3] * 0.3 - v).abs() < 1e-4
+        );
+    }
+
+    /// One step of the matrix matches many tiny explicit steps of the same spring.
+    #[test]
+    fn spring_step_is_exact() {
+        for (k, d) in [(2.0, 0.08), (40.0, 0.01), (0.0, 0.2), (5.0, 0.3)] {
+            let m = spring_step(Physics::Elastic, k, d, 1.0 / 60.0);
+            let c = -(1.0f64 - d).ln() * 60.0;
+            let (mut x, mut v) = (1.0f64, 0.5f64);
+            let n = 100_000;
+            let h = 1.0 / 60.0 / n as f64;
+            for _ in 0..n {
+                let acc = -k * x - c * v;
+                x += v * h;
+                v += acc * h;
+            }
+            let (mx, mv) = (
+                m[0] as f64 + m[1] as f64 * 0.5,
+                m[2] as f64 + m[3] as f64 * 0.5,
+            );
+            assert!(
+                (mx - x).abs() < 1e-4 && (mv - v).abs() < 1e-3,
+                "k {} d {}: {} {} vs {} {}",
+                k,
+                d,
+                mx,
+                mv,
+                x,
+                v
+            );
+        }
+        // Lerp never overshoots.
+        let m = spring_step(Physics::Glide, 0.0, 0.0, 1.0 / 60.0);
+        let (mut x, mut v) = (1.0f32, 0.0f32);
+        for _ in 0..120 {
+            (x, v) = (m[0] * x + m[1] * v, m[2] * x + m[3] * v);
+            assert!(x >= -1e-4);
+        }
+        assert!(x.abs() < 0.01);
+    }
+
+    #[test]
+    fn mirrored_outputs_crop_to_fill() {
+        assert_eq!(cover((1920, 1080), (1920, 1080)), (1.0, 1.0));
+        // A 16:10 screen mirroring a 16:9 scene shows its full height and 90% of its width.
+        let (x, y) = cover((1920, 1080), (1920, 1200));
+        assert!((x - 0.9).abs() < 1e-4 && y == 1.0);
+        // An ultrawide shows the full width and 3/4 of the height.
+        let (x, y) = cover((1920, 1080), (2560, 1080));
+        assert!(x == 1.0 && (y - 0.75).abs() < 1e-4);
+    }
+
+    /// One frame drawn to targets of other shapes than the scene, each read back: the
+    /// formation stays round and centred in all of them (OMASIM_TEST_OUT=dir saves them).
+    #[test]
+    fn draws_one_frame_to_other_shapes() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        let text = "// @count 4000\nconst a = i / count * 6.2831853;\ntarget.set(Math.cos(a) * 30, Math.sin(a) * 30, 0);\ncolor.setRGB(1, 1, 1);\n";
+        let ex = crate::export::load(text, &Default::default()).unwrap();
+        let mut r = Renderer::new(gpu, ex, 960, 600).unwrap();
+        r.settle();
+        let cam = crate::camera::Camera::new(100.0, 0.0, 960.0 / 600.0);
+        let p = FrameParams {
+            time: 0.0,
+            dt: 1.0 / 30.0,
+            step_hz: 60.0,
+            view_proj: cam.view_proj(),
+            gain: 1.0,
+            k: 0.0,
+        };
+        // One target kept alive for all of them: the GPU is still drawing to it after
+        // each call returns.
+        let warm = r.offscreen(960, 600).unwrap();
+        for _ in 0..30 {
+            r.frame_offscreen(&warm, &p).unwrap();
+        }
+        for (w, h) in [(1280, 400), (400, 640), (960, 600)] {
+            let img = r.offscreen(w, h).unwrap();
+            r.frame_offscreen(&img, &FrameParams { dt: 0.0, ..p })
+                .unwrap();
+            r.wait();
+            let buf = Buffer::mapped(
+                &r.gpu,
+                (w * h * 4) as u64,
+                vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .unwrap();
+            let d = &r.gpu.device;
+            r.gpu
+                .one_time(|cmd| unsafe {
+                    let region = vk::BufferImageCopy::default()
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: w,
+                            height: h,
+                            depth: 1,
+                        });
+                    d.cmd_copy_image_to_buffer(
+                        cmd,
+                        img.image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        buf.buf,
+                        &[region],
+                    );
+                })
+                .unwrap();
+            let px: Vec<u8> = buf
+                .read()
+                .chunks(4)
+                .flat_map(|c| [c[2], c[1], c[0], 255])
+                .collect();
+            // The ring's lit extent, across and down: equal (round), and centred.
+            let lit = |x: u32, y: u32| px[((y * w + x) * 4) as usize] > 60;
+            let xs: Vec<u32> = (0..w).filter(|&x| (0..h).any(|y| lit(x, y))).collect();
+            let ys: Vec<u32> = (0..h).filter(|&y| (0..w).any(|x| lit(x, y))).collect();
+            let (ww, hh) = (xs.last().unwrap() - xs[0], ys.last().unwrap() - ys[0]);
+            assert!(
+                (ww as f64 / hh as f64 - 1.0).abs() < 0.08,
+                "{}x{}: ring {}x{}",
+                w,
+                h,
+                ww,
+                hh
+            );
+            assert!(
+                ((xs[0] + xs.last().unwrap()) as i64 - w as i64).abs() <= 4,
+                "{}x{} not centred across",
+                w,
+                h
+            );
+            assert!(
+                ((ys[0] + ys.last().unwrap()) as i64 - h as i64).abs() <= 4,
+                "{}x{} not centred down",
+                w,
+                h
+            );
+            if let Some(dir) = std::env::var_os("OMASIM_TEST_OUT") {
+                let f = std::fs::File::create(
+                    std::path::Path::new(&dir).join(format!("crop-{}x{}.png", w, h)),
+                )
+                .unwrap();
+                let mut e = png::Encoder::new(f, w, h);
+                e.set_color(png::ColorType::Rgba);
+                e.set_depth(png::BitDepth::Eight);
+                e.write_header().unwrap().write_image_data(&px).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn steady_steps_per_frame() {
+        // 15 fps on a 59.95 Hz display: every frame is 4 refreshes and takes 4 steps, for
+        // ten minutes, with no extra step creeping in.
+        let hz = 59.95;
+        let rate = physics_rate(hz);
+        let dt = (4.0 / hz) as f32;
+        let mut debt = 0.0;
+        for _ in 0..(15 * 600) {
+            assert_eq!(physics_steps(&mut debt, dt, rate), 4);
+        }
+        // 120 Hz at 120 fps: alternate frames step, one step per 1/60 s.
+        assert_eq!(physics_rate(120.0), 60.0);
+        let mut debt = 0.0;
+        let n: u32 = (0..120)
+            .map(|_| physics_steps(&mut debt, 1.0 / 120.0, 60.0))
+            .sum();
+        assert_eq!(n, 60);
+        // 144 Hz keeps 60 steps a second.
+        assert_eq!(physics_rate(144.0), 60.0);
+        let mut debt = 0.0;
+        let n: u32 = (0..144)
+            .map(|_| physics_steps(&mut debt, 1.0 / 144.0, 60.0))
+            .sum();
+        assert!((59..=61).contains(&n), "{}", n);
+    }
+}

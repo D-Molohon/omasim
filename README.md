@@ -1,0 +1,438 @@
+# Omasim
+
+Live particle formations as your Omarchy wallpaper and screensaver, drawn natively with
+Vulkan. A formation is a few lines of JavaScript saying where each particle goes; Omasim
+translates it into a GPU shader and runs it for tens of thousands of particles, so the
+wallpaper is the real simulation, not a recording, at a few percent of one core and GPU.
+
+Omasim comes with six formations of its own (Ocean Grid, Dipole Field, Breathing Lattice,
+Fibonacci Pulse, Star Tunnel and Hypernova) and reads formations you write as
+`.formation.js` files (the ones in `formations/` show the format). It can also import formations exported from
+[particles.casberry.in](https://particles.casberry.in) for your own use; Omasim ships none.
+
+```text
+~/.config/omarchy/themes/<theme>/
+  backgrounds/         stills; owe shows these whenever omasim is paused
+  live/
+    0-ocean-grid.formation.js   formations, in rotation order
+    1-dipole-field.formation.js
+    omasim.toml         optional: rotation, frame rate, camera, brightness, order
+```
+
+## How it works
+
+- `omasim daemon` (the `omasim` user service) watches the active Omarchy theme. When the
+  theme has formations in `live/` (`*.formation.js`, or imported `*.html` exports), it draws on a click-through layer-shell surface on the
+  **bottom** layer of each monitor: above owe's wallpaper, below every window and the bar's
+  popups. Themes without `live/` leave the desktop untouched.
+- No browser is involved. Omasim translates each formation's per-particle JavaScript into
+  a GPU compute shader, moves the particles with its own spring physics (each step solved
+  exactly, so it stays steady at any frame rate), adds bloom, trails and vignette, and
+  draws with Vulkan. Each frame's GPU commands
+  are recorded once and replayed, so a frame costs the CPU about 0.1 ms. The formation
+  code never runs as JavaScript, so it can't reach the network or your files, and every
+  loop shares a budget of 4096 steps per particle per frame, so a formation someone shares
+  can't hang the GPU with a loop that never ends.
+  Formations that use something the translator doesn't cover (classes, `switch`, custom
+  shaders or post passes) are listed with the reason and left out of the rotation.
+- Frames follow the display: Omasim draws on every Nth refresh (N = refresh / fps) and
+  sleeps between them. Omasim asks `owe status` every 2 s and stops drawing entirely when
+  owe would pause: screen locked, displays off, a fullscreen window, and on battery if
+  `pause_on_battery = true`. owe's still shows instead.
+- Formations rotate every `interval` seconds, in the theme's order, skipping any you've
+  turned off. When the rotation moves on, the particles fly from one formation into the
+  next. Changes to `omasim.toml` or `live/` apply within a second, and a theme switch takes
+  effect immediately.
+- `omasim-screensaver` fades the wallpaper's formation in over everything: an overlay
+  above the windows and the bar on each screen, drawn from the same simulation as the
+  wallpaper, so it starts from exactly what's on screen and fades in over 2.5 s. A hidden
+  1×1 stand-in window carries Omarchy's screensaver app id, which is how the idle service
+  tracks it and keeps the lock timer armed. Any key, click or mouse movement fades it out
+  in 0.2 s; there's nothing to catch up, so you're straight back to what you were doing.
+  It exits 1 when the theme isn't live, so it chains with the stock screensaver:
+  `omasim-screensaver || omarchy-launch-screensaver`.
+
+## Window colours
+
+With `follow_colors` on (the default), window borders and the bar's accent take the
+colours of the formation on screen, and change with it. Hyprland gets the new border
+gradient as an `eval` request (the same `hl.config` call a theme's hyprland.lua makes)
+and the shell recolours in place through its `applyTheme` IPC call. Both go straight to
+their sockets, with no `hyprctl` or `omarchy-shell` process started: nothing reloads, the
+borders change within about 10 ms of a switch, and the shell starts its own colour fade
+10 to 15 ms after that. A formation's colours come
+from its table in omasim.toml:
+
+```toml
+[2-breathing-lattice]
+border = "#3ee8b0 #2fb4f5"   # active-border gradient stops
+accent = "#2fb4f5"           # the bar's accent (defaults to the first border colour)
+```
+
+Formations without them lend their own, worked out ahead of time: in the background,
+`omasim palette` renders each formation in the rotation offscreen, four seconds in (about
+100 ms each), and takes its strongest hues, so the colours are ready the moment the
+formation switches. Panel and notification borders follow the gradient too, since the
+theme points them at it.
+
+The colours also keep up as a formation changes on its own (`live_colors`, on by
+default). Every 3 s the wallpaper point-samples its last frame: one blit to a 320-pixel
+copy, read back, well under a millisecond and no measurable CPU. The new colours apply
+only when the accent's hue has moved 24° or more, or a border colour has been replaced,
+in two readings in a row, so a passing flicker never recolours the desktop. A formation
+with `border`/`accent` in its table keeps those. Turning `follow_colors` off, switching
+theme, or stopping the service (`omasim restore-colors` runs as it stops) puts the theme's
+own colours back.
+
+## Several monitors
+
+Every monitor shows the same simulation by default. It runs once, at the largest
+monitor's resolution, and each other monitor gets one extra full-screen pass, showing the
+middle of the scene cropped to its own shape (nothing is stretched; a 16:10 screen beside
+a 16:9 one loses a sliver at the sides). Frames are drawn no faster than the slowest of
+them refreshes.
+
+With `screens = "independent"` (or **Same on every screen** off in the widget's
+formations view, or `omasim screens independent`), each monitor runs its own simulation,
+and can be given a formation of its own: pick the screen in the formations view, then
+click a formation, or `omasim screen HDMI-A-1 hypernova`. A screen without one follows the
+rotation; **Back to the rotation** (or `omasim screen HDMI-A-1 follow`) puts it back.
+Window colours follow the rotation's formation. Monitors can be plugged in and out at any
+time; in mirror mode the simulation moves to whichever monitor is now the largest,
+without restarting.
+
+## Particles
+
+Omasim draws 75% of each formation's particles by default (the **Particles** slider, or
+`particles` in config.toml, 50% to 100%). Formations spread their particles over the
+shape, so fewer keeps it evenly filled, just a little sparser, and costs the GPU less: on
+an Iris Xe at 1920x1200, 75% saves 8 to 13% of each frame's GPU time and 50% saves 11 to
+27%. The bloom and the other full-screen passes cost the same whatever the count, so the
+saving is less than the share dropped.
+
+Each particle is a small disc facing the camera, or a square with **Square particles** in
+the panel (`particle_shape = "square"`). The two cover the same area, so a formation
+looks as bright either way.
+
+## Low battery
+
+At 20% or less on battery (`low_battery_level`), performance mode comes on by itself, and
+it goes off again on the charger (or once the battery is 5 points above the level). The
+subtitle says LOW BATTERY while it's on for that reason.
+
+- Turning it off by hand while the battery is low keeps it off until the battery recovers.
+- **Shift-click** the speedometer (or add `--always`: `omasim performance off --always`) to
+  make the choice stick: leaving performance mode that way turns the low-battery switch
+  off for good, and entering it that way turns the switch back on. It's remembered in
+  `~/.config/omasim/config.toml`.
+- The panel's auto performance view (the 󰁨 button) has an **On low battery** switch, and
+  `omasim set low_battery false` does the same.
+
+## Blur
+
+Hyprland blurs what's behind see-through surfaces (Omarchy's Glassy bar and glassy
+windows and terminals), and caches that blur while the wallpaper is still. A moving
+wallpaper invalidates it on every frame, and re-blurring the screen costs far more than
+Omasim's own drawing: on an Intel Iris Xe, about 30% of the GPU against Omasim's 5%. So
+while the wallpaper moves, Omasim turns Hyprland's blur off, and turns it back on when the
+wallpaper stops (paused, frozen in performance mode, locked, or Omasim stopped). It's a
+runtime change only: your Hyprland config is never written, and a config reload is
+picked up. See-through surfaces show the particles unblurred meanwhile. To keep the blur
+and pay for it, set `pause_blur = false`.
+
+Without the blur, moving particles behind see-through terminals make text harder to
+read, and a terminal's own opacity can't be raised while it runs. So Omasim darkens its
+own drawing behind each window on screen (rounded like Hyprland's corners), which reads
+like a more opaque window: the panel's **Window opacity** slider, or `window_shade`, from
+0 (as the glass leaves it) to 1 (solid). Behind a 65% terminal, the default 0.5 looks like
+about 82%.
+
+## Performance mode
+
+The speedometer button in the panel (or `omasim performance`) gets the wallpaper out of a game's
+way. The bar icon turns into a speedometer while it's on. The panel keeps one list of
+settings: the ones performance mode changes (frame rate, particles) show its values in the
+accent colour, with its own (keep it moving, resolution) beside them. They apply live and
+are kept with Save, like the rest:
+
+```toml
+performance_motion = true      # keep it moving (false: the formation's still image)
+performance_fps = 15           # moving: frame-rate cap
+performance_particles = 0.25   # moving: share of each formation's particles drawn
+performance_scale = 0.5        # moving: share of the screen's resolution rendered
+```
+
+**Moving** (the default) keeps the formation going at up to 15 fps, with an evenly spread
+quarter of the formation's particles (the formation reloads with that many) drawn larger so the shape still reads, rendered at half
+resolution and scaled up by the compositor. In Omasim's benchmark on the i7-1185G7 (`omasim
+bench`), a frame of omasim's own formations takes 0.3 to 0.9 ms of GPU time this way,
+against 0.8 to 1.3 ms for the full wallpaper, at half the frame rate. The screensaver keeps the same frame rate, particles
+and resolution (performance mode may be on for a low battery rather than a game).
+
+**Frozen** shows the formation's own still from the theme's `backgrounds/` (the one
+owe shows whenever Omasim isn't drawing; Omasim renders one for any formation without it,
+such as a newly imported one, as `<formation>.png`), then drops the surfaces, renderer and Vulkan
+device: 0% CPU, 0% GPU, no GPU memory, waking every 2 s only to answer the bar. No screensaver starts on top of it.
+
+Either way, leaving performance mode brings the full wallpaper back at once, with the
+particles that sat out already in the formation rather than flying back into it. Fullscreen games
+already pause Omasim without it (owe reports them); performance mode is for windowed and
+borderless ones.
+
+### Auto performance mode
+
+Performance mode turns itself on while a listed program runs, and back off once the
+programs that turned it on have all closed. Out of the box the list is Steam, Battle.net
+and Minecraft (its launchers and the game itself); the panel's 󰁨 button opens it, where
+each app has its own switch, apps can be added by program name or removed, and the whole
+thing can be turned off. In omasim.toml:
+
+```toml
+auto_performance = true
+performance_apps = "Steam, Battle.net, !Minecraft, lutris"   # ! = listed but off
+```
+
+Omasim looks at the running processes every two seconds. A program matches by its name
+(or the start of it: "Battle.net" finds `Battle.net Launcher.exe` under Wine). Turning
+performance mode on by hand keeps it on until you turn it off; turning it off while a
+listed app runs keeps it off until those apps close.
+
+## Install
+
+```sh
+bin/install                                  # builds and installs the Arch package
+systemctl --user enable --now omasim
+```
+
+Then make your theme live, from the bar widget's **Make this theme live** button or:
+
+```sh
+omasim init            # the current theme; or omasim init THEME
+```
+
+This puts Omasim's six formations into `~/.config/omarchy/themes/<theme>/live/` (for a
+built-in theme, Omarchy lays that folder over it) and they start straight away, each with
+a still image rendered for it. Add more with **Import from clipboard** in the formations
+list or `omasim import FILE`.
+
+Building needs a Rust toolchain (mise or rustup); the package itself needs only Vulkan,
+`owe`, `jq` and `wl-clipboard`.
+
+To use it as the screensaver, clone Omarchy's idle plugin (`omarchy plugin clone omarchy.idle`)
+and change its screensaver command to `omasim-screensaver || omarchy-launch-screensaver`.
+
+### Uninstall
+
+```sh
+sudo pacman -R omasim
+```
+
+Removing the package stops the service and puts your theme's border and bar colours (and
+Hyprland's blur, if Omasim had paused it) back. Then, if you linked the bar widget, remove
+`~/.config/omarchy/plugins/omasim` and run `omarchy restart shell`. Your themes keep their
+`live/` folders and `~/.config/omasim/` keeps the settings; delete them to remove every trace.
+
+### What it needs, and what it doesn't do
+
+- Omarchy on Hyprland. The wallpaper itself only needs a Wayland compositor with
+  layer-shell, but theme following, window colours, the blur pause and the darkening behind
+  windows talk to Omarchy and Hyprland.
+- A Vulkan 1.3 GPU and driver (Mesa's Intel or AMD drivers, or NVIDIA's). There is no
+  OpenGL or software fallback.
+- Not X11, and not other desktops' wallpaper systems.
+- Formations are a subset of JavaScript:
+  no strings, objects, classes, `switch`, or code that runs once rather than per particle.
+  Imported formations with custom shaders or extra render passes can't be drawn; Omasim
+  lists them with the reason.
+- No audio reactivity, mouse interaction, or text.
+
+## Bar widget
+
+`extras/omarchy-plugin/omasim` is an Omarchy shell bar widget for the wallpaper.
+
+- **Sliders** (the main view) change the running formation live: speed (down to frozen),
+  orbit, camera distance and height, brightness, highlight softening, frame rate, and
+  whether it dims with the screen. Click a slider's number to type a value instead (Enter
+  sets it, Esc cancels); typed values can go past the slider's ends where Omasim allows,
+  such as a distance of 600. Changes stay in memory, marked **unsaved**, until **Save to
+  theme** writes them into `live/omasim.toml` (keeping its comments); **Reset** drops
+  them. The frame-rate slider only offers rates that divide the screen's refresh rate
+  (15, 20, 30 and 60 at 60 Hz), and a typed rate snaps to the nearest of those.
+- **Formations** (click the formation's name or "1 / 7"; the arrow goes back): every
+  formation in rotation order. The switch puts one in or out of the rotation, the arrows
+  move it earlier or later, and clicking a name shows it now. These save to the theme
+  straight away. Formations Omasim can't draw show why.
+- **Import from clipboard** (in the Formations view): copy a `.formation.js` file's text
+  or formation code (an export from particles.casberry.in works too), then click. Omasim
+  checks it can draw it, names it from its title, adds it to the theme and shows it.
+- **Match window colours** turns `follow_colors` on and off; the **speedometer** button
+  turns performance mode on and off; the previous and next arrows above the auto
+  performance and speedometer buttons switch formations (hidden in performance mode,
+  without the buttons below them moving).
+- Scroll on the icon, or press ←/→ in the panel, to switch formations.
+- Click **NEXT IN m:ss** under the formation's name to hold the rotation on the current
+  formation; it shows **HELD** until clicked again, then the countdown carries on from
+  where it stopped.
+- When something can't be done (an app that's already listed, a formation that can't be
+  deleted, a value Omasim refuses), the panel says why under the formation's name for a
+  few seconds.
+
+```sh
+ln -s /usr/share/omasim/omarchy-plugin/omasim ~/.config/omarchy/plugins/omasim
+omarchy-shell shell rescanPlugins
+omarchy plugin enable omasim.panel
+```
+
+The shell keeps the panel files it loaded at startup, so after upgrading Omasim run
+`omarchy restart shell` to pick up the new panel; `rescanPlugins` alone isn't enough.
+
+## Settings
+
+Global settings live in `~/.config/omasim/config.toml`; the bar widget's **Save** and the
+app list write there. Top-level settings in a theme's `omasim.toml` still count, but
+config.toml overrides them.
+
+```toml
+interval = 900          # seconds per formation (0 = never rotate)
+fps = 15                # frame-rate cap; snaps to refresh / N (60 Hz: 60, 30, 20, 15)
+particles = 0.75        # share of each formation's particles drawn, 0.5 to 1
+pause_on_battery = false
+follow_brightness = true  # dim with the display backlight (the shell's brightness slider)
+follow_colors = true      # window borders and the bar accent follow the formation
+live_colors = true        # ...and keep following it as it changes
+pause_blur = true         # turn Hyprland's blur off while the wallpaper moves
+particle_shape = "circle" # or "square"
+window_shade = 0.5        # how much of the wallpaper is hidden behind windows, 0 to 1
+low_battery = true        # performance mode on by itself when the battery runs low...
+low_battery_level = 20    # ...at this percentage or less, on battery
+screens = "mirror"        # "independent": one simulation per monitor
+screen_formations = ""    # independent: "HDMI-A-1=2-breathing-lattice, DP-1=4-star-tunnel"
+brightness_floor = 0.3    # gain at 0% backlight; 1 at 100%
+hold = false              # the rotation is held (omasim hold); hold_left = seconds left
+auto_performance = true
+performance_apps = "Steam, Battle.net, Minecraft"   # ! before a name switches it off
+performance_motion = true # performance mode: lighter (true) or a frozen still (false)
+performance_fps = 15
+performance_particles = 0.25
+performance_scale = 0.5
+```
+
+### Formation settings: omasim.toml
+
+Each theme's `live/omasim.toml` has a table per formation:
+
+```toml
+[defaults]              # put first: seeds every table below it
+brightness = 1.0
+
+[0-ocean-grid]          # file name without .formation.js or .html
+enabled = true          # false leaves it out of the rotation
+order = 0               # rotation order (default: by file name)
+distance = 150          # camera distance (default 100)
+height = 30             # camera height
+orbit = 0.5             # auto-rotate speed (2 = a turn every 2 min; 0 = still)
+speed = 0.5             # animation speed (0 freezes the formation's motion)
+brightness = 0.9        # gain; < 1 dims for dark themes
+highlights = 0.3        # compresses bright particles (0 = off)
+border = "#f2337f #9b4dff"  # window border gradient while this one shows (optional)
+accent = "#9b4dff"      # the bar's accent while this one shows (optional)
+const.SPREAD = 16       # overrides `const SPREAD = <number>;` in the formation code
+```
+
+`brightness` and `highlights` add a hue-preserving tone pass as the last post-processing
+step: `out = brightness · x / (1 + highlights · x)` on the brightest channel. Bright,
+dense formations (spheres, planets) can look harsh on a dark desktop; `brightness = 0.3`
+to `0.8` with `highlights` around `0.5` tames them without losing the glow.
+
+With `follow_brightness` on, Omasim reads the backlight that the Omarchy shell's brightness
+slider and keys set (the device `omarchy-hw-display` picks) twice a second while the
+wallpaper is visible, and multiplies each formation's `brightness` by
+`brightness_floor + (1 − brightness_floor) × backlight`. The screensaver follows it too.
+
+`const.NAME` overrides a numeric `const` in the formation code. Many site formations
+expose knobs like `SCALE` or `SPREAD` at the top.
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `omasim` / `omasim daemon` | run the wallpaper (the user service does this) |
+| `omasim next` / `omasim prev` | switch formation now; restarts the rotation countdown |
+| `omasim screens mirror\|independent` | one simulation on every monitor (the default), or one each |
+| `omasim screen MONITOR FORMATION` / `omasim screen MONITOR follow` | give a monitor its own formation (independent screens), or put it back on the rotation |
+| `omasim hold [on\|off\|toggle]` | hold the rotation on the current formation, or resume the countdown where it stopped (also: click NEXT IN in the bar widget). Kept across restarts |
+| `omasim goto NAME` | show a formation now (`4-hydrodynamic` or just `hydrodynamic`) |
+| `omasim enable NAME` / `omasim disable NAME` | put a formation in or out of the rotation (saved to the theme) |
+| `omasim move NAME up\|down\|first\|last` | change the rotation order (saved to the theme) |
+| `omasim init [THEME]` | make a theme live with Omasim's own formations |
+| `omasim import FILE` / `omasim import -` | add a formation: a `.formation.js` file, a Casberry export (HTML page or Three.js module) or just formation code (`-` reads stdin, e.g. `wl-paste \| omasim import -`) |
+| `omasim performance [on\|off\|toggle] [--always]` | performance mode: a lighter wallpaper, or a frozen frame with the GPU released; `--always` makes the low-battery switch follow the choice for good |
+| `omasim palette FILE` | a formation's border and accent colours, as JSON |
+| `omasim still FILE OUT.png` | renders a formation's still image (`--size WxH`, `--distance`, …) |
+| `omasim app add\|remove\|enable\|disable NAME` | the programs that turn performance mode on |
+| `omasim delete FORMATION` | moves a formation's page and still to the trash and drops its settings |
+| `omasim restore-colors` | put the theme's own border and accent colours back (the service runs it as it stops) |
+| `omasim status` | JSON: theme, formations, current one, paused and why, next switch |
+| `omasim reload` | re-read `live/` and `omasim.toml` |
+| `omasim set KEY VALUE` | adjust the running formation now: `brightness`, `highlights`, `distance`, `height`, `orbit`, `speed`, `const.NAME`, and globally `fps`, `interval`, `follow_brightness`, `follow_colors`, `live_colors`, `pause_blur`, `window_shade`, `brightness_floor` |
+| `omasim save` | write the adjustments: formation ones to the theme's `live/omasim.toml`, global ones to `~/.config/omasim/config.toml` |
+| `omasim reset` | drop the current formation's unsaved adjustments |
+| `omasim screensaver` | start the screensaver; `omasim-screensaver` is the idle-service wrapper |
+| `omasim shot FILE PNG` / `omasim bench FILE` | render a formation offscreen / measure its cost |
+
+Imports, order and on/off go into both the installed theme
+(`~/.config/omarchy/themes/<theme>/live`) and the active copy, so they survive the next
+`omarchy theme set`.
+
+## Cost
+
+Omasim's own drawing, measured with `omasim bench` on an Intel i7-1185G7 (Iris Xe) at
+1920×1200 over Omasim's six formations, at the default 75% of the particles:
+
+| fps | GPU time |
+|---|---|
+| 15 | 1.2–1.4% |
+| 30 (the default) | 2.4–2.8% |
+| 60 | 4.9–5.7% |
+| Performance mode (15 fps, 25% of the particles, half resolution) | 0.4–0.5% |
+
+The daemon itself takes about 2% of one CPU core at 30 fps. Hyprland compositing a moving
+wallpaper adds more GPU time than Omasim's own drawing (see [Blur](#blur)), which is why
+the frame rate is the biggest lever.
+
+Memory is about 20 MB resident. While paused (covered by a fullscreen window, locked,
+displays off) Omasim draws nothing and uses no measurable CPU.
+
+The frame rate only changes how smoothly it's drawn, never how fast anything moves. Each
+frame advances the simulation by exactly the refreshes it covers (four at 15 fps on a
+60 Hz screen), not by the wall clock, which wobbles by a few ms and made particles
+stutter. Physics steps once per refresh on 60 Hz screens (every other one at 120 Hz),
+so every frame takes the same number of steps; at other rates (75, 144 Hz) it steps at
+60 Hz. The formation's clock and the camera orbit run in seconds, and trails fade by
+time rather than per frame. `OMASIM_TRACE_FRAMES=1 omasim daemon` logs each frame's step. `orbit = 2` is
+one revolution every two minutes at any fps.
+
+## Development
+
+```sh
+bin/build && native/target/release/omasim daemon
+native/target/release/omasim shot formations/hypernova.formation.js out.png --time 8
+```
+
+## Credits
+
+Omasim started as a native player for [particles.casberry.in](https://particles.casberry.in)
+exports. It has since been rewritten with its own physics, renderer, formation language
+and formations, and still imports Casberry exports for personal use.
+
+Omasim is an independent project by [D-Molohon](https://github.com/D-Molohon), not part of
+Omarchy.
+
+Omasim's own formations (`formations/`) are part of Omasim and share its MIT licence.
+Formations imported from particles.casberry.in belong to their authors there and are for
+your own use; Omasim doesn't ship any, and none of that site's code is in Omasim: Omasim
+reads an export's formation code and settings and runs them on its own physics and
+renderer. Formation code uses Omasim's own names (`param`, `size`, header settings); an
+imported formation keeps its original names under `// @compat casberry`. The bloom,
+trails and colour conversion are ported from three.js (MIT); see
+[THIRD-PARTY.md](THIRD-PARTY.md).

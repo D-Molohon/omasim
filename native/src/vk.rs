@@ -1,0 +1,746 @@
+//! A minimal Vulkan context: one device and queue, buffers and images with their memory,
+//! and Wayland swapchains. Talking to Vulkan directly (through ash) rather than through a
+//! portable layer keeps a frame's CPU cost to the few commands it records: there's no
+//! per-frame resource tracking or validation, which cost more than the drawing itself.
+
+use ash::{khr, vk};
+use std::ffi::{CString, c_void};
+use std::rc::Rc;
+
+pub type Result<T> = std::result::Result<T, String>;
+
+/// Ids that stay unique for the process's lifetime (Vulkan handles get reused).
+pub fn next_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn err(what: &str) -> impl Fn(vk::Result) -> String + '_ {
+    move |e| format!("{}: {}", what, e)
+}
+
+pub struct Gpu {
+    _entry: ash::Entry,
+    pub instance: ash::Instance,
+    pub pdev: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub queue: vk::Queue,
+    mem: vk::PhysicalDeviceMemoryProperties,
+    /// The HDR format for the scene and bloom: 11/11/10-bit floats halve the memory
+    /// traffic of RGBA16F, which matters most on an integrated GPU.
+    pub hdr: vk::Format,
+    pub surface_i: Option<khr::surface::Instance>,
+    wayland_i: Option<khr::wayland_surface::Instance>,
+    pub swapchain_d: Option<khr::swapchain::Device>,
+    pub pool: vk::CommandPool,
+}
+
+impl Gpu {
+    /// With a Wayland display, the device must be able to present to it; without one
+    /// (screenshots, benchmarks) any device will do.
+    pub fn new(display: Option<*mut c_void>) -> Result<Rc<Gpu>> {
+        unsafe {
+            let entry = ash::Entry::load().map_err(|e| format!("can't load Vulkan: {}", e))?;
+            let app = vk::ApplicationInfo::default()
+                .application_name(c"omasim")
+                .api_version(vk::API_VERSION_1_3);
+            let mut exts: Vec<*const i8> = vec![];
+            if display.is_some() {
+                exts.push(khr::surface::NAME.as_ptr());
+                exts.push(khr::wayland_surface::NAME.as_ptr());
+            }
+            let instance = entry
+                .create_instance(
+                    &vk::InstanceCreateInfo::default()
+                        .application_info(&app)
+                        .enabled_extension_names(&exts),
+                    None,
+                )
+                .map_err(err("vkCreateInstance"))?;
+            let surface_i = display.map(|_| khr::surface::Instance::new(&entry, &instance));
+            let wayland_i = display.map(|_| khr::wayland_surface::Instance::new(&entry, &instance));
+
+            // An integrated GPU draws a wallpaper for a fraction of a discrete one's power.
+            let mut best: Option<(i32, vk::PhysicalDevice, u32)> = None;
+            for pdev in instance
+                .enumerate_physical_devices()
+                .map_err(err("vkEnumeratePhysicalDevices"))?
+            {
+                let props = instance.get_physical_device_properties(pdev);
+                if props.api_version < vk::API_VERSION_1_3 {
+                    continue;
+                }
+                let fams = instance.get_physical_device_queue_family_properties(pdev);
+                let Some(q) = fams.iter().enumerate().position(|(i, f)| {
+                    f.queue_flags
+                        .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                        && match (display, &wayland_i) {
+                            (Some(d), Some(w)) => w
+                                .get_physical_device_wayland_presentation_support(
+                                    pdev,
+                                    i as u32,
+                                    &mut *(d as *mut vk::wl_display),
+                                ),
+                            _ => true,
+                        }
+                }) else {
+                    continue;
+                };
+                let score = match props.device_type {
+                    vk::PhysicalDeviceType::INTEGRATED_GPU => 3,
+                    vk::PhysicalDeviceType::DISCRETE_GPU => 2,
+                    vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
+                    _ => 0,
+                };
+                if best.is_none_or(|b| score > b.0) {
+                    best = Some((score, pdev, q as u32));
+                }
+            }
+            let (_, pdev, qfam) = best.ok_or("no Vulkan 1.3 GPU that can draw to this display")?;
+
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+                .dynamic_rendering(true)
+                .synchronization2(true);
+            let prio = [1.0f32];
+            let qci = [vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(qfam)
+                .queue_priorities(&prio)];
+            let dexts: Vec<*const i8> = if display.is_some() {
+                vec![khr::swapchain::NAME.as_ptr()]
+            } else {
+                vec![]
+            };
+            let device = instance
+                .create_device(
+                    pdev,
+                    &vk::DeviceCreateInfo::default()
+                        .queue_create_infos(&qci)
+                        .enabled_extension_names(&dexts)
+                        .push_next(&mut f13),
+                    None,
+                )
+                .map_err(err("vkCreateDevice"))?;
+            let queue = device.get_device_queue(qfam, 0);
+            let swapchain_d = display.map(|_| khr::swapchain::Device::new(&instance, &device));
+            let pool = device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+                        .queue_family_index(qfam),
+                    None,
+                )
+                .map_err(err("vkCreateCommandPool"))?;
+            let mem = instance.get_physical_device_memory_properties(pdev);
+
+            let need = vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+                | vk::FormatFeatureFlags::TRANSFER_DST;
+            let small = instance
+                .get_physical_device_format_properties(pdev, vk::Format::B10G11R11_UFLOAT_PACK32)
+                .optimal_tiling_features
+                .contains(need);
+            let hdr = if small {
+                vk::Format::B10G11R11_UFLOAT_PACK32
+            } else {
+                vk::Format::R16G16B16A16_SFLOAT
+            };
+
+            Ok(Rc::new(Gpu {
+                _entry: entry,
+                instance,
+                pdev,
+                device,
+                queue,
+                mem,
+                hdr,
+                surface_i,
+                wayland_i,
+                swapchain_d,
+                pool,
+            }))
+        }
+    }
+
+    fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
+        (0..self.mem.memory_type_count).find(|&i| {
+            bits & (1 << i) != 0
+                && self.mem.memory_types[i as usize]
+                    .property_flags
+                    .contains(want)
+        })
+    }
+
+    fn allocate(
+        &self,
+        req: vk::MemoryRequirements,
+        prefs: &[vk::MemoryPropertyFlags],
+    ) -> Result<(vk::DeviceMemory, vk::MemoryPropertyFlags)> {
+        let (ty, flags) = prefs
+            .iter()
+            .find_map(|&p| self.memory_type(req.memory_type_bits, p).map(|t| (t, p)))
+            .ok_or("no suitable GPU memory")?;
+        let mem = unsafe {
+            self.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                None,
+            )
+        }
+        .map_err(err("vkAllocateMemory"))?;
+        Ok((mem, flags))
+    }
+
+    /// Records and runs a command buffer, waiting for it (setup work only).
+    pub fn one_time(&self, f: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
+        unsafe {
+            let d = &self.device;
+            let cmd = d
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(self.pool)
+                        .command_buffer_count(1),
+                )
+                .map_err(err("vkAllocateCommandBuffers"))?[0];
+            d.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(err("begin"))?;
+            f(cmd);
+            d.end_command_buffer(cmd).map_err(err("end"))?;
+            let fence = d
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(err("vkCreateFence"))?;
+            let cbs = [cmd];
+            let r = d
+                .queue_submit(
+                    self.queue,
+                    &[vk::SubmitInfo::default().command_buffers(&cbs)],
+                    fence,
+                )
+                .map_err(err("vkQueueSubmit"));
+            if r.is_ok() {
+                let _ = d.wait_for_fences(&[fence], true, u64::MAX);
+            }
+            d.destroy_fence(fence, None);
+            d.free_command_buffers(self.pool, &cbs);
+            r
+        }
+    }
+
+    /// SPIR-V for a WGSL source, with every entry point. Matches wgpu's conventions (no
+    /// coordinate flip in the shader; the viewport is flipped instead) so the shaders
+    /// behave exactly as they did under wgpu.
+    pub fn spirv(src: &str) -> Result<Vec<u32>> {
+        let module = naga::front::wgsl::parse_str(src).map_err(|e| e.emit_to_string(src))?;
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::default(),
+        )
+        .validate(&module)
+        .map_err(|e| e.emit_to_string(src))?;
+        let restrict = naga::proc::BoundsCheckPolicy::Restrict;
+        let opts = naga::back::spv::Options {
+            lang_version: (1, 3),
+            flags: naga::back::spv::WriterFlags::empty(),
+            bounds_check_policies: naga::proc::BoundsCheckPolicies {
+                index: restrict,
+                buffer: restrict,
+                image_load: restrict,
+                binding_array: restrict,
+            },
+            ..Default::default()
+        };
+        naga::back::spv::write_vec(&module, &info, &opts, None).map_err(|e| e.to_string())
+    }
+
+    pub fn shader_module(&self, words: &[u32]) -> Result<vk::ShaderModule> {
+        unsafe {
+            self.device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
+        }
+        .map_err(err("vkCreateShaderModule"))
+    }
+
+    pub fn wait_idle(&self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+        }
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_command_pool(self.pool, None);
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+pub struct Buffer {
+    gpu: Rc<Gpu>,
+    pub buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    pub size: u64,
+    /// Persistently mapped (host-visible buffers only).
+    ptr: *mut u8,
+}
+
+impl Buffer {
+    fn raw(
+        gpu: &Rc<Gpu>,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        prefs: &[vk::MemoryPropertyFlags],
+    ) -> Result<(Buffer, vk::MemoryPropertyFlags)> {
+        unsafe {
+            let d = &gpu.device;
+            let buf = d
+                .create_buffer(
+                    &vk::BufferCreateInfo::default().size(size).usage(usage),
+                    None,
+                )
+                .map_err(err("vkCreateBuffer"))?;
+            let req = d.get_buffer_memory_requirements(buf);
+            let (mem, flags) = gpu
+                .allocate(req, prefs)
+                .inspect_err(|_| d.destroy_buffer(buf, None))?;
+            d.bind_buffer_memory(buf, mem, 0)
+                .map_err(err("vkBindBufferMemory"))?;
+            let ptr = if flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+                d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                    .map_err(err("vkMapMemory"))? as *mut u8
+            } else {
+                std::ptr::null_mut()
+            };
+            Ok((
+                Buffer {
+                    gpu: gpu.clone(),
+                    buf,
+                    mem,
+                    size,
+                    ptr,
+                },
+                flags,
+            ))
+        }
+    }
+
+    /// A host-visible buffer the CPU writes directly (uniforms, readback).
+    pub fn mapped(gpu: &Rc<Gpu>, size: u64, usage: vk::BufferUsageFlags) -> Result<Buffer> {
+        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        Ok(Self::raw(
+            gpu,
+            size,
+            usage,
+            &[hv | vk::MemoryPropertyFlags::DEVICE_LOCAL, hv],
+        )?
+        .0)
+    }
+
+    /// A GPU buffer filled with `data`: written directly when the GPU's memory is
+    /// host-visible (integrated GPUs), through a staging copy otherwise.
+    pub fn with_data(gpu: &Rc<Gpu>, usage: vk::BufferUsageFlags, data: &[u8]) -> Result<Buffer> {
+        let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let size = data.len() as u64;
+        let (b, flags) = Self::raw(
+            gpu,
+            size,
+            usage | vk::BufferUsageFlags::TRANSFER_DST,
+            &[dl | hv, dl, hv],
+        )?;
+        if flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+            b.write(0, data);
+        } else {
+            let staging = Self::mapped(gpu, size, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            staging.write(0, data);
+            gpu.one_time(|cmd| unsafe {
+                gpu.device.cmd_copy_buffer(
+                    cmd,
+                    staging.buf,
+                    b.buf,
+                    &[vk::BufferCopy {
+                        src_offset: 0,
+                        dst_offset: 0,
+                        size,
+                    }],
+                )
+            })?;
+        }
+        Ok(b)
+    }
+
+    pub fn write(&self, offset: usize, data: &[u8]) {
+        assert!(!self.ptr.is_null() && offset + data.len() <= self.size as usize);
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset), data.len()) };
+    }
+
+    pub fn read(&self) -> &[u8] {
+        assert!(!self.ptr.is_null());
+        unsafe { std::slice::from_raw_parts(self.ptr, self.size as usize) }
+    }
+
+    pub fn info(&self) -> vk::DescriptorBufferInfo {
+        vk::DescriptorBufferInfo {
+            buffer: self.buf,
+            offset: 0,
+            range: vk::WHOLE_SIZE,
+        }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unsafe {
+            self.gpu.device.destroy_buffer(self.buf, None);
+            self.gpu.device.free_memory(self.mem, None);
+        }
+    }
+}
+
+pub struct Image {
+    gpu: Rc<Gpu>,
+    pub image: vk::Image,
+    mem: vk::DeviceMemory,
+    pub view: vk::ImageView,
+    pub extent: (u32, u32),
+    pub id: u64,
+}
+
+impl Image {
+    pub fn new(
+        gpu: &Rc<Gpu>,
+        (w, h): (u32, u32),
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+    ) -> Result<Image> {
+        let (w, h) = (w.max(1), h.max(1));
+        unsafe {
+            let d = &gpu.device;
+            let image = d
+                .create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(format)
+                        .extent(vk::Extent3D {
+                            width: w,
+                            height: h,
+                            depth: 1,
+                        })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(usage)
+                        .initial_layout(vk::ImageLayout::UNDEFINED),
+                    None,
+                )
+                .map_err(err("vkCreateImage"))?;
+            let req = d.get_image_memory_requirements(image);
+            let (mem, _) = gpu
+                .allocate(
+                    req,
+                    &[
+                        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                        vk::MemoryPropertyFlags::empty(),
+                    ],
+                )
+                .inspect_err(|_| d.destroy_image(image, None))?;
+            d.bind_image_memory(image, mem, 0)
+                .map_err(err("vkBindImageMemory"))?;
+            let view = d
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(range(aspect)),
+                    None,
+                )
+                .map_err(err("vkCreateImageView"))?;
+            Ok(Image {
+                gpu: gpu.clone(),
+                image,
+                mem,
+                view,
+                extent: (w, h),
+                id: next_id(),
+            })
+        }
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        unsafe {
+            self.gpu.device.destroy_image_view(self.view, None);
+            self.gpu.device.destroy_image(self.image, None);
+            self.gpu.device.free_memory(self.mem, None);
+        }
+    }
+}
+
+pub fn range(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange {
+        aspect_mask: aspect,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    }
+}
+
+/// The output format for every surface and screenshot: written as-is, no sRGB encoding
+/// (the export template doesn't encode its output either).
+pub const OUT_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
+
+/// A Wayland surface's swapchain. The images are created on `configure`.
+/// The wallpaper darkened behind windows: how much (0 to 1), Hyprland's corner rounding,
+/// and the windows' rectangles (x0, y0, x1, y1), all in the surface's logical size.
+#[derive(Clone, Default, PartialEq)]
+pub struct Shade {
+    pub amount: f32,
+    pub radius: f32,
+    pub logical: (f32, f32),
+    pub rects: Vec<[f32; 4]>,
+}
+
+pub struct Swapchain {
+    /// Set by the caller before each frame.
+    pub shade: Shade,
+    gpu: Rc<Gpu>,
+    surface: vk::SurfaceKHR,
+    swapchain: vk::SwapchainKHR,
+    pub images: Vec<vk::Image>,
+    pub views: Vec<vk::ImageView>,
+    pub ids: Vec<u64>,
+    pub extent: (u32, u32),
+    /// Signalled by the acquire; one per swapchain is enough with one frame in flight.
+    pub acquired: vk::Semaphore,
+    /// Signalled when an image's frame is drawn; presenting waits on it.
+    pub drawn: Vec<vk::Semaphore>,
+    premultiplied: bool,
+    /// Needs recreating before the next frame (out of date or suboptimal).
+    pub stale: bool,
+}
+
+impl Swapchain {
+    pub fn new(
+        gpu: &Rc<Gpu>,
+        display: *mut c_void,
+        surface: *mut c_void,
+        premultiplied: bool,
+    ) -> Result<Swapchain> {
+        let w = gpu.wayland_i.as_ref().ok_or("no Wayland display")?;
+        let surface = unsafe {
+            w.create_wayland_surface(
+                &vk::WaylandSurfaceCreateInfoKHR::default()
+                    .display(display as *mut vk::wl_display)
+                    .surface(surface as *mut vk::wl_surface),
+                None,
+            )
+        }
+        .map_err(err("vkCreateWaylandSurfaceKHR"))?;
+        let acquired = unsafe {
+            gpu.device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+        }
+        .map_err(err("vkCreateSemaphore"))?;
+        Ok(Swapchain {
+            gpu: gpu.clone(),
+            surface,
+            swapchain: vk::SwapchainKHR::null(),
+            images: vec![],
+            views: vec![],
+            ids: vec![],
+            extent: (0, 0),
+            acquired,
+            drawn: vec![],
+            premultiplied,
+            stale: false,
+            shade: Shade::default(),
+        })
+    }
+
+    fn release_images(&mut self) {
+        unsafe {
+            for v in self.views.drain(..) {
+                self.gpu.device.destroy_image_view(v, None);
+            }
+            for s in self.drawn.drain(..) {
+                self.gpu.device.destroy_semaphore(s, None);
+            }
+        }
+        self.images.clear();
+        self.ids.clear();
+    }
+
+    /// (Re)creates the images at this size.
+    pub fn configure(&mut self, (w, h): (u32, u32)) -> Result<()> {
+        let gpu = self.gpu.clone();
+        let (si, sd) = (
+            gpu.surface_i.as_ref().ok_or("no surface support")?,
+            gpu.swapchain_d.as_ref().ok_or("no swapchain support")?,
+        );
+        gpu.wait_idle();
+        unsafe {
+            let caps = si
+                .get_physical_device_surface_capabilities(gpu.pdev, self.surface)
+                .map_err(err("surface capabilities"))?;
+            let formats = si
+                .get_physical_device_surface_formats(gpu.pdev, self.surface)
+                .map_err(err("surface formats"))?;
+            let fmt = formats
+                .iter()
+                .find(|f| f.format == OUT_FORMAT)
+                .ok_or("the display doesn't take BGRA8 images")?;
+            // Omasim paces itself with frame callbacks; FIFO would have the driver wait on a
+            // frame callback of its own for every frame too.
+            let modes = si
+                .get_physical_device_surface_present_modes(gpu.pdev, self.surface)
+                .map_err(err("present modes"))?;
+            let mode = [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE]
+                .into_iter()
+                .find(|m| modes.contains(m))
+                .unwrap_or(vk::PresentModeKHR::FIFO);
+            // The screensaver blends over the desktop; the wallpaper is opaque.
+            let want = if self.premultiplied {
+                vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
+            } else {
+                vk::CompositeAlphaFlagsKHR::OPAQUE
+            };
+            let alpha = if caps.supported_composite_alpha.contains(want) {
+                want
+            } else {
+                vk::CompositeAlphaFlagsKHR::INHERIT
+            };
+            let extent = if caps.current_extent.width != u32::MAX {
+                caps.current_extent
+            } else {
+                vk::Extent2D {
+                    width: w.max(1),
+                    height: h.max(1),
+                }
+            };
+            let mut count = caps.min_image_count.max(2) + 1;
+            if caps.max_image_count > 0 {
+                count = count.min(caps.max_image_count);
+            }
+            let old = self.swapchain;
+            let ci = vk::SwapchainCreateInfoKHR::default()
+                .surface(self.surface)
+                .min_image_count(count)
+                .image_format(fmt.format)
+                .image_color_space(fmt.color_space)
+                .image_extent(extent)
+                .image_array_layers(1)
+                .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
+                .composite_alpha(alpha)
+                .present_mode(mode)
+                .clipped(true)
+                .old_swapchain(old);
+            let sc = sd
+                .create_swapchain(&ci, None)
+                .map_err(err("vkCreateSwapchainKHR"))?;
+            self.release_images();
+            if old != vk::SwapchainKHR::null() {
+                sd.destroy_swapchain(old, None);
+            }
+            self.swapchain = sc;
+            self.images = sd
+                .get_swapchain_images(sc)
+                .map_err(err("swapchain images"))?;
+            for &img in &self.images {
+                let v = gpu
+                    .device
+                    .create_image_view(
+                        &vk::ImageViewCreateInfo::default()
+                            .image(img)
+                            .view_type(vk::ImageViewType::TYPE_2D)
+                            .format(fmt.format)
+                            .subresource_range(range(vk::ImageAspectFlags::COLOR)),
+                        None,
+                    )
+                    .map_err(err("vkCreateImageView"))?;
+                self.views.push(v);
+                self.ids.push(next_id());
+                self.drawn.push(
+                    gpu.device
+                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                        .map_err(err("vkCreateSemaphore"))?,
+                );
+            }
+            self.extent = (extent.width, extent.height);
+            self.stale = false;
+        }
+        Ok(())
+    }
+
+    /// The next image to draw into, or None to skip this frame.
+    pub fn acquire(&mut self) -> Option<u32> {
+        if self.swapchain == vk::SwapchainKHR::null() {
+            return None;
+        }
+        if self.stale {
+            let e = self.extent;
+            if let Err(e) = self.configure(e) {
+                eprintln!("omasim: {}", e);
+                return None;
+            }
+        }
+        let sd = self.gpu.swapchain_d.as_ref()?;
+        match unsafe {
+            sd.acquire_next_image(
+                self.swapchain,
+                100_000_000,
+                self.acquired,
+                vk::Fence::null(),
+            )
+        } {
+            Ok((i, suboptimal)) => {
+                self.stale |= suboptimal;
+                Some(i)
+            }
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.stale = true;
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub fn handle(&self) -> vk::SwapchainKHR {
+        self.swapchain
+    }
+}
+
+impl Drop for Swapchain {
+    fn drop(&mut self) {
+        self.gpu.wait_idle();
+        self.release_images();
+        unsafe {
+            self.gpu.device.destroy_semaphore(self.acquired, None);
+            if let Some(sd) = &self.gpu.swapchain_d
+                && self.swapchain != vk::SwapchainKHR::null()
+            {
+                sd.destroy_swapchain(self.swapchain, None);
+            }
+            if let Some(si) = &self.gpu.surface_i {
+                si.destroy_surface(self.surface, None);
+            }
+        }
+    }
+}
+
+pub fn cstring(s: &str) -> CString {
+    CString::new(s).unwrap()
+}

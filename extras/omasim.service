@@ -1,0 +1,17 @@
+[Unit]
+Description=Omasim live particle wallpaper
+Documentation=file:///usr/share/doc/omasim/README.md
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/omasim daemon
+# A formation's border and accent colours go back to the theme's when the wallpaper stops.
+ExecStopPost=-/usr/bin/omasim restore-colors
+Restart=on-failure
+RestartSec=3
+# Rendering is the lowest-priority work on the machine.
+Nice=10
+
+[Install]
+WantedBy=graphical-session.target

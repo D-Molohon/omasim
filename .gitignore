@@ -1,0 +1,6 @@
+native/target/
+*.pkg.tar.zst
+pkgbuild/src/
+pkgbuild/pkg/
+# Planning notes, kept local.
+ROADMAP.md

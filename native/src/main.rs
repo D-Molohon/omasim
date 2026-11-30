@@ -1,0 +1,634 @@
+#![recursion_limit = "256"]
+mod apps;
+mod battery;
+mod blur;
+mod camera;
+mod colors;
+mod config;
+mod daemon;
+mod export;
+mod gpu;
+mod js;
+mod vk;
+mod wgsl;
+mod windows;
+mod wl;
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim set KEY VALUE\n       omasim enable|disable|goto|delete FORMATION\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation)\n       omasim init [THEME]   (make a theme live with Omasim's own formations)\n       omasim restore-colors\n       omasim import FILE|-   (a .formation.js file, or formation code)\n       omasim shot <formation> <out.png> [--time S] [--size WxH] [--fps N] [--distance D] [--height H] [--shape circle|square]"
+    );
+    std::process::exit(2);
+}
+
+/// Sends one command to the running daemon and prints its reply. Exits 1 if no daemon
+/// answered or the reply is an error.
+fn client(cmd: &str) -> i32 {
+    let Ok(mut s) = std::os::unix::net::UnixStream::connect(daemon::socket_path()) else {
+        eprintln!("omasim: the daemon isn't running (systemctl --user start omasim)");
+        return 1;
+    };
+    let _ = s.write_all(format!("{}\n", cmd).as_bytes());
+    let mut line = String::new();
+    let _ = BufReader::new(&s).read_line(&mut line);
+    let line = line.trim();
+    println!("{}", line);
+    let err = serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| v.get("error").cloned())
+        .is_some();
+    if line.is_empty() || err { 1 } else { 0 }
+}
+
+/// Hands an export to the daemon: it's copied to a private file first, so stdin works
+/// and the daemon never reads from somewhere the user didn't pick.
+fn import(src: &str) -> i32 {
+    use std::io::Read;
+    let mut text = String::new();
+    let read = if src == "-" {
+        std::io::stdin().read_to_string(&mut text).map(|_| ())
+    } else {
+        std::fs::read_to_string(src).map(|t| text = t)
+    };
+    if let Err(e) = read {
+        eprintln!("omasim: {}: {}", src, e);
+        return 1;
+    }
+    if text.trim().is_empty() {
+        eprintln!("omasim: nothing to import (is the export on the clipboard?)");
+        return 1;
+    }
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = dir.join(format!("omasim-import-{}.txt", std::process::id()));
+    if let Err(e) = std::fs::write(&path, &text) {
+        eprintln!("omasim: {}: {}", path.display(), e);
+        return 1;
+    }
+    let code = client(&format!("import {}", path.display()));
+    let _ = std::fs::remove_file(&path);
+    code
+}
+
+fn shot(file: &str, out: &str, args: &[String]) -> Result<(), String> {
+    let (mut time, mut size, mut fps, mut distance, mut height, mut stride, mut scale) = (
+        10.0f64,
+        (1920u32, 1200u32),
+        30.0f64,
+        -1.0f64,
+        0.0f64,
+        1u32,
+        1.0f64,
+    );
+    let mut square = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let v = it.next().unwrap_or_else(|| usage());
+        match a.as_str() {
+            "--time" => time = v.parse().unwrap_or_else(|_| usage()),
+            "--fps" => fps = v.parse().unwrap_or_else(|_| usage()),
+            "--distance" => distance = v.parse().unwrap_or_else(|_| usage()),
+            "--height" => height = v.parse().unwrap_or_else(|_| usage()),
+            "--shape" => square = v == "square",
+            // A share of the particles, as performance mode draws them (0.25 = every 4th).
+            "--particles" => {
+                stride = (1.0
+                    / v.parse::<f64>()
+                        .unwrap_or_else(|_| usage())
+                        .clamp(0.02, 1.0))
+                .round() as u32
+            }
+            // Renders at this share of --size, as performance mode does (the PNG is that size).
+            "--scale" => scale = v.parse::<f64>().unwrap_or_else(|_| usage()).clamp(0.1, 1.0),
+            "--size" => {
+                let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
+                size = (
+                    w.parse().unwrap_or_else(|_| usage()),
+                    h.parse().unwrap_or_else(|_| usage()),
+                );
+            }
+            _ => usage(),
+        }
+    }
+    let html = std::fs::read_to_string(file).map_err(|e| format!("{}: {}", file, e))?;
+    let ex = export::load(&html, &HashMap::new()).map_err(|e| e.to_string())?;
+    let gpu = vk::Gpu::new(None)?;
+    let size = (
+        ((size.0 as f64) * scale) as u32,
+        ((size.1 as f64) * scale) as u32,
+    );
+    let (w, h) = size;
+    let mut cam = camera::Camera::new(distance, height, w as f64 / h as f64);
+    let rate = if ex.spins {
+        camera::Camera::orbit_rate(ex.spin_rate)
+    } else {
+        0.0
+    };
+    let speed = ex.speed;
+    let mut r = gpu::Renderer::new(gpu, ex, w, h)?;
+    r.set_thinning(stride, gpu::particle_grow(stride as f64, scale));
+    r.set_square(square);
+    let dt = 1.0 / fps;
+    let scratch = r.offscreen(w, h)?;
+    for f in 0..(time * fps).round() as u32 {
+        let p = gpu::FrameParams {
+            time: (f as f64 * dt * speed) as f32,
+            dt: dt as f32,
+            step_hz: 60.0,
+            view_proj: cam.view_proj(),
+            gain: 1.0,
+            k: 0.0,
+        };
+        r.frame_offscreen(&scratch, &p)?;
+        cam.rotate(rate * dt);
+    }
+    let p = gpu::FrameParams {
+        time: (time * speed) as f32,
+        dt: dt as f32,
+        step_hz: 60.0,
+        view_proj: cam.view_proj(),
+        gain: 1.0,
+        k: 0.0,
+    };
+    let px = r.snapshot(&p)?;
+    let f = std::fs::File::create(out).map_err(|e| e.to_string())?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()
+        .and_then(|mut wr| wr.write_image_data(&px))
+        .map_err(|e| e.to_string())
+}
+
+/// Renders a formation offscreen with its omasim.toml settings, given as flags:
+/// [--distance D] [--height H] [--speed S] [--brightness B] [--highlights K]
+/// [--const NAME=V]... [--size WxH] [--seconds T]. Returns RGBA pixels and the size.
+/// Renders a formation offscreen and returns the last frame as RGBA pixels, or with
+/// `probe`, the colour probe's pixels (what the daemon samples live), so palettes worked
+/// out ahead of time and live ones come from the same view of the frame.
+fn render_formation(
+    file: &str,
+    args: &[String],
+    default_size: (u32, u32),
+    default_secs: f64,
+    dt: f32,
+    probe: bool,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let (mut distance, mut height, mut speed, mut gain, mut k) =
+        (-1.0f64, 0.0f64, 1.0f64, 1.0f32, 0.0f32);
+    let (mut size, mut secs) = (default_size, default_secs);
+    let mut consts = HashMap::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let v = it.next().unwrap_or_else(|| usage());
+        let num = || v.parse::<f64>().unwrap_or_else(|_| usage());
+        match a.as_str() {
+            "--distance" => distance = num(),
+            "--height" => height = num(),
+            "--speed" => speed = num(),
+            "--brightness" => gain = num() as f32,
+            "--highlights" => k = num() as f32,
+            "--seconds" => secs = num().clamp(0.5, 120.0),
+            "--size" => {
+                let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
+                size = (
+                    w.parse().unwrap_or_else(|_| usage()),
+                    h.parse().unwrap_or_else(|_| usage()),
+                );
+            }
+            "--const" => {
+                let (n, x) = v.split_once('=').unwrap_or_else(|| usage());
+                consts.insert(n.to_string(), x.parse::<f64>().unwrap_or_else(|_| usage()));
+            }
+            _ => usage(),
+        }
+    }
+    let html = std::fs::read_to_string(file).map_err(|e| format!("{}: {}", file, e))?;
+    let ex = export::load(&html, &consts).map_err(|e| e.to_string())?;
+    let speed = speed * ex.speed;
+    let (spin, spin_speed) = (ex.spins, ex.spin_rate);
+    let gpu = vk::Gpu::new(None)?;
+    let (w, h) = size;
+    let mut cam = camera::Camera::new(distance, height, w as f64 / h as f64);
+    let mut r = gpu::Renderer::new(gpu, ex, w, h)?;
+    let target = r.offscreen(w, h)?;
+    let frames = (secs / dt as f64).round() as u32;
+    let mut params = gpu::FrameParams {
+        time: 0.0,
+        dt,
+        step_hz: 60.0,
+        view_proj: cam.view_proj(),
+        gain,
+        k,
+    };
+    for f in 0..frames {
+        params.time = (f as f64 * dt as f64 * speed) as f32;
+        if spin {
+            cam.rotate(camera::Camera::orbit_rate(spin_speed) * dt as f64);
+        }
+        params.view_proj = cam.view_proj();
+        r.frame_offscreen(&target, &params)?;
+    }
+    if probe && let Some(px) = r.probe() {
+        return Ok((px, w, h));
+    }
+    let px = r.snapshot(&gpu::FrameParams { dt: 0.0, ..params })?;
+    Ok((px, w, h))
+}
+
+/// `omasim palette FILE [flags]`: the formation's border and accent colours as JSON
+/// ({"border": [...], "accent": "..."} or null), from a small render four seconds in.
+/// The daemon runs it in its own process so the work never stalls a frame.
+fn palette(file: &str, args: &[String]) -> Result<(), String> {
+    // At screen size, as the wallpaper draws it, since the probe samples the scene.
+    let (px, _, _) = render_formation(file, args, (1920, 1200), 4.0, 0.1, true)?;
+    let hex = |c: [u8; 3]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+    let out = match colors::from_pixels(&px) {
+        Some(p) => {
+            serde_json::json!({ "border": p.border.iter().map(|c| hex(*c)).collect::<Vec<_>>(), "accent": hex(p.accent) })
+        }
+        None => serde_json::Value::Null,
+    };
+    println!("{}", out);
+    Ok(())
+}
+
+/// `omasim still FILE OUT.png [flags]`: the formation's still image, ten seconds in, for
+/// the theme's backgrounds/ (what shows whenever Omasim isn't drawing).
+fn still(file: &str, out: &str, args: &[String]) -> Result<(), String> {
+    let (px, w, h) = render_formation(file, args, (1920, 1200), 10.0, 1.0 / 30.0, false)?;
+    let f = std::fs::File::create(out).map_err(|e| format!("{}: {}", out, e))?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()
+        .and_then(|mut wr| wr.write_image_data(&px))
+        .map_err(|e| format!("{}: {}", out, e))?;
+    Ok(())
+}
+
+/// Where Omasim's own formations are installed: $OMASIM_FORMATIONS, then
+/// ~/.local/share/omasim/formations, then /usr/share/omasim/formations, then (running from
+/// a checkout) the repository's formations/.
+pub(crate) fn formations_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut dirs: Vec<PathBuf> = vec![];
+    if let Some(d) = std::env::var_os("OMASIM_FORMATIONS") {
+        dirs.push(d.into());
+    }
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    if let Some(d) = data {
+        dirs.push(d.join("omasim/formations"));
+    }
+    dirs.push("/usr/share/omasim/formations".into());
+    if let Ok(exe) = std::env::current_exe() {
+        // native/target/release/omasim → formations/
+        if let Some(root) = exe.ancestors().nth(4) {
+            dirs.push(root.join("formations"));
+        }
+    }
+    dirs.into_iter().find(|d| d.is_dir())
+}
+
+/// The order the starter pack rotates in; anything else follows alphabetically.
+const STARTER_ORDER: &[&str] = &[
+    "ocean-grid",
+    "dipole-field",
+    "breathing-lattice",
+    "fibonacci-pulse",
+    "star-tunnel",
+    "hypernova",
+];
+
+/// Writes the formations in `src` into the live folder `live` as numbered pages in
+/// rotation order, with an omasim.toml holding each one's suggested camera (unless there
+/// is one already). Returns the formations' names.
+fn lay_out(src: &std::path::Path, live: &std::path::Path) -> Result<Vec<String>, String> {
+    use std::path::PathBuf;
+    let mut files: Vec<PathBuf> = std::fs::read_dir(src)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(".formation.js"))
+        .collect();
+    let stem = |p: &PathBuf| {
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .trim_end_matches(".formation.js")
+            .to_string()
+    };
+    let rank = |p: &PathBuf| {
+        STARTER_ORDER
+            .iter()
+            .position(|n| *n == stem(p))
+            .unwrap_or(usize::MAX)
+    };
+    files.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| stem(a).cmp(&stem(b))));
+    if files.is_empty() {
+        return Err(format!("no formations in {}", src.display()));
+    }
+    std::fs::create_dir_all(live).map_err(|e| format!("{}: {}", live.display(), e))?;
+    let mut toml = String::from(
+        "# omasim: settings for this theme's live wallpaper (see the omasim README).\n",
+    );
+    let mut names = vec![];
+    for (k, f) in files.iter().enumerate() {
+        let text = std::fs::read_to_string(f).map_err(|e| format!("{}: {}", f.display(), e))?;
+        if export::native_header(&text).is_none() {
+            return Err(format!("{} isn't a formation file", f.display()));
+        }
+        export::load(&text, &HashMap::new()).map_err(|e| format!("{}: {}", f.display(), e))?;
+        let name = format!("{}-{}", k, stem(f));
+        std::fs::write(live.join(format!("{}{}", name, export::NATIVE_EXT)), &text)
+            .map_err(|e| e.to_string())?;
+        if let Some((h, _)) = export::native_header(&text) {
+            for (key, v) in [("distance", h.distance), ("height", h.height)] {
+                if let Some(v) = v {
+                    toml =
+                        config::Config::update_text(&toml, &name, key, &config::toml_value(key, v));
+                }
+            }
+        }
+        names.push(name);
+    }
+    let toml_path = live.join("omasim.toml");
+    if !toml_path.exists() {
+        std::fs::write(&toml_path, &toml).map_err(|e| e.to_string())?;
+    }
+    Ok(names)
+}
+
+/// `omasim init [THEME]`: makes a theme live with Omasim's own formations, so there is
+/// something to show straight after installing. The formations go into
+/// ~/.config/omarchy/themes/THEME/live/, which Omarchy lays over a built-in theme of the
+/// same name, and into the current theme's copy when THEME is the current one. Each
+/// formation gets its still from the daemon.
+fn init(theme: Option<&str>) -> Result<String, String> {
+    use std::path::PathBuf;
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME isn't set")?);
+    let state = home.join(".local/state/omarchy/current");
+    let current = std::fs::read_to_string(state.join("theme.name"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let theme = theme.map(String::from).unwrap_or_else(|| current.clone());
+    if theme.is_empty() || theme.contains('/') || theme.starts_with('-') {
+        return Err("usage: omasim init [THEME]   (makes THEME, or the current theme, live with Omasim's own formations)".into());
+    }
+    // Only a theme that exists: one of the user's, or one of Omarchy's own.
+    let omarchy = std::env::var_os("OMARCHY_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share/omarchy"));
+    if !home.join(".config/omarchy/themes").join(&theme).is_dir()
+        && !omarchy.join("themes").join(&theme).is_dir()
+    {
+        return Err(format!(
+            "there's no theme called {} (see omarchy theme list)",
+            theme
+        ));
+    }
+    let src = formations_dir()
+        .ok_or("Omasim's formations aren't installed (no /usr/share/omasim/formations)")?;
+    let live = home
+        .join(".config/omarchy/themes")
+        .join(&theme)
+        .join("live");
+    let has_formations = |d: &PathBuf| {
+        std::fs::read_dir(d).is_ok_and(|rd| {
+            rd.flatten()
+                .any(|e| export::is_formation_file(&e.file_name().to_string_lossy()))
+        })
+    };
+    if has_formations(&live) {
+        return Err(format!(
+            "{} is already live: add more with omasim import",
+            theme
+        ));
+    }
+    let names = lay_out(&src, &live)?;
+    // The current theme's copy too, so it goes live now rather than at the next
+    // `omarchy theme set`.
+    if theme == current {
+        let copy = state.join("theme/live");
+        std::fs::create_dir_all(&copy).map_err(|e| e.to_string())?;
+        for e in std::fs::read_dir(&live)
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            std::fs::copy(e.path(), copy.join(e.file_name())).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(format!(
+        "{} is live with {} formations: {}",
+        theme,
+        names.len(),
+        names.join(", ")
+    ))
+}
+
+fn cpu_ticks() -> f64 {
+    let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let f: Vec<&str> = s
+        .rsplit(')')
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    f.get(11).and_then(|u| u.parse::<f64>().ok()).unwrap_or(0.0)
+        + f.get(12).and_then(|u| u.parse::<f64>().ok()).unwrap_or(0.0)
+}
+
+/// Renderer cost without Wayland: CPU and wall time per frame, drawing offscreen.
+fn bench(file: &str, args: &[String]) -> Result<(), String> {
+    let (mut frames, mut size, mut fps) = (600u32, (1920u32, 1200u32), 15.0f64);
+    let (mut share, mut scale, mut square) = (1.0f64, 1.0f64, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let v = it.next().unwrap_or_else(|| usage());
+        match a.as_str() {
+            "--frames" => frames = v.parse().unwrap_or_else(|_| usage()),
+            "--fps" => fps = v.parse().unwrap_or_else(|_| usage()),
+            // The share of the formation's particles drawn, as `particles` and performance
+            // mode set it, and the share of the resolution rendered.
+            "--particles" => {
+                share = v
+                    .parse::<f64>()
+                    .unwrap_or_else(|_| usage())
+                    .clamp(0.02, 1.0)
+            }
+            "--scale" => scale = v.parse::<f64>().unwrap_or_else(|_| usage()).clamp(0.1, 1.0),
+            "--shape" => square = v == "square",
+            "--size" => {
+                let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
+                size = (
+                    w.parse().unwrap_or_else(|_| usage()),
+                    h.parse().unwrap_or_else(|_| usage()),
+                );
+            }
+            _ => usage(),
+        }
+    }
+    let html = std::fs::read_to_string(file).map_err(|e| format!("{}: {}", file, e))?;
+    let mut ex = export::load(&html, &HashMap::new()).map_err(|e| e.to_string())?;
+    let sparse = 1.0 / share;
+    ex.count = ((ex.count as f64 * share).round() as u32).max(1);
+    let gpu = vk::Gpu::new(None)?;
+    let (w, h) = (
+        ((size.0 as f64) * scale) as u32,
+        ((size.1 as f64) * scale) as u32,
+    );
+    let cam = camera::Camera::new(100.0, 0.0, w as f64 / h as f64);
+    let mut r = gpu::Renderer::new(gpu, ex, w, h)?;
+    r.set_thinning(1, gpu::particle_grow(sparse, scale));
+    r.set_square(square);
+    let target = r.offscreen(w, h)?;
+    let dt = 1.0 / fps;
+    let run = |r: &mut gpu::Renderer, n: u32, from: u32| -> Result<(), String> {
+        for f in from..from + n {
+            let p = gpu::FrameParams {
+                time: (f as f64 * dt) as f32,
+                dt: dt as f32,
+                step_hz: 60.0,
+                view_proj: cam.view_proj(),
+                gain: 1.0,
+                k: 0.0,
+            };
+            r.frame_offscreen(&target, &p)?;
+            r.finish();
+        }
+        Ok(())
+    };
+    run(&mut r, 60, 0)?;
+    let (c0, t0) = (cpu_ticks(), std::time::Instant::now());
+    run(&mut r, frames, 60)?;
+    let cpu_ms = (cpu_ticks() - c0) * 1000.0 / 100.0 / frames as f64;
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+    eprintln!("{}", gpu::Renderer::profile());
+    println!(
+        "{{\"cpu_ms_per_frame\":{:.3},\"wall_ms_per_frame\":{:.3},\"cpu_pct_at_fps\":{:.2}}}",
+        cpu_ms,
+        wall_ms,
+        cpu_ms * fps / 10.0
+    );
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let code = match words.as_slice() {
+        [] | ["daemon"] => {
+            let home = std::env::var("HOME").unwrap_or_default();
+            match wl::run_daemon(
+                std::path::PathBuf::from(home).join(".local/state/omarchy/current"),
+            ) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("omasim: {}", e);
+                    1
+                }
+            }
+        }
+        [c @ ("next" | "prev" | "status" | "reload" | "save" | "reset" | "screensaver")] => {
+            client(c)
+        }
+        ["screensaver", "stop"] => client("screensaver stop"),
+        ["set", k, v] => client(&format!("set {} {}", k, v)),
+        [c @ ("enable" | "disable" | "goto"), name] => client(&format!("{} {}", c, name)),
+        ["move", name, dir] => client(&format!("move {} {}", name, dir)),
+        ["import", src] => import(src),
+        ["still", file, out, rest @ ..] => match still(
+            file,
+            out,
+            &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        ) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("omasim: {}", e);
+                1
+            }
+        },
+        ["delete", name] => client(&format!("delete {}", name)),
+        ["init", rest @ ..] if rest.len() <= 1 => match init(rest.first().copied()) {
+            Ok(m) => {
+                println!("{}", m);
+                0
+            }
+            Err(e) => {
+                eprintln!("omasim: {}", e);
+                1
+            }
+        },
+        ["palette", file, rest @ ..] => match palette(
+            file,
+            &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        ) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("omasim: {}", e);
+                1
+            }
+        },
+        ["performance"] => client("performance toggle"),
+        ["hold"] => client("hold toggle"),
+        ["hold", arg @ ("on" | "off" | "toggle")] => client(&format!("hold {}", arg)),
+        ["screens", m @ ("mirror" | "independent")] => client(&format!("screens {}", m)),
+        ["screen", screen, formation] => client(&format!("screen {} {}", screen, formation)),
+        ["performance", arg @ ("on" | "off" | "toggle")] => client(&format!("performance {}", arg)),
+        ["performance", arg @ ("on" | "off" | "toggle"), "--always"]
+        | ["performance", "--always", arg @ ("on" | "off" | "toggle")] => {
+            client(&format!("performance {} --always", arg))
+        }
+        [
+            "app",
+            op @ ("add" | "remove" | "enable" | "disable"),
+            name @ ..,
+        ] if !name.is_empty() => client(&format!("app {} {}", op, name.join(" "))),
+        // Puts the theme's own border and accent colours back (the service runs this when
+        // it stops, so a formation's palette doesn't outlive the wallpaper).
+        ["restore-colors"] => {
+            // Blur too, if Omasim had turned it off.
+            blur::restore();
+            let home = std::env::var("HOME").unwrap_or_default();
+            match colors::Theme::load(
+                &std::path::PathBuf::from(home).join(".local/state/omarchy/current/theme"),
+            ) {
+                Some(t) => {
+                    t.apply_now(None);
+                    0
+                }
+                None => 1,
+            }
+        }
+        ["shot", file, out, rest @ ..] => match shot(
+            file,
+            out,
+            &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        ) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("omasim: {}", e);
+                1
+            }
+        },
+        ["bench", file, rest @ ..] => match bench(
+            file,
+            &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        ) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("omasim: {}", e);
+                1
+            }
+        },
+        _ => usage(),
+    };
+    std::process::exit(code);
+}

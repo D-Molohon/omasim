@@ -1,0 +1,36 @@
+pkgname=omasim
+pkgver=0.11.5
+pkgrel=1
+pkgdesc='Live particle formations as the Omarchy wallpaper and screensaver, drawn natively with Vulkan'
+arch=('x86_64' 'aarch64')
+license=('MIT')
+# Rust comes from the user's toolchain (mise or rustup) rather than a makedepend, so
+# installing doesn't fight an existing one.
+depends=('vulkan-icd-loader' 'wayland' 'jq' 'owe' 'wl-clipboard')
+makedepends=()
+# A release Rust build carries no debug info, so a -debug package would be empty.
+options=('!debug')
+install=omasim.install
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/.."
+  ./bin/build
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 native/target/release/omasim "$pkgdir/usr/bin/omasim"
+  install -Dm755 extras/omasim-screensaver "$pkgdir/usr/bin/omasim-screensaver"
+  install -Dm644 extras/omasim.service "$pkgdir/usr/lib/systemd/user/omasim.service"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/omasim/README.md"
+  # Omasim's own formations, for `omasim init` and as examples to copy.
+  for f in formations/*.formation.js; do
+    install -Dm644 "$f" "$pkgdir/usr/share/omasim/formations/$(basename "$f")"
+  done
+  # Omarchy shell bar widget; link it into ~/.config/omarchy/plugins to use it.
+  (cd extras/omarchy-plugin && find omasim -type f -exec install -Dm644 {} "$pkgdir/usr/share/omasim/omarchy-plugin/{}" \;)
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 THIRD-PARTY.md "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY.md"
+}
