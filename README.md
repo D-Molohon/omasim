@@ -200,9 +200,13 @@ listed app runs keeps it off until those apps close.
 ## Install
 
 ```sh
-sudo pacman -U https://github.com/D-Molohon/omasim/releases/download/v1.0.2/omasim-1.0.2-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.0.2/omasim-1.0.2-1-x86_64.pkg.tar.zst
+sudo pacman -U omasim-1.0.2-1-x86_64.pkg.tar.zst
 omasim init omasim
 ```
+
+The package is downloaded first because pacman only installs unsigned packages from a
+local file, not straight from a URL.
 
 `omasim init omasim` installs the [Omasim theme](https://github.com/D-Molohon/omarchy-omasim-theme)
 (a palette made from the six formations) if it isn't installed yet, gives it its
