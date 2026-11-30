@@ -25,6 +25,8 @@ Panel {
   readonly property var opts: status.options || ({})
   readonly property bool live: available && !!status.active
   readonly property bool performance: available && !!status.performance
+  // A desktop reports no battery (null): its low-battery controls stay hidden.
+  readonly property bool hasBattery: status.battery !== null && status.battery !== undefined
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.darker(fg, 1.4)
 
@@ -484,7 +486,7 @@ Panel {
               PanelActionButton {
                 iconText: "󰓅"
                 tooltipText: (root.performance ? strings.t("Leave performance mode: back to the full wallpaper") : strings.t("Performance mode: a lighter or frozen wallpaper, to stay out of a game's way"))
-                  + (root.status.battery !== null && root.status.battery !== undefined ? "\nShift-click: " + (root.performance ? "and never on low battery" : "and always on low battery") : "")
+                  + (root.hasBattery ? "\nShift-click: " + (root.performance ? "and never on low battery" : "and always on low battery") : "")
                 foreground: root.performance ? Commons.Color.accent : root.dim
                 hoverColor: root.performance ? Commons.Color.accent : root.fg
                 onClicked: root.run(["performance", "toggle"])
@@ -574,7 +576,7 @@ Panel {
 
             // Low battery: on by itself at the level, off again on the charger.
             Item {
-              visible: root.status.battery !== null && root.status.battery !== undefined
+              visible: root.hasBattery
               width: parent.width
               implicitHeight: Math.max(batteryLabel.implicitHeight, batterySwitch.implicitHeight)
               Column {
@@ -612,7 +614,7 @@ Panel {
 
             // The battery level that turns it on; written once the slider is let go.
             OmasimSlider {
-              visible: root.status.low_battery && root.status.battery !== null && root.status.battery !== undefined
+              visible: !!root.status.low_battery && root.hasBattery
               bar: root.bar
               label: strings.t("Level")
               minimum: 5; maximum: 50; step: 1
@@ -857,7 +859,7 @@ Panel {
                     width: parent.width
                     MouseArea {
                       anchors.fill: parent
-                      enabled: modelData.supported && !parent.shown && (root.screenTarget !== "" || modelData.enabled)
+                      enabled: !!(modelData.supported && !parent.shown && (root.screenTarget !== "" || modelData.enabled))
                       cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                       onClicked: root.screenTarget !== "" ? root.run(["screen", root.screenTarget, modelData.name]) : root.run(["goto", modelData.name])
                     }

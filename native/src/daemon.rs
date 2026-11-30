@@ -2400,6 +2400,45 @@ mod tests {
     }
 
     #[test]
+    fn desktop_without_battery() {
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        assert!(
+            s.active() && s.config.low_battery,
+            "low battery is on by default"
+        );
+        // A desktop: no battery to read, again and again. Nothing switches on by itself.
+        for _ in 0..3 {
+            s.apply_battery(None);
+        }
+        assert!(!s.performance && !s.battery_low && !s.battery_started);
+        let st: Value = serde_json::from_str(&s.command("status")).unwrap();
+        assert!(
+            st["battery"].is_null(),
+            "the panel hides its battery controls on null"
+        );
+        assert_eq!(
+            (
+                &st["on_battery"],
+                &st["battery_low"],
+                &st["performance_battery"]
+            ),
+            (
+                &Value::Bool(false),
+                &Value::Bool(false),
+                &Value::Bool(false)
+            )
+        );
+        // Performance mode turned on by hand stays on: no battery reading ends it.
+        s.command("performance on");
+        s.apply_battery(None);
+        assert!(s.performance);
+        s.command("performance off");
+        assert!(!s.performance);
+    }
+
+    #[test]
     fn selector_and_import() {
         let Some((tmp, mut s)) = theme_state() else {
             return;
