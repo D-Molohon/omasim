@@ -351,6 +351,8 @@ const STARTER_ORDER: &[&str] = &[
     "breathing-lattice",
     "fibonacci-pulse",
     "hypernova",
+    "conduits",
+    "omarchy",
 ];
 
 /// Writes the formations in `src` into the live folder `live` as numbered pages in

@@ -1,14 +1,18 @@
 # Omasim
 
+![Star Tunnel, one of Omasim's formations, as a live wallpaper](readme/star-tunnel.webp)
+
 Live particle formations as your Omarchy wallpaper and screensaver, drawn natively with
 Vulkan. A formation is a few lines of JavaScript saying where each particle goes; Omasim
 translates it into a GPU shader and runs it for tens of thousands of particles, so the
 wallpaper is the real simulation, not a recording, at a few percent of one core and GPU.
 
-Omasim comes with six formations of its own (Ocean Grid, Dipole Field, Breathing Lattice,
-Fibonacci Pulse, Star Tunnel and Hypernova) and reads formations you write as
+Omasim comes with eight formations of its own (Star Tunnel, Ocean Grid, Dipole Field,
+Breathing Lattice, Fibonacci Pulse, Hypernova, Conduits and Omarchy) and reads formations you write as
 `.formation.js` files (the ones in `formations/` show the format). It can also import formations exported from
 [particles.casberry.in](https://particles.casberry.in) for your own use; Omasim ships none.
+
+![The eight formations: Star Tunnel, Ocean Grid, Dipole Field, Breathing Lattice, Fibonacci Pulse, Hypernova, Conduits and Omarchy](readme/formations.webp)
 
 ```text
 ~/.config/omarchy/themes/<theme>/
@@ -54,6 +58,8 @@ Fibonacci Pulse, Star Tunnel and Hypernova) and reads formations you write as
   `omasim-screensaver || omarchy-launch-screensaver`.
 
 ## Window colours
+
+![Window borders following Hypernova (pink and gold), then Breathing Lattice (blue and green)](readme/window-colours.webp)
 
 With `follow_colors` on (the default), window borders and the bar's accent take the
 colours of the formation on screen, and change with it. Hyprland gets the new border
@@ -150,6 +156,8 @@ about 82%.
 
 ## Performance mode
 
+<img src="readme/panel-performance.webp" align="right" width="278" alt="The panel in performance mode, its changed settings in the accent colour">
+
 The speedometer button in the panel (or `omasim performance`) gets the wallpaper out of a game's
 way. The bar icon turns into a speedometer while it's on. The panel keeps one list of
 settings: the ones performance mode changes (frame rate, particles) show its values in the
@@ -182,6 +190,8 @@ borderless ones.
 
 ### Auto performance mode
 
+<img src="readme/panel-apps.webp" align="right" width="278" alt="The auto performance view: low battery and the app list">
+
 Performance mode turns itself on while a listed program runs, and back off once the
 programs that turned it on have all closed. Out of the box the list is Steam, Battle.net
 and Minecraft (its launchers and the game itself); the panel's 󰁨 button opens it, where
@@ -201,8 +211,8 @@ listed app runs keeps it off until those apps close.
 ## Install
 
 ```sh
-curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.0.6/omasim-1.0.6-1-x86_64.pkg.tar.zst
-sudo pacman -U omasim-1.0.6-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.0.7/omasim-1.0.7-1-x86_64.pkg.tar.zst
+sudo pacman -U omasim-1.0.7-1-x86_64.pkg.tar.zst
 omasim init omasim
 ```
 
@@ -210,7 +220,7 @@ The package is downloaded first because pacman only installs unsigned packages f
 local file, not straight from a URL.
 
 `omasim init omasim` installs the [Omasim theme](https://github.com/D-Molohon/omarchy-omasim-theme)
-(a palette made from the six formations) if it isn't installed yet, gives it its
+(a palette made from the formations) if it isn't installed yet, gives it its
 formations, puts the bar widget in the bar, makes Omasim the screensaver, and starts the
 wallpaper (the `omasim` user service, which then starts with every session). Running it
 again changes only what's missing. Already installed the theme from the theme store? The
@@ -225,7 +235,7 @@ Or make any theme live, from the bar widget's **Make this theme live** button or
 omasim init            # the current theme; or omasim init THEME
 ```
 
-This puts Omasim's six formations into `~/.config/omarchy/themes/<theme>/live/` (for a
+This puts Omasim's eight formations into `~/.config/omarchy/themes/<theme>/live/` (for a
 built-in theme, Omarchy lays that folder over it) and they start straight away, each with
 a still image rendered for it. Add more with **Import from clipboard** in the formations
 list or `omasim import FILE`.
@@ -272,6 +282,13 @@ them to remove every trace.
 ## Bar widget
 
 `extras/omarchy-plugin/omasim` is an Omarchy shell bar widget for the wallpaper.
+
+![The bar icon, and the speedometer it turns into in performance mode](readme/bar-icons.png)
+
+<table><tr>
+<td><img src="readme/panel.webp" width="278" alt="The panel's main view: sliders for the running formation"></td>
+<td><img src="readme/panel-formations.webp" width="278" alt="The formations view: rotation order, switches and import"></td>
+</tr><tr><td align="center">Sliders</td><td align="center">Formations</td></tr></table>
 
 - **Sliders** (the main view) change the running formation live: speed (down to frozen),
   orbit, camera distance and height, brightness, highlight softening, frame rate, and
@@ -412,7 +429,7 @@ Imports, order and on/off go into both the installed theme
 ## Cost
 
 Omasim's own drawing, measured with `omasim bench` on an Intel i7-1185G7 (Iris Xe) at
-1920×1200 over Omasim's six formations, at the default 75% of the particles:
+1920×1200 over Omasim's own formations, at the default 75% of the particles:
 
 | fps | GPU time |
 |---|---|

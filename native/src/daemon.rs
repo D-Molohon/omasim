@@ -33,6 +33,15 @@ pub const FADE_OUT: f64 = 0.2;
 /// screensaver starts).
 pub const ARM_AFTER: f64 = 1.5;
 
+/// The wallpaper's fade in from black when it first appears: the daemon starting (at
+/// login, the shell's own black cover lifts onto it) or a live theme being switched to.
+pub const WALL_FADE_IN: f64 = 1.5;
+
+/// The wallpaper's opacity `elapsed` seconds into its fade in from black.
+pub fn wall_fade(elapsed: f64) -> f64 {
+    ease_in_out_sine(elapsed / WALL_FADE_IN)
+}
+
 fn ease_in_out_sine(t: f64) -> f64 {
     -(std::f64::consts::PI * t.clamp(0.0, 1.0)).cos() / 2.0 + 0.5
 }
@@ -2168,6 +2177,19 @@ mod tests {
         let mut v = vec!["10-b.html", "2-a.html", "x.html", "0-c.html"];
         v.sort_by(|a, b| by_number(a, b));
         assert_eq!(v, ["0-c.html", "2-a.html", "10-b.html", "x.html"]);
+    }
+
+    #[test]
+    fn wallpaper_fades_in_from_black() {
+        assert_eq!(wall_fade(0.0), 0.0, "the first frame is black");
+        assert!((wall_fade(WALL_FADE_IN) - 1.0).abs() < 1e-9);
+        assert!((wall_fade(WALL_FADE_IN * 0.5) - 0.5).abs() < 1e-9);
+        let mut last = 0.0;
+        for i in 1..=30 {
+            let a = wall_fade(WALL_FADE_IN * i as f64 / 30.0);
+            assert!(a > last, "brightens every frame");
+            last = a;
+        }
     }
 
     #[test]

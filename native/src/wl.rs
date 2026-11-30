@@ -76,6 +76,27 @@ struct Surf {
     /// Lets the buffer be the monitor's real resolution under fractional scaling (a
     /// 1.5x display otherwise gets a 2x buffer the compositor shrinks: 78% more pixels).
     viewport: Option<WpViewport>,
+    /// Fading in from black (a wallpaper surface that just appeared), and since its
+    /// first frame.
+    fade: bool,
+    shown: Option<Instant>,
+}
+
+impl Surf {
+    /// This frame's opacity: 0 on the first frame (black, covering the still the
+    /// moment the surface shows), then up to 1 over the fade.
+    fn opacity(&mut self, now: Instant) -> f32 {
+        if !self.fade {
+            return 1.0;
+        }
+        let since = *self.shown.get_or_insert(now);
+        let t = (now - since).as_secs_f64();
+        if t >= daemon::WALL_FADE_IN {
+            self.fade = false;
+            return 1.0;
+        }
+        daemon::wall_fade(t) as f32
+    }
 }
 
 impl Drop for Surf {
@@ -137,6 +158,8 @@ impl Head {
 struct App {
     /// When the daemon started (renderers made after the first few seconds start settled).
     started: Instant,
+    /// Performance mode's still went up in place of the wallpaper (see `sync`).
+    after_still: bool,
     conn: Connection,
     registry_state: RegistryState,
     output_state: OutputState,
@@ -269,6 +292,7 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
 
     let mut app = App {
         started: Instant::now(),
+        after_still: false,
         conn: conn.clone(),
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -350,6 +374,8 @@ impl App {
             size: (0, 0),
             configured: false,
             viewport,
+            fade: false,
+            shown: None,
         })
     }
 
@@ -556,16 +582,28 @@ impl App {
                 Some(daemon::Saver::Out { .. }) => h.every = 1,
                 None => {}
             }
+            // Fading in from black: a frame on every display refresh, paced by the
+            // compositor's frame callbacks (vsync), like the screensaver's fade back. It lasts
+            // 1.5 s, so even performance mode can afford it.
+            if h.wall.as_ref().is_some_and(|w| w.fade) {
+                h.every = 1;
+            }
             if !active {
                 h.over = None;
                 h.wall = None;
                 h.renderer = None;
                 h.cb_pending = false;
+                self.after_still = self.state.performance_still();
                 continue;
             }
             if h.wall.is_none() {
                 let out = h.output.clone();
-                let s = self.make_surf(qh, &out, false);
+                let mut s = self.make_surf(qh, &out, false);
+                // Back from performance mode's still, the formation's own still is showing:
+                // the moving formation takes over at once. Otherwise it fades in from black.
+                if let Some(s) = s.as_mut() {
+                    s.fade = !self.after_still;
+                }
                 self.heads[i].wall = s;
             }
             if follower {
@@ -650,6 +688,9 @@ impl App {
             self.tracker = Some((w, false));
         } else if !saver {
             self.tracker = None;
+        }
+        if active {
+            self.after_still = false;
         }
         // Start (or restart after a pause) any head that isn't waiting for a frame.
         if !self.state.paused() {
@@ -845,12 +886,14 @@ impl App {
                     if a < 0.999
                         && let Some(w) = wall
                     {
-                        outs.push((&mut w.swap, 1.0));
+                        let wa = w.opacity(now);
+                        outs.push((&mut w.swap, wa));
                     }
                 }
                 _ => {
                     if let Some(w) = wall {
-                        outs.push((&mut w.swap, 1.0));
+                        let wa = w.opacity(now);
+                        outs.push((&mut w.swap, wa));
                     }
                 }
             }
