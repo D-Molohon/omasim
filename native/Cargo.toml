@@ -1,6 +1,6 @@
 [package]
 name = "omasim"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2024"
 authors = ["D-Molohon"]
 repository = "https://github.com/D-Molohon/omasim"

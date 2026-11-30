@@ -602,6 +602,12 @@ fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
                 let written = std::fs::write(&tmp, t.replacen(stock, ours, 1))
                     .and_then(|_| std::fs::rename(&tmp, &p))
                     .is_ok();
+                // The shell loads a clone as soon as it appears, usually before this edit
+                // lands, and doesn't reload it for a changed file; restarting the shell
+                // makes it pick up the new command now rather than at the next login.
+                if written {
+                    quiet("omarchy-restart-shell", &[]);
+                }
                 notes.push(if written {
                     "Screensaver: Omasim's while the theme is live, Omarchy's otherwise".into()
                 } else {
