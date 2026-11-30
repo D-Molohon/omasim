@@ -19,7 +19,7 @@ use std::io::{BufRead, BufReader, Write};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim set KEY VALUE\n       omasim enable|disable|goto|delete FORMATION\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation)\n       omasim init [THEME]   (make a theme live with Omasim's own formations)\n       omasim restore-colors\n       omasim import FILE|-   (a .formation.js file, or formation code)\n       omasim shot <formation> <out.png> [--time S] [--size WxH] [--fps N] [--distance D] [--height H] [--shape circle|square]"
+        "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim set KEY VALUE\n       omasim enable|disable|goto|delete FORMATION\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation)\n       omasim init [THEME]   (make a theme live with Omasim's own formations)\n       omasim restore-colors\n       omasim import FILE|-   (a .formation.js file, or formation code)\n       omasim shot <formation> <out.png> [--time S] [--size WxH] [--fps N] [--distance D] [--height H] [--shape circle|square]\n       omasim still <formation> <out.png> [--size WxH] [--distance D] [--height H]   (a theme background)\n       omasim clip <formation> <outdir> [--from S] [flags as still]   (frames ending on the still, for an intro video)"
     );
     std::process::exit(2);
 }
@@ -177,6 +177,7 @@ fn render_formation(
     default_secs: f64,
     dt: f32,
     probe: bool,
+    dump: Option<(&std::path::Path, f64)>,
 ) -> Result<(Vec<u8>, u32, u32), String> {
     let (mut distance, mut height, mut speed, mut gain, mut k) =
         (-1.0f64, 0.0f64, 1.0f64, 1.0f32, 0.0f32);
@@ -232,6 +233,14 @@ fn render_formation(
         }
         params.view_proj = cam.view_proj();
         r.frame_offscreen(&target, &params)?;
+        // `omasim clip`: every frame from the start time on, as numbered PNGs.
+        if let Some((dir, from)) = dump
+            && (f + 1) as f64 * dt as f64 >= from - 1e-6
+        {
+            let px = r.snapshot(&gpu::FrameParams { dt: 0.0, ..params })?;
+            let n = std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0);
+            write_png(&dir.join(format!("frame-{:05}.png", n)), &px, w, h)?;
+        }
     }
     if probe && let Some(px) = r.probe() {
         return Ok((px, w, h));
@@ -245,7 +254,7 @@ fn render_formation(
 /// The daemon runs it in its own process so the work never stalls a frame.
 fn palette(file: &str, args: &[String]) -> Result<(), String> {
     // At screen size, as the wallpaper draws it, since the probe samples the scene.
-    let (px, _, _) = render_formation(file, args, (1920, 1200), 4.0, 0.1, true)?;
+    let (px, _, _) = render_formation(file, args, (1920, 1200), 4.0, 0.1, true, None)?;
     let hex = |c: [u8; 3]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
     let out = match colors::from_pixels(&px) {
         Some(p) => {
@@ -260,15 +269,53 @@ fn palette(file: &str, args: &[String]) -> Result<(), String> {
 /// `omasim still FILE OUT.png [flags]`: the formation's still image, ten seconds in, for
 /// the theme's backgrounds/ (what shows whenever Omasim isn't drawing).
 fn still(file: &str, out: &str, args: &[String]) -> Result<(), String> {
-    let (px, w, h) = render_formation(file, args, (1920, 1200), 10.0, 1.0 / 30.0, false)?;
-    let f = std::fs::File::create(out).map_err(|e| format!("{}: {}", out, e))?;
+    let (px, w, h) = render_formation(file, args, (1920, 1200), 10.0, 1.0 / 30.0, false, None)?;
+    write_png(std::path::Path::new(out), &px, w, h)
+}
+
+/// `omasim clip FILE OUTDIR --from T [flags]`: the frames `omasim still` renders, at 30
+/// per second, from T seconds in up to the still's moment (ten seconds, or --seconds),
+/// as OUTDIR/frame-NNNNN.png. The last frame is the still, so a video made from them,
+/// such as a theme's intro (backgrounds/intros/), ends exactly on the background.
+fn clip(file: &str, out: &str, args: &[String]) -> Result<(), String> {
+    let mut from = 4.0;
+    let mut rest = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--from" {
+            from = it
+                .next()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or_else(|| usage());
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    let dir = std::path::Path::new(out);
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", out, e))?;
+    if std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0) > 0 {
+        return Err(format!("{} isn't empty", out));
+    }
+    render_formation(
+        file,
+        &rest,
+        (1920, 1200),
+        10.0,
+        1.0 / 30.0,
+        false,
+        Some((dir, from)),
+    )?;
+    Ok(())
+}
+
+fn write_png(path: &std::path::Path, px: &[u8], w: u32, h: u32) -> Result<(), String> {
+    let f = std::fs::File::create(path).map_err(|e| format!("{}: {}", path.display(), e))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     enc.write_header()
-        .and_then(|mut wr| wr.write_image_data(&px))
-        .map_err(|e| format!("{}: {}", out, e))?;
-    Ok(())
+        .and_then(|mut wr| wr.write_image_data(px))
+        .map_err(|e| format!("{}: {}", path.display(), e))
 }
 
 /// Where Omasim's own formations are installed: $OMASIM_FORMATIONS, then
@@ -298,11 +345,11 @@ pub(crate) fn formations_dir() -> Option<std::path::PathBuf> {
 
 /// The order the starter pack rotates in; anything else follows alphabetically.
 const STARTER_ORDER: &[&str] = &[
+    "star-tunnel",
     "ocean-grid",
     "dipole-field",
     "breathing-lattice",
     "fibonacci-pulse",
-    "star-tunnel",
     "hypernova",
 ];
 
@@ -754,6 +801,17 @@ fn main() {
         ["move", name, dir] => client(&format!("move {} {}", name, dir)),
         ["import", src] => import(src),
         ["still", file, out, rest @ ..] => match still(
+            file,
+            out,
+            &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        ) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("omasim: {}", e);
+                1
+            }
+        },
+        ["clip", file, out, rest @ ..] => match clip(
             file,
             out,
             &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),

@@ -2246,8 +2246,8 @@ mod tests {
             s.unsupported
         );
         let st: Value = serde_json::from_str(&s.command("status")).unwrap();
-        assert_eq!(st["current"], "0-ocean-grid");
-        assert_eq!(st["options"]["distance"], 95.0);
+        assert_eq!(st["current"], "0-star-tunnel");
+        assert_eq!(st["options"]["distance"], 30.0);
         let loaded_gen = s.export_gen;
         let st: Value = serde_json::from_str(&s.command("next")).unwrap();
         assert_eq!(st["index"], 1);
@@ -2409,12 +2409,12 @@ mod tests {
         assert_eq!(st["formations"].as_array().unwrap().len(), total);
         // Turning one off takes it out of the rotation and writes both omasim.toml copies.
         s.command("goto breathing-lattice");
-        assert_eq!(s.current_name(), "2-breathing-lattice");
+        assert_eq!(s.current_name(), "3-breathing-lattice");
         let st: Value = serde_json::from_str(&s.command("disable breathing-lattice")).unwrap();
         assert_eq!(st["count"], total - 1);
         assert_ne!(
             s.current_name(),
-            "2-breathing-lattice",
+            "3-breathing-lattice",
             "moved off the disabled formation"
         );
         for f in [
@@ -2423,7 +2423,7 @@ mod tests {
         ] {
             let t = std::fs::read_to_string(tmp.0.join(f)).unwrap();
             assert!(
-                t.contains("[2-breathing-lattice]") && t.contains("enabled = false"),
+                t.contains("[3-breathing-lattice]") && t.contains("enabled = false"),
                 "{}: {}",
                 f,
                 t
@@ -2431,9 +2431,9 @@ mod tests {
         }
         for _ in 0..12 {
             s.command("next");
-            assert_ne!(s.current_name(), "2-breathing-lattice");
+            assert_ne!(s.current_name(), "3-breathing-lattice");
         }
-        s.command("enable 2-breathing-lattice");
+        s.command("enable 3-breathing-lattice");
         assert_eq!(s.rotation().len(), total);
         // The last one can't be turned off.
         for f in s.exports.clone().iter().skip(1) {
@@ -2458,15 +2458,15 @@ mod tests {
             .collect();
         assert_eq!(
             &names[..3],
-            &["4-star-tunnel", "1-dipole-field", "0-ocean-grid"],
+            &["0-star-tunnel", "2-dipole-field", "1-ocean-grid"],
             "{:?}",
             names
         );
         s.command("goto star-tunnel");
         s.command("next");
-        assert_eq!(s.current_name(), "1-dipole-field");
+        assert_eq!(s.current_name(), "2-dipole-field");
         s.reload();
-        assert_eq!(s.exports[0], "4-star-tunnel.formation.js");
+        assert_eq!(s.exports[0], "0-star-tunnel.formation.js");
 
         // Import just the formation code: it's wrapped in the theme's page, named from
         // its setInfo title, numbered after the others, and becomes current.

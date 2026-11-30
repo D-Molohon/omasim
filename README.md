@@ -13,9 +13,10 @@ Fibonacci Pulse, Star Tunnel and Hypernova) and reads formations you write as
 ```text
 ~/.config/omarchy/themes/<theme>/
   backgrounds/         stills; owe shows these whenever omasim is paused
+    intros/            optional: a short video Omarchy plays once on theme switch and login
   live/
-    0-ocean-grid.formation.js   formations, in rotation order
-    1-dipole-field.formation.js
+    0-star-tunnel.formation.js  formations, in rotation order
+    1-ocean-grid.formation.js
     omasim.toml         optional: rotation, frame rate, camera, brightness, order
 ```
 
@@ -200,8 +201,8 @@ listed app runs keeps it off until those apps close.
 ## Install
 
 ```sh
-curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.0.4/omasim-1.0.4-1-x86_64.pkg.tar.zst
-sudo pacman -U omasim-1.0.4-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.0.5/omasim-1.0.5-1-x86_64.pkg.tar.zst
+sudo pacman -U omasim-1.0.5-1-x86_64.pkg.tar.zst
 omasim init omasim
 ```
 
@@ -330,7 +331,7 @@ window_shade = 0.5        # how much of the wallpaper is hidden behind windows, 
 low_battery = true        # performance mode on by itself when the battery runs low...
 low_battery_level = 20    # ...at this percentage or less, on battery
 screens = "mirror"        # "independent": one simulation per monitor
-screen_formations = ""    # independent: "HDMI-A-1=2-breathing-lattice, DP-1=4-star-tunnel"
+screen_formations = ""    # independent: "HDMI-A-1=3-breathing-lattice, DP-1=0-star-tunnel"
 brightness_floor = 0.3    # gain at 0% backlight; 1 at 100%
 hold = false              # the rotation is held (omasim hold); hold_left = seconds left
 auto_performance = true
@@ -349,7 +350,7 @@ Each theme's `live/omasim.toml` has a table per formation:
 [defaults]              # put first: seeds every table below it
 brightness = 1.0
 
-[0-ocean-grid]          # file name without .formation.js or .html
+[0-star-tunnel]         # file name without .formation.js or .html
 enabled = true          # false leaves it out of the rotation
 order = 0               # rotation order (default: by file name)
 distance = 150          # camera distance (default 100)
