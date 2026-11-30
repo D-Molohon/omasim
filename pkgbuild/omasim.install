@@ -14,6 +14,8 @@ pre_remove() {
 }
 
 post_remove() {
-  echo ":: If you linked Omasim's bar widget, remove ~/.config/omarchy/plugins/omasim and restart the shell."
+  echo ":: To undo what omasim init set up, as your user:"
+  echo "::   omarchy plugin remove omasim --yes   (the bar widget)"
+  echo "::   omarchy plugin remove \"\$USER.idle\" --yes    (the screensaver; Omarchy's comes back)"
   echo ":: Themes made live keep their live/ folder; delete it to return a theme to its own wallpaper."
 }

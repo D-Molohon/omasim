@@ -200,17 +200,20 @@ listed app runs keeps it off until those apps close.
 ## Install
 
 ```sh
-sudo pacman -U https://github.com/D-Molohon/omasim/releases/download/v1.0.0/omasim-1.0.0-1-x86_64.pkg.tar.zst
-systemctl --user enable --now omasim
+sudo pacman -U https://github.com/D-Molohon/omasim/releases/download/v1.0.1/omasim-1.0.1-1-x86_64.pkg.tar.zst
 ```
 
 The quickest way to see it is the [Omasim theme](https://github.com/D-Molohon/omarchy-omasim-theme),
-which comes with the six formations and a palette made from them:
+with a palette made from the six formations:
 
 ```sh
 omarchy theme install https://github.com/D-Molohon/omarchy-omasim-theme
 omasim init omasim
 ```
+
+`omasim init` gives the theme its formations, puts the bar widget in the bar, makes
+Omasim the screensaver, and starts the wallpaper (the `omasim` user service, which then
+starts with every session). Running it again changes only what's missing.
 
 To build from source instead, clone this repository and run `bin/install` (it needs a Rust
 toolchain, from mise or rustup).
@@ -228,8 +231,10 @@ list or `omasim import FILE`.
 
 The package needs only Vulkan, `owe` (part of Omarchy), `jq` and `wl-clipboard`.
 
-To use it as the screensaver, clone Omarchy's idle plugin (`omarchy plugin clone omarchy.idle`)
-and change its screensaver command to `omasim-screensaver || omarchy-launch-screensaver`.
+`omasim init` also makes it the screensaver while a live theme is on: it copies Omarchy's
+idle plugin (`omarchy plugin clone omarchy.idle`, Omarchy's way of customising a built-in
+plugin) and changes its screensaver command to
+`omasim-screensaver || omarchy-launch-screensaver`, so other themes keep Omarchy's.
 
 ### Uninstall
 
@@ -238,9 +243,15 @@ sudo pacman -R omasim
 ```
 
 Removing the package stops the service and puts your theme's border and bar colours (and
-Hyprland's blur, if Omasim had paused it) back. Then, if you linked the bar widget, remove
-`~/.config/omarchy/plugins/omasim` and run `omarchy restart shell`. Your themes keep their
-`live/` folders and `~/.config/omasim/` keeps the settings; delete them to remove every trace.
+Hyprland's blur, if Omasim had paused it) back. Then undo what `omasim init` set up:
+
+```sh
+omarchy plugin remove omasim --yes           # the bar widget
+omarchy plugin remove "$USER.idle" --yes     # the screensaver: Omarchy's idle plugin comes back
+```
+
+Your themes keep their `live/` folders and `~/.config/omasim/` keeps the settings; delete
+them to remove every trace.
 
 ### What it needs, and what it doesn't do
 
@@ -288,10 +299,12 @@ Hyprland's blur, if Omasim had paused it) back. Then, if you linked the bar widg
   deleted, a value Omasim refuses), the panel says why under the formation's name for a
   few seconds.
 
+`omasim init` adds the widget to the bar. To add it by hand instead:
+
 ```sh
 ln -s /usr/share/omasim/omarchy-plugin/omasim ~/.config/omarchy/plugins/omasim
 omarchy-shell shell rescanPlugins
-omarchy plugin enable omasim.panel
+omarchy plugin enable omasim.panel --section right
 ```
 
 The shell keeps the panel files it loaded at startup, so after upgrading Omasim run

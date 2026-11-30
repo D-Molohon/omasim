@@ -407,10 +407,11 @@ fn init(theme: Option<&str>) -> Result<String, String> {
         })
     };
     if has_formations(&live) {
-        return Err(format!(
-            "{} is already live: add more with omasim import",
-            theme
-        ));
+        let mut out = format!("{} is already live: add more with omasim import", theme);
+        for note in set_up_desktop(&home) {
+            out.push_str(&format!("\n{}", note));
+        }
+        return Ok(out);
     }
     let names = lay_out(&src, &live)?;
     // The current theme's copy too, so it goes live now rather than at the next
@@ -425,12 +426,179 @@ fn init(theme: Option<&str>) -> Result<String, String> {
             std::fs::copy(e.path(), copy.join(e.file_name())).map_err(|e| e.to_string())?;
         }
     }
-    Ok(format!(
+    let mut out = format!(
         "{} is live with {} formations: {}",
         theme,
         names.len(),
         names.join(", ")
-    ))
+    );
+    for note in set_up_desktop(&home) {
+        out.push_str(&format!("\n{}", note));
+    }
+    Ok(out)
+}
+
+/// The rest of a first run, so that installing a theme and running `omasim init` is all
+/// it takes: the bar widget linked into Omarchy's plugins and placed in the bar (unless
+/// it's already enabled, so a widget the user moved stays put), Omasim as the
+/// screensaver, and the user service enabled and started. Each step says what it did; one that can't run (not Omarchy,
+/// no systemd) is skipped with the reason.
+fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
+    use std::process::{Command, Stdio};
+    let mut notes = vec![];
+    let quiet = |cmd: &str, args: &[&str]| {
+        Command::new(cmd)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let output = |cmd: &str, args: &[&str]| {
+        Command::new(cmd)
+            .args(args)
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+
+    // The bar widget.
+    let widget = std::path::Path::new("/usr/share/omasim/omarchy-plugin/omasim");
+    let plugins = home.join(".config/omarchy/plugins");
+    let link = plugins.join("omasim");
+    let enabled = || {
+        output("omarchy-plugin-list", &["--json"])
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| {
+                v.as_array()?
+                    .iter()
+                    .find(|p| p["id"] == "omasim.panel")
+                    .map(|p| p["enabled"] == true)
+            })
+    };
+    if !widget.is_dir() || !plugins.parent().is_some_and(|d| d.is_dir()) {
+        notes.push(
+            "Bar widget: skipped (not an Omarchy desktop, or the widget isn't installed)".into(),
+        );
+    } else {
+        let linked = std::fs::symlink_metadata(&link).is_ok()
+            || (std::fs::create_dir_all(&plugins).is_ok()
+                && std::os::unix::fs::symlink(widget, &link).is_ok());
+        if !linked {
+            notes.push(format!(
+                "Bar widget: couldn't link it into {}",
+                plugins.display()
+            ));
+        } else if enabled() == Some(true) {
+            notes.push("Bar widget: already in the bar".into());
+        } else {
+            // The shell notices a new plugin folder on its own; asking it to rescan
+            // makes that immediate, and the enable is retried while it catches up.
+            quiet("omarchy-shell", &["shell", "rescanPlugins"]);
+            let mut done = false;
+            for _ in 0..10 {
+                done = quiet(
+                    "omarchy-plugin-enable",
+                    &[
+                        "omasim.panel",
+                        "--section",
+                        "right",
+                        "--after",
+                        "omarchy.tray",
+                    ],
+                ) || quiet(
+                    "omarchy-plugin-enable",
+                    &["omasim.panel", "--section", "right"],
+                );
+                if done {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            notes.push(if done {
+                "Bar widget: added to the right of the bar".into()
+            } else {
+                "Bar widget: linked, but the shell didn't take it; run omarchy plugin enable omasim.panel --section right".into()
+            });
+        }
+    }
+
+    // The screensaver. Omarchy's idle plugin always launches its own screensaver, so
+    // Omasim's takes over through Omarchy's way of customising a built-in plugin: a clone
+    // (`omarchy plugin clone omarchy.idle`, which then replaces the built-in) whose
+    // launch command tries omasim-screensaver first. That exits 1 when the current
+    // theme isn't live, so other themes keep Omarchy's screensaver.
+    let ours = "|| { omasim-screensaver || omarchy-launch-screensaver; }\"";
+    let stock = "|| omarchy-launch-screensaver\"";
+    let idle_clone = || {
+        std::fs::read_dir(&plugins)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|d| {
+                !d.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                    && std::fs::read_to_string(d.join("manifest.json"))
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                        .is_some_and(|m| m["omarchy"]["clonedFrom"] == "omarchy.idle")
+            })
+    };
+    if !plugins.parent().is_some_and(|d| d.is_dir()) {
+        notes.push("Screensaver: skipped (not an Omarchy desktop)".into());
+    } else {
+        let clone = idle_clone().or_else(|| {
+            quiet("omarchy-plugin-clone", &["omarchy.idle"]);
+            idle_clone()
+        });
+        let service = clone.as_ref().map(|d| d.join("Service.qml"));
+        match service.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+            None => notes.push(
+                "Screensaver: couldn't copy Omarchy's idle plugin; run omarchy plugin clone omarchy.idle".into(),
+            ),
+            Some(t) if t.contains("omasim-screensaver") => {
+                notes.push("Screensaver: already Omasim's while the theme is live".into())
+            }
+            Some(t) if t.contains(stock) => {
+                let p = service.unwrap();
+                let tmp = p.with_extension("qml.omasim-tmp");
+                let written = std::fs::write(&tmp, t.replacen(stock, ours, 1))
+                    .and_then(|_| std::fs::rename(&tmp, &p))
+                    .is_ok();
+                notes.push(if written {
+                    "Screensaver: Omasim's while the theme is live, Omarchy's otherwise".into()
+                } else {
+                    format!("Screensaver: couldn't write {}", p.display())
+                });
+            }
+            Some(_) => notes.push(format!(
+                "Screensaver: {} doesn't launch the screensaver the expected way; change its command to omasim-screensaver || omarchy-launch-screensaver",
+                service.unwrap().display()
+            )),
+        }
+    }
+
+    // The wallpaper itself.
+    let unit = "omasim.service";
+    if !quiet("systemctl", &["--user", "cat", unit]) {
+        notes.push(
+            "Wallpaper: the omasim user service isn't installed; start it with omasim daemon"
+                .into(),
+        );
+    } else if quiet("systemctl", &["--user", "is-active", unit])
+        && quiet("systemctl", &["--user", "is-enabled", unit])
+    {
+        notes.push("Wallpaper: already running".into());
+    } else if quiet("systemctl", &["--user", "enable", "--now", unit]) {
+        notes.push("Wallpaper: started, and starts with every session".into());
+    } else {
+        notes.push(
+            "Wallpaper: couldn't start the service; see systemctl --user status omasim".into(),
+        );
+    }
+    notes
 }
 
 fn cpu_ticks() -> f64 {
