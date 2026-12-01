@@ -37,6 +37,9 @@ pub struct Compiled {
     pub sets_scale: bool,
     /// Calls frame() or pixel(), so it needs an image formation's frames.
     pub uses_frames: bool,
+    /// Loop iterations each particle may run a frame: LOOP_BUDGET, or fewer for loops
+    /// with long bodies (see `work`).
+    pub loop_budget: u32,
 }
 
 /// An image formation's frames (`// @frames`), read by `frame()` and `pixel()`. The
@@ -344,7 +347,228 @@ pub fn compile(
     }
     let _ = write!(wgsl, "fn formation() {{\n{}}}\n", body);
     g.out.wgsl = wgsl;
+    g.out.loop_budget = work::budget(code)?;
     Ok(g.out)
+}
+
+/// How much one particle's code can cost the GPU a frame, so a formation can't hold it
+/// for seconds. The GPU can only switch to other work (the desktop) between groups of 64
+/// particles, so it's the time one particle takes that matters: past the kernel's
+/// timeout the GPU is reset, and well before that the desktop freezes.
+///
+/// The cost is counted in operations: each node of the code, with a call to one of the
+/// formation's own functions costing that function's body. Code outside loops runs once;
+/// inside a loop, once per iteration, and all of a particle's loops share its budget of
+/// iterations. So a particle's work is at most its straight code plus the budget times
+/// its costliest loop body, and a long body gets fewer iterations rather than hanging the
+/// GPU. Omasim's own formations stay far inside the limits.
+pub mod work {
+    use super::{LOOP_BUDGET, Result, e};
+    use crate::js::{Expr, Stmt};
+    use std::collections::HashMap;
+
+    /// Operations one particle may run a frame. An Iris Xe runs a group of 64 particles
+    /// at about 5 ns an operation, so this is some 40 ms for the slowest group: a heavy
+    /// frame, but nowhere near a hang.
+    pub const MAX_WORK: u64 = 8_000_000;
+    /// The fewest iterations a particle gets, however long its loop body: code that needs
+    /// a loop at all needs a few turns of it.
+    pub const MIN_BUDGET: u32 = 16;
+
+    /// What code costs: operations run once, and the costliest single iteration of any
+    /// loop it contains (a loop's iterations are paid for from the shared budget).
+    #[derive(Clone, Copy, Default, Debug, PartialEq)]
+    pub struct Cost {
+        pub once: u64,
+        pub per_iteration: u64,
+    }
+
+    impl Cost {
+        fn add(&mut self, c: Cost) {
+            self.once = self.once.saturating_add(c.once);
+            self.per_iteration = self.per_iteration.max(c.per_iteration);
+        }
+    }
+
+    struct Walk<'a> {
+        funcs: HashMap<&'a str, (&'a [String], &'a Stmt)>,
+        done: HashMap<&'a str, Cost>,
+        busy: Vec<&'a str>,
+    }
+
+    /// The code's cost.
+    pub fn cost(code: &[Stmt]) -> Cost {
+        let mut w = Walk { funcs: HashMap::new(), done: HashMap::new(), busy: vec![] };
+        for s in code {
+            w.find_funcs(s);
+        }
+        let mut c = Cost::default();
+        for s in code {
+            c.add(w.stmt(s));
+        }
+        c
+    }
+
+    /// The loop budget for the code, or an error if even its straight code is too much.
+    pub fn budget(code: &[Stmt]) -> Result<u32> {
+        let c = cost(code);
+        if c.once > MAX_WORK {
+            return e(format!(
+                "this formation's code is too much work for the GPU ({} million operations a particle, at most {})",
+                c.once / 1_000_000,
+                MAX_WORK / 1_000_000
+            ));
+        }
+        let left = MAX_WORK - c.once;
+        if c.per_iteration.saturating_mul(MIN_BUDGET as u64) > left {
+            return e(format!(
+                "a loop in this formation is too long for the GPU ({} thousand operations a turn, at most {})",
+                c.per_iteration / 1000,
+                left / MIN_BUDGET as u64 / 1000
+            ));
+        }
+        Ok((left / c.per_iteration.max(1)).clamp(MIN_BUDGET as u64, LOOP_BUDGET as u64) as u32)
+    }
+
+    impl<'a> Walk<'a> {
+        /// Every function declared anywhere (`function f` and `const f = () =>`), by
+        /// name. Shadowed names keep the costliest.
+        fn find_funcs(&mut self, s: &'a Stmt) {
+            match s {
+                Stmt::Decl(_, decls) => {
+                    for (name, init) in decls {
+                        if let Some(x) = init {
+                            if let Expr::Arrow(params, body) = x {
+                                self.funcs.insert(name.as_str(), (params.as_slice(), &**body));
+                            }
+                            self.find_funcs_expr(x);
+                        }
+                    }
+                }
+                Stmt::Expr(x) | Stmt::Return(Some(x)) => self.find_funcs_expr(x),
+                Stmt::If(_, t, f) => {
+                    self.find_funcs(t);
+                    if let Some(f) = f {
+                        self.find_funcs(f);
+                    }
+                }
+                Stmt::For(init, _, _, body) => {
+                    if let Some(i) = init {
+                        self.find_funcs(i);
+                    }
+                    self.find_funcs(body);
+                }
+                Stmt::While(_, body) => self.find_funcs(body),
+                Stmt::Block(b) => b.iter().for_each(|s| self.find_funcs(s)),
+                _ => {}
+            }
+        }
+
+        fn find_funcs_expr(&mut self, x: &'a Expr) {
+            if let Expr::Arrow(_, body) = x {
+                self.find_funcs(body);
+            }
+        }
+
+        /// A user function's cost, worked out once. Recursion (which WGSL refuses
+        /// anyway) costs nothing more.
+        fn func(&mut self, name: &'a str) -> Cost {
+            if let Some(c) = self.done.get(name) {
+                return *c;
+            }
+            let Some(&(_, body)) = self.funcs.get(name) else { return Cost::default() };
+            if self.busy.contains(&name) {
+                return Cost::default();
+            }
+            self.busy.push(name);
+            let c = self.stmt(body);
+            self.busy.pop();
+            self.done.insert(name, c);
+            c
+        }
+
+        fn stmt(&mut self, s: &'a Stmt) -> Cost {
+            let mut c = Cost::default();
+            match s {
+                Stmt::Decl(_, decls) => {
+                    for (_, init) in decls {
+                        c.once += 1;
+                        if let Some(x) = init {
+                            // A function's body is paid for where it's called.
+                            if !matches!(x, Expr::Arrow(..)) {
+                                c.add(self.expr(x));
+                            }
+                        }
+                    }
+                }
+                Stmt::Expr(x) | Stmt::Return(Some(x)) => c.add(self.expr(x)),
+                Stmt::If(cond, t, f) => {
+                    c.add(self.expr(cond));
+                    // Either branch may run: the costlier counts.
+                    let t = self.stmt(t);
+                    let f = f.as_ref().map(|f| self.stmt(f)).unwrap_or_default();
+                    c.add(Cost { once: t.once.max(f.once), per_iteration: t.per_iteration.max(f.per_iteration) });
+                }
+                Stmt::For(init, cond, step, body) => {
+                    if let Some(i) = init {
+                        c.add(self.stmt(i));
+                    }
+                    let mut it = self.stmt(body);
+                    for x in [cond, step].into_iter().flatten() {
+                        it.add(self.expr(x));
+                    }
+                    c.add(Self::looped(it));
+                }
+                Stmt::While(cond, body) => {
+                    let mut it = self.stmt(body);
+                    it.add(self.expr(cond));
+                    c.add(Self::looped(it));
+                }
+                Stmt::Block(b) => b.iter().for_each(|s| c.add(self.stmt(s))),
+                Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Empty => c.once += 1,
+            }
+            c
+        }
+
+        /// A loop, from the cost of one iteration: it runs nothing once, and each of its
+        /// iterations costs that (plus the budget check).
+        fn looped(it: Cost) -> Cost {
+            Cost { once: 0, per_iteration: it.per_iteration.max(it.once.saturating_add(2)) }
+        }
+
+        fn expr(&mut self, x: &'a Expr) -> Cost {
+            let mut c = Cost { once: 1, per_iteration: 0 };
+            match x {
+                Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Ident(_) => {}
+                Expr::Array(xs) => xs.iter().for_each(|x| c.add(self.expr(x))),
+                Expr::Object(fs) => fs.iter().for_each(|(_, x)| c.add(self.expr(x))),
+                Expr::Unary(_, a) | Expr::Update(_, _, a) | Expr::Member(a, _) => c.add(self.expr(a)),
+                Expr::Binary(_, a, b) | Expr::Logical(_, a, b) | Expr::Assign(_, a, b) | Expr::Index(a, b) => {
+                    c.add(self.expr(a));
+                    c.add(self.expr(b));
+                }
+                Expr::Cond(a, b, d) => {
+                    c.add(self.expr(a));
+                    let (b, d) = (self.expr(b), self.expr(d));
+                    c.add(Cost { once: b.once.max(d.once), per_iteration: b.per_iteration.max(d.per_iteration) });
+                }
+                Expr::Call(f, args) | Expr::New(f, args) => {
+                    args.iter().for_each(|x| c.add(self.expr(x)));
+                    match &**f {
+                        Expr::Ident(name) => c.add(self.func(name)),
+                        // Math.sin and the like: a few operations each.
+                        other => {
+                            c.add(self.expr(other));
+                            c.once += 4;
+                        }
+                    }
+                }
+                // Paid for where it's called.
+                Expr::Arrow(..) => {}
+            }
+            c
+        }
+    }
 }
 
 fn ind(n: usize) -> String {

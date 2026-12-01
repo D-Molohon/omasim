@@ -26,12 +26,27 @@ fn query(what: &str) -> Option<Value> {
     serde_json::from_slice(&reply).ok()
 }
 
+thread_local! {
+    /// Hyprland's corner rounding, asked once and again after each config reload (see
+    /// `forget_rounding`), rather than on every look at the windows (twice a second).
+    static ROUNDING: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Hyprland's config was reloaded: its rounding may have changed.
+pub fn forget_rounding() {
+    ROUNDING.with(|r| r.set(None));
+}
+
 pub fn visible() -> Option<Windows> {
     let monitors = query("monitors")?;
     let clients = query("clients")?;
-    let rounding = query("getoption decoration:rounding")
-        .and_then(|v| v.get("int")?.as_f64())
-        .unwrap_or(0.0) as f32;
+    let rounding = ROUNDING.with(|r| r.get()).unwrap_or_else(|| {
+        let v = query("getoption decoration:rounding")
+            .and_then(|v| v.get("int")?.as_f64())
+            .unwrap_or(0.0) as f32;
+        ROUNDING.with(|r| r.set(Some(v)));
+        v
+    });
     let num = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
     let ws = |v: &Value, k: &str| {
         v.get(k)

@@ -1,0 +1,8 @@
+target/
+artifacts/
+corpus/
+cmin/
+run-*/
+*.log
+cmin.done
+!seeds/

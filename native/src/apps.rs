@@ -95,28 +95,58 @@ impl Proc {
     }
 }
 
-/// Every process but Omasim's own.
-pub fn processes() -> Vec<Proc> {
-    let me = std::process::id();
-    let Ok(rd) = std::fs::read_dir("/proc") else {
-        return vec![];
-    };
-    rd.flatten()
-        .filter_map(|e| {
-            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
-            if pid == me {
-                return None;
+/// Every process but Omasim's own: the processes running, kept between scans: only new ones are read (their name and
+/// command line, two files each in /proc), which is most of a scan's cost with a few
+/// hundred processes. A process that starts another program in its place (exec) keeps
+/// its number: a new process is read again at the next scan (a launcher's child is
+/// often caught between fork and exec, still under its parent's name), and everything
+/// every `REFRESH` scans.
+#[derive(Default)]
+pub struct Processes {
+    /// What each process was found to be, and whether it has been read at two scans.
+    by_pid: std::collections::HashMap<u32, (Option<Proc>, bool)>,
+    scans: u32,
+}
+
+impl Processes {
+    /// Scans between full rereads: a minute at the daemon's two seconds.
+    pub const REFRESH: u32 = 30;
+
+    /// Looks again: new processes are read, ended ones dropped.
+    pub fn scan(&mut self) {
+        self.scans += 1;
+        if self.scans >= Self::REFRESH {
+            self.scans = 0;
+            self.by_pid.clear();
+        }
+        let me = std::process::id();
+        let Ok(rd) = std::fs::read_dir("/proc") else {
+            self.by_pid.clear();
+            return;
+        };
+        let mut live = std::collections::HashSet::new();
+        for e in rd.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            live.insert(pid);
+            if pid == me || self.by_pid.get(&pid).is_some_and(|(_, settled)| *settled) {
+                continue;
             }
-            let comm = std::fs::read_to_string(e.path().join("comm")).ok()?;
-            if comm.trim() == "omasim" {
-                return None;
-            }
-            let raw = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
-            let text = String::from_utf8_lossy(&raw);
-            let argv: Vec<&str> = text.split('\0').filter(|s| !s.is_empty()).collect();
-            Some(Proc::new(&comm, &argv))
-        })
-        .collect()
+            let settled = self.by_pid.contains_key(&pid);
+            let p = std::fs::read_to_string(e.path().join("comm")).ok().filter(|c| c.trim() != "omasim").map(|comm| {
+                let raw = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+                let text = String::from_utf8_lossy(&raw);
+                let argv: Vec<&str> = text.split('\0').filter(|s| !s.is_empty()).collect();
+                Proc::new(&comm, &argv)
+            });
+            self.by_pid.insert(pid, (p, settled));
+        }
+        self.by_pid.retain(|pid, _| live.contains(pid));
+    }
+
+    /// The processes found by the last scan.
+    pub fn list(&self) -> impl Iterator<Item = &Proc> + Clone {
+        self.by_pid.values().filter_map(|(p, _)| p.as_ref())
+    }
 }
 
 /// Whether a process is this app: its program is named that, or starts with the name
@@ -153,9 +183,9 @@ fn named_as(prog: &str, p: &Proc) -> bool {
 }
 
 /// The switched-on apps that are running now.
-pub fn running(apps: &[App], procs: &[Proc]) -> Vec<String> {
+pub fn running<'a>(apps: &[App], procs: impl Iterator<Item = &'a Proc> + Clone) -> Vec<String> {
     apps.iter()
-        .filter(|a| a.on && procs.iter().any(|p| matches(&a.name, p)))
+        .filter(|a| a.on && procs.clone().any(|p| matches(&a.name, p)))
         .map(|a| a.name.clone())
         .collect()
 }
@@ -163,6 +193,32 @@ pub fn running(apps: &[App], procs: &[Proc]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processes_are_kept_between_scans() {
+        // A program started after a scan is found by the next one, and gone once it ends.
+        let mut seen = Processes::default();
+        seen.scan();
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let sleeping = |s: &Processes| s.by_pid.get(&child.id()).is_some_and(|(p, _)| p.as_ref().is_some_and(|p| p.comm == "sleep"));
+        assert!(!sleeping(&seen));
+        // It may be caught before its exec, under the test's own name: the scan after reads
+        // it again, by when it's surely `sleep`.
+        seen.scan();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        seen.scan();
+        assert!(sleeping(&seen));
+        assert!(running(&[App { name: "sleep".into(), on: true }], seen.list()) == vec!["sleep".to_string()]);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        seen.scan();
+        assert!(!seen.by_pid.contains_key(&child.id()));
+        // Every REFRESH scans, everything is read again (a process can exec another program).
+        for _ in 0..Processes::REFRESH {
+            seen.scan();
+        }
+        assert!(seen.scans < Processes::REFRESH);
+    }
 
     #[test]
     fn list_round_trips() {
@@ -211,6 +267,6 @@ mod tests {
         assert!(matches("Minecraft", &mc));
         assert!(!matches("Steam", &editor) && !matches("Minecraft", &editor));
         let apps = parse("Steam, !Minecraft");
-        assert_eq!(running(&apps, &[steam, mc]), vec!["Steam".to_string()]);
+        assert_eq!(running(&apps, [steam, mc].iter()), vec!["Steam".to_string()]);
     }
 }

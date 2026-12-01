@@ -15,11 +15,24 @@
 //! and can show a formation of its own. Monitors come and go at any time: the renderer
 //! moves to whichever monitor leads.
 //!
-//! Frames are drawn on every Nth display refresh (N = refresh / fps, rounded). Between
-//! frames the daemon sleeps on a timer and only asks for a frame callback just before the
-//! refresh it will draw on, so at 15 fps on a 60 Hz display it wakes 30 times a second,
-//! not 60. Drawing on the callback keeps frames aligned to the display. When the compositor stops sending them (the surface
-//! is hidden) or Omasim is paused, nothing runs at all.
+//! Frames are drawn on every Nth display refresh (N = refresh / fps, rounded). Each frame
+//! asks, with its own commit, to be told the refresh it was shown on (presentation
+//! feedback). The next is drawn a quarter of a refresh after that and presented with the
+//! time it may be shown from (VK_EXT_present_timing, in FIFO mode, which Mesa passes on
+//! as a commit timestamp), so the compositor shows it exactly N refreshes after the
+//! last. One commit per frame: asking for a frame callback with an empty commit of its
+//! own made Hyprland composite the whole screen for it too, twice per frame. A surface
+//! that isn't shown (a fullscreen window over it) gets no feedback and draws nothing.
+//!
+//! Frame callbacks pace instead (a frame drawn when the compositor asks, with an empty
+//! commit in between at 30 fps): without present timing, when drawing on every refresh,
+//! while the screensaver fades in, and for a while after a frame came a refresh late.
+//! Hyprland holds a timed commit until the time, then composites: another window's
+//! composite just before can take that refresh. That happens while other windows
+//! animate, which composite every refresh anyway, so the empty commits cost little then;
+//! on a quiet desktop, where they'd double the composites, timed frames come on time.
+//! When the compositor stops sending callbacks (the surface is hidden) or Omasim is
+//! paused, nothing runs at all.
 
 use crate::camera::Camera;
 use crate::daemon::{self, State};
@@ -54,7 +67,7 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
 use std::ffi::c_void;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::os::unix::net::UnixListener;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -62,6 +75,9 @@ use wayland_client::{
     Connection, Proxy, QueueHandle, WEnum,
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_region, wl_seat, wl_shm, wl_surface},
+};
+use wayland_protocols::wp::presentation_time::client::{
+    wp_presentation::WpPresentation, wp_presentation_feedback::WpPresentationFeedback,
 };
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
@@ -130,8 +146,17 @@ struct Head {
     /// The monitor's mode size and logical size, for the real pixel size of a surface.
     mode: (i32, i32),
     logical: (i32, i32),
+    /// A frame callback or presentation feedback is on its way.
     cb_pending: bool,
+    /// When the last frame was shown (CLOCK_MONOTONIC ns) and the refresh period (ns).
+    shown_at: Option<(u64, f64)>,
+    /// The refresh the last frame was presented for.
+    intended: Option<u64>,
     timer: Option<RegistrationToken>,
+    /// Frame callbacks pace until then, after a timed frame came late; the wait doubles
+    /// (5 s to 2 min) each time, and resets after a minute of timed frames on time.
+    untimed: Option<(Instant, u64)>,
+    timed_since: Option<Instant>,
 }
 
 impl Head {
@@ -172,6 +197,9 @@ struct App {
     xdg: XdgShell,
     shm: Shm,
     viewporter: Option<WpViewporter>,
+    /// When frames reach the screen, for pacing (see the module notes); with the GPU's
+    /// present timing, or else frame callbacks pace.
+    presentation: Option<WpPresentation>,
     handle: LoopHandle<'static, App>,
     /// The Vulkan device: closed whenever nothing is drawn (performance mode, a theme that
     /// isn't live) so it holds no GPU memory, and opened again when drawing starts.
@@ -188,6 +216,60 @@ struct App {
     windows_stale: bool,
 }
 
+/// The longest command line read from the control socket (the longest real one is a
+/// path, so this is far more than any needs).
+const CONTROL_LINE_MAX: usize = 64 << 10;
+/// How long a control client has to send its line before it's dropped.
+const CONTROL_WAIT: Duration = Duration::from_secs(2);
+
+/// Reads one command from a control socket client without blocking the frame loop: the
+/// bytes are gathered as they arrive, the command runs once its line is complete, and a
+/// client that sends nothing, or too much, is dropped without ever holding up a frame.
+fn control_client(handle: &LoopHandle<'static, App>, stream: std::os::unix::net::UnixStream) {
+    if stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut line: Vec<u8> = Vec::new();
+    let token = handle.insert_source(Generic::new(stream, Interest::READ, Mode::Level), move |_, stream, app: &mut App| {
+        let mut buf = [0u8; 4096];
+        loop {
+            match std::io::Read::read(&mut &**stream, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    line.extend_from_slice(&buf[..n]);
+                    if line.contains(&b'\n') {
+                        break;
+                    }
+                    if line.len() > CONTROL_LINE_MAX {
+                        return Ok(PostAction::Remove);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(PostAction::Continue),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Ok(PostAction::Remove),
+            }
+        }
+        // The whole line (or the client closed its end): run it and answer.
+        let end = line.iter().position(|&b| b == b'\n').unwrap_or(line.len());
+        let cmd = String::from_utf8_lossy(&line[..end.min(CONTROL_LINE_MAX)]).trim().to_string();
+        if !cmd.is_empty() {
+            let reply = app.state.command(&cmd);
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+            let _ = (&**stream).write_all((reply + "\n").as_bytes());
+        }
+        Ok(PostAction::Remove)
+    });
+    if let Ok(token) = token {
+        let h = handle.clone();
+        // Removing a source that already finished does nothing (tokens are versioned).
+        let _ = handle.insert_source(Timer::from_duration(CONTROL_WAIT), move |_, _, _| {
+            h.remove(token);
+            TimeoutAction::Drop
+        });
+    }
+}
+
 pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
     let conn = Connection::connect_to_env().map_err(|e| format!("wayland: {}", e))?;
     let (globals, queue) = registry_queue_init::<App>(&conn).map_err(|e| e.to_string())?;
@@ -201,28 +283,30 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
     let gpu = Gpu::new(Some(conn.backend().display_ptr() as *mut c_void))?;
 
     // The control socket. A second daemon refuses to start rather than steal it.
+    // It lives in a folder only this user can enter, and is itself 0600.
     let path = daemon::socket_path();
+    let dir = path.parent().unwrap_or(std::path::Path::new("/"));
+    if !daemon::is_private(dir) {
+        return Err(format!("{} isn't a private folder of yours (mode 0700), so the control socket can't go there", dir.display()));
+    }
     if std::os::unix::net::UnixStream::connect(&path).is_ok() {
         return Err("another omasim daemon is already running".into());
     }
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("{}: {}", path.display(), e))?;
+    }
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let handle = event_loop.handle();
     event_loop
         .handle()
         .insert_source(
             Generic::new(listener, Interest::READ, Mode::Level),
-            |_, listener, app: &mut App| {
+            move |_, listener, _app: &mut App| {
                 while let Ok((stream, _)) = listener.accept() {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-                    let mut line = String::new();
-                    if BufReader::new(&stream).read_line(&mut line).is_ok()
-                        && !line.trim().is_empty()
-                    {
-                        let reply = app.state.command(line.trim());
-                        let _ = (&stream).write_all((reply + "\n").as_bytes());
-                    }
+                    control_client(&handle, stream);
                 }
                 Ok(PostAction::Continue)
             },
@@ -266,6 +350,7 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
                         pending.drain(..=end);
                     }
                     if reloaded {
+                        crate::windows::forget_rounding();
                         app.state.hyprland_reloaded();
                     }
                     Ok(PostAction::Continue)
@@ -307,6 +392,11 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
         viewporter: globals
             .bind::<WpViewporter, _, _>(&qh, 1..=1, NoEvents)
             .ok(),
+        presentation: globals
+            .bind::<WpPresentation, _, _>(&qh, 1..=2, NoEvents)
+            .ok()
+            .filter(|_| gpu.present_timing.is_some()),
+
         handle: event_loop.handle(),
         gpu: Some(gpu),
         heads: vec![],
@@ -469,7 +559,11 @@ impl App {
                     mode: (0, 0),
                     logical: (0, 0),
                     cb_pending: false,
+                    shown_at: None,
+                    intended: None,
                     timer: None,
+                    untimed: None,
+                    timed_since: None,
                 });
             }
         }
@@ -636,6 +730,8 @@ impl App {
                         if !r.set_export(ex) {
                             h.renderer = None;
                         }
+                        // The old formation's frames are gone: give their memory back.
+                        trim_heap();
                     }
                     h.loaded_gen = generation;
                     if !same {
@@ -743,8 +839,8 @@ impl App {
         }
     }
 
-    /// Sleeps until half a refresh before the one the next frame is drawn on, then asks
-    /// for that refresh's callback.
+    /// Without presentation feedback: sleeps until half a refresh before the one the next
+    /// frame is drawn on, then asks for that refresh's callback.
     fn schedule(&mut self, qh: &QueueHandle<Self>, i: usize) {
         let h = &self.heads[i];
         let period = 1000.0 / (h.refresh_mhz.max(1000) as f64);
@@ -763,6 +859,78 @@ impl App {
                     }
                     TimeoutAction::Drop
                 });
+        self.heads[i].timer = token.ok();
+    }
+
+    /// A frame was shown at `at` (CLOCK_MONOTONIC ns), with refreshes `refresh_ns` apart, or
+    /// not shown at all (None: hidden, or replaced). Draws the next one soon after (see
+    /// the module notes); `draw` gives it the time it may be shown from.
+    fn presented(&mut self, qh: &QueueHandle<Self>, output: &wl_output::WlOutput, surface: &wl_surface::WlSurface, shown: Option<(u64, u64)>) {
+        let Some(i) = self.heads.iter().position(|h| &h.output == output) else {
+            return;
+        };
+        self.heads[i].cb_pending = false;
+        self.heads[i].shown_at = None;
+        if self.state.paused() {
+            return;
+        }
+        let h = &self.heads[i];
+        let driving = h.driver().is_some_and(|d| d.layer.wl_surface() == surface);
+        let Some((at, refresh_ns)) = shown.filter(|_| driving && h.every > 1) else {
+            // Not shown, or the surface stopped driving (the screensaver took over): a
+            // frame callback carries on, and stops while the surface is hidden.
+            if h.timer.is_none() {
+                self.request_frame(qh, i);
+            }
+            return;
+        };
+        let nominal = 1e9 / h.refresh_mhz.max(1000) as f64 * 1000.0;
+        let period = if refresh_ns > 0 { refresh_ns as f64 } else { nominal };
+        // Shown before the refresh it was for (a compositor without real refreshes, such
+        // as a nested one, shows it at its present time): keep to the intended refreshes,
+        // or each frame would come half a refresh early.
+        let late = h.intended.is_some_and(|want| at as f64 > want as f64 + period * 0.6);
+        let at = match h.intended {
+            Some(want) if at < want && want - at < period as u64 => want,
+            _ => at,
+        };
+        let h = &mut self.heads[i];
+        h.shown_at = Some((at, period));
+        let now = Instant::now();
+        if late {
+            let wait = match h.untimed {
+                Some((_, w)) => (w * 2).min(120),
+                None => 5,
+            };
+            if crate::gpu::trace_frames() {
+                eprintln!("omasim: a timed frame came a refresh late; frame callbacks for {} s", wait);
+            }
+            h.untimed = Some((now + Duration::from_secs(wait), wait));
+            h.timed_since = None;
+        } else if h.timed_since.is_some_and(|t| now - t > Duration::from_secs(60)) {
+            h.untimed = None;
+        }
+        let h = &self.heads[i];
+        // Drawn early (a quarter of a refresh in), so it's ready well before the
+        // compositor may take it (see `draw`).
+        let target = at as f64 + period * 0.25;
+        // A compositor on another clock, or a stall: never longer than a frame's worth.
+        let wait = (target - monotonic_ns() as f64).clamp(0.0, period * h.every as f64);
+        let output = output.clone();
+        let qh = qh.clone();
+        let token = self.handle.insert_source(
+            Timer::from_duration(Duration::from_nanos(wait as u64)),
+            move |_, _, app: &mut App| {
+                if let Some(i) = app.heads.iter().position(|h| h.output == output) {
+                    app.heads[i].timer = None;
+                    if !app.state.paused() {
+                        app.draw(&qh, i);
+                    }
+                    let _ = app.conn.flush();
+                }
+                TimeoutAction::Drop
+            },
+        );
         self.heads[i].timer = token.ok();
     }
 
@@ -842,11 +1010,42 @@ impl App {
             k: opts.highlights as f32,
         };
         let h = &mut self.heads[i];
-        // Drawing on every refresh: ask for the next callback before presenting, since
-        // presenting commits the surface. Otherwise sleep until just before the next one.
-        let callback = (!h.alive() && h.every == 1)
+        // Ask for the next callback (or, between refreshes, the presentation feedback)
+        // before presenting, since presenting commits the surface.
+        let surface = (!h.alive())
             .then(|| h.driver().map(|d| d.layer.wl_surface().clone()))
             .flatten();
+        // Not while the screensaver fades in over the wallpaper: with two surfaces
+        // committed on one monitor, the feedback comes from the later composite and the
+        // fade ran at 20 fps. Frame callbacks pace those frames.
+        let fading = saver_alpha.is_some_and(|a| a < 0.999);
+        let timed = h.driver().is_some_and(|d| d.swap.timing_domain.is_some());
+        let now = Instant::now();
+        let held = h.untimed.is_some_and(|(until, _)| now < until);
+        let presentation = self.presentation.clone().filter(|_| h.every > 1 && !fading && timed && !held);
+        if presentation.is_none() {
+            // Frame callbacks don't say when frames were shown: back to timed frames, the
+            // first is untimed, or it would be measured against a refresh long past.
+            h.timed_since = None;
+            h.shown_at = None;
+        } else if h.timed_since.is_none() {
+            h.timed_since = Some(now);
+        }
+        let every_refresh = h.every == 1;
+        // Not before the refresh this frame is for: `every` after the last one shown.
+        let target = h
+            .shown_at
+            .filter(|_| presentation.is_some())
+            .map(|(at, period)| (at as f64 + period * h.every as f64, period));
+        h.intended = target.map(|t| t.0 as u64);
+        // Hyprland holds the commit until this time, or until the refresh before it
+        // (another window's composite then), and composites at once: a tenth of a
+        // refresh before the one in between, so it composites as that passes and the
+        // frame is shown on the next. Held later, any composite in between took that next
+        // flip; much earlier, it made the refresh in between.
+        let not_before = target.map(|(t, period)| (t - period * 1.1) as u64);
+
+        let output = h.output.clone();
         let Some(mut r) = h.renderer.take() else {
             return;
         };
@@ -922,10 +1121,17 @@ impl App {
         // monitors during the screensaver's fade).
         outs.truncate(crate::gpu::MAX_OUTPUTS);
         let mut requested = false;
-        let drawn = r.frame(&mut outs, &p, || {
-            if let Some(s) = &callback {
-                s.frame(qh, FrameCallbackData(s.clone()));
-                requested = true;
+        // Without feedback, a callback rides on the frame only when drawing on every
+        // refresh; otherwise `schedule` asks for one just before the next frame's refresh.
+        let drawn = r.frame(&mut outs, &p, not_before, || {
+            if let Some(s) = &surface {
+                if let Some(pr) = &presentation {
+                    pr.feedback(s, qh, Shown { output, surface: s.clone() });
+                    requested = true;
+                } else if every_refresh {
+                    s.frame(qh, FrameCallbackData(s.clone()));
+                    requested = true;
+                }
             }
         });
         self.heads[i].renderer = Some(r);
@@ -1274,6 +1480,63 @@ impl smithay_client_toolkit::dispatch2::Dispatch2<WpViewport, App> for NoEvents 
     }
 }
 
+impl smithay_client_toolkit::dispatch2::Dispatch2<WpPresentation, App> for NoEvents {
+    fn event(
+        &self,
+        _: &mut App,
+        _: &WpPresentation,
+        _: wayland_protocols::wp::presentation_time::client::wp_presentation::Event,
+        _: &Connection,
+        _: &QueueHandle<App>,
+    ) {
+        // clock_id: Hyprland's is CLOCK_MONOTONIC, which `presented` assumes (and clamps).
+    }
+}
+
+/// User data for a frame's presentation feedback: which monitor and surface it was for.
+struct Shown {
+    output: wl_output::WlOutput,
+    surface: wl_surface::WlSurface,
+}
+impl smithay_client_toolkit::dispatch2::Dispatch2<WpPresentationFeedback, App> for Shown {
+    fn event(
+        &self,
+        app: &mut App,
+        _: &WpPresentationFeedback,
+        event: wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::Event,
+        _: &Connection,
+        qh: &QueueHandle<App>,
+    ) {
+        use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::Event;
+        match event {
+            Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, refresh, .. } => {
+                let secs = ((tv_sec_hi as u64) << 32) | tv_sec_lo as u64;
+                let at = secs * 1_000_000_000 + tv_nsec as u64;
+                app.presented(qh, &self.output, &self.surface, Some((at, refresh as u64)));
+            }
+            Event::Discarded => app.presented(qh, &self.output, &self.surface, None),
+            _ => {}
+        }
+    }
+}
+
+
+/// CLOCK_MONOTONIC in nanoseconds (the presentation clock).
+fn monotonic_ns() -> u64 {
+    #[repr(C)]
+    struct Timespec {
+        sec: i64,
+        nsec: i64,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32;
+    }
+    let mut ts = Timespec { sec: 0, nsec: 0 };
+    // SAFETY: CLOCK_MONOTONIC (1) always exists; ts is a valid timespec to write.
+    unsafe { clock_gettime(1, &mut ts) };
+    ts.sec as u64 * 1_000_000_000 + ts.nsec as u64
+}
+
 delegate_registry!(App);
 smithay_client_toolkit::delegate_dispatch2!(App);
 
@@ -1282,4 +1545,14 @@ impl ProvidesRegistryState for App {
         &mut self.registry_state
     }
     registry_handlers![OutputState, SeatState];
+}
+
+/// Returns freed heap to the system. A picture formation's frames and an import's
+/// decoding are tens of megabytes, freed in pieces glibc otherwise keeps for reuse.
+fn trim_heap() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: glibc's malloc_trim only releases free memory; any pad is valid.
+    unsafe { malloc_trim(0) };
 }

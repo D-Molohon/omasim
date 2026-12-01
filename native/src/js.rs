@@ -158,12 +158,22 @@ pub enum Stmt {
 pub struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    /// How deeply statements and expressions are nested here (see MAX_DEPTH): a bracket
+    /// with an operator before it is three levels (the operator, the expression inside
+    /// the bracket and its operand), so real code, nested a dozen deep, is far inside it.
+    depth: usize,
 }
+
+/// The deepest nesting of statements and expressions parsed. The parser, the translator
+/// and naga all recurse on it, so a file nested thousands deep (a few kilobytes of
+/// brackets) would overflow the stack and crash the daemon at every start.
+pub const MAX_DEPTH: usize = 400;
 
 pub fn parse(src: &str) -> Result<Vec<Stmt>> {
     let mut p = Parser {
         toks: lex(src)?,
         pos: 0,
+        depth: 0,
     };
     let mut out = Vec::new();
     while p.pos < p.toks.len() {
@@ -215,7 +225,31 @@ impl Parser {
         self.eat(";");
     }
 
+    /// Runs `f` one level deeper, refusing past MAX_DEPTH.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_DEPTH {
+            return err(format!("nested more than {} deep", MAX_DEPTH));
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
+    }
+
+    /// One level deeper for the rest of a chain (the caller puts `depth` back after it).
+    fn deeper(&mut self) -> Result<()> {
+        if self.depth >= MAX_DEPTH {
+            return err(format!("nested more than {} deep", MAX_DEPTH));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
     fn stmt(&mut self) -> Result<Stmt> {
+        self.nested(Self::stmt_inner)
+    }
+
+    fn stmt_inner(&mut self) -> Result<Stmt> {
         if self.eat(";") {
             return Ok(Stmt::Empty);
         }
@@ -394,6 +428,10 @@ impl Parser {
     }
 
     fn assign(&mut self) -> Result<Expr> {
+        self.nested(Self::assign_inner)
+    }
+
+    fn assign_inner(&mut self) -> Result<Expr> {
         if self.at_arrow() {
             let params = if self.is("(") {
                 self.params()?
@@ -437,7 +475,16 @@ impl Parser {
     }
 
     fn binary(&mut self, min_prec: u8) -> Result<Expr> {
-        let mut lhs = self.unary()?;
+        let lhs = self.unary()?;
+        // Each operator in a chain (a + b + c ...) nests the tree a level deeper, so the
+        // chain counts towards MAX_DEPTH too.
+        let outer = self.depth;
+        let r = self.binary_chain(lhs, min_prec);
+        self.depth = outer;
+        r
+    }
+
+    fn binary_chain(&mut self, mut lhs: Expr, min_prec: u8) -> Result<Expr> {
         loop {
             let (op, prec) = match self.peek() {
                 Some(Tok::Punct(p)) => match binary_prec(p) {
@@ -453,6 +500,7 @@ impl Parser {
                 break;
             }
             self.pos += 1;
+            self.deeper()?;
             // ** is right-associative; everything else is left-associative.
             let rhs = if op == "**" {
                 self.binary(prec)?
@@ -469,6 +517,10 @@ impl Parser {
     }
 
     fn unary(&mut self) -> Result<Expr> {
+        self.nested(Self::unary_inner)
+    }
+
+    fn unary_inner(&mut self) -> Result<Expr> {
         for op in ["-", "+", "!", "~"] {
             if self.is(op) {
                 self.pos += 1;
@@ -515,10 +567,19 @@ impl Parser {
     }
 
     fn postfix(&mut self) -> Result<Expr> {
+        // Like an operator chain, each .x, (...) or [...] nests the tree a level deeper.
+        let outer = self.depth;
+        let r = self.postfix_chain();
+        self.depth = outer;
+        r
+    }
+
+    fn postfix_chain(&mut self) -> Result<Expr> {
         let mut e = if self.is_kw("new") {
             self.pos += 1;
             let mut callee = Expr::Ident(self.ident()?);
             while self.eat(".") {
+                self.deeper()?;
                 callee = Expr::Member(Box::new(callee), self.ident()?);
             }
             let args = if self.eat("(") { self.args()? } else { vec![] };
@@ -527,6 +588,9 @@ impl Parser {
             self.primary()?
         };
         loop {
+            if self.is(".") || self.is("(") || self.is("[") {
+                self.deeper()?;
+            }
             if self.eat(".") {
                 e = Expr::Member(Box::new(e), self.ident()?);
             } else if self.eat("(") {

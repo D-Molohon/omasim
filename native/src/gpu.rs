@@ -72,6 +72,8 @@ const SCENE: &str = include_str!("shaders/scene.wgsl");
 const POST: &str = include_str!("shaders/post.wgsl");
 
 const NMIPS: usize = 5;
+/// Particle room a new formation must leave unused before the buffers shrink to it.
+const SHRINK_BYTES: u64 = 8 << 20;
 const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
 /// A frame can go to at most this many surfaces (the wallpaper and the screensaver).
 /// Surfaces one frame can be drawn to: a wallpaper and a screensaver overlay per monitor,
@@ -217,7 +219,12 @@ pub fn trace_frames() -> bool {
     *ON.get_or_init(|| std::env::var_os("OMASIM_TRACE_FRAMES").is_some())
 }
 
+/// GPU time stamps, taken only by `omasim bench` (OMASIM_GPU_PROFILE set): after the
+/// formation pass, the physics steps, the particles, bloom and the final pass.
+const PASSES: [&str; 5] = ["formation", "physics", "particles", "bloom", "final"];
+
 thread_local! {
+    static GPROF: std::cell::RefCell<([f64; 5], u64)> = const { std::cell::RefCell::new(([0.0; 5], 0)) };
     static PROF: std::cell::RefCell<(f64, f64, u64, f64)> = const { std::cell::RefCell::new((0.0, 0.0, 0, 0.0)) };
 }
 
@@ -262,6 +269,8 @@ struct Out {
 
 pub struct Renderer {
     gpu: Rc<Gpu>,
+    /// Time stamps for `omasim bench` (see `PASSES`), when asked for.
+    queries: Option<vk::QueryPool>,
     pub export: Export,
     width: u32,
     height: u32,
@@ -480,7 +489,7 @@ fn formation_src(export: &Export) -> String {
     format!(
         "{}\nconst LOOP_BUDGET: u32 = {}u;\n{}\n{}\n{}\n{}",
         COMMON,
-        wgsl::LOOP_BUDGET,
+        export.compiled.loop_budget,
         wgsl::PRELUDE,
         wgsl::FRAMES,
         export.compiled.wgsl,
@@ -743,7 +752,23 @@ impl Renderer {
         }
         .map_err(vkerr("vkCreateFence"))?;
 
+        let queries = if std::env::var_os("OMASIM_GPU_PROFILE").is_some() {
+            Some(
+                unsafe {
+                    gpu.device.create_query_pool(
+                        &vk::QueryPoolCreateInfo::default()
+                            .query_type(vk::QueryType::TIMESTAMP)
+                            .query_count(PASSES.len() as u32 + 1),
+                        None,
+                    )
+                }
+                .map_err(vkerr("vkCreateQueryPool"))?,
+            )
+        } else {
+            None
+        };
         let mut r = Renderer {
+            queries,
             gpu: gpu.clone(),
             export,
             width,
@@ -861,6 +886,16 @@ impl Renderer {
         if export.count > self.capacity && self.grow(export.count).is_err() {
             return false;
         }
+        // After a big picture formation, a small one gives back the room it doesn't need
+        // (six buffers of 16 bytes a particle: a 320k-dot video's are 30 MB). Kept when
+        // the difference is small, so switching between Omasim's own costs nothing.
+        let spare = self.capacity.saturating_sub(export.count);
+        if spare > self.capacity / 2
+            && spare as u64 * 16 * 6 >= SHRINK_BYTES
+            && let Err(e) = self.reallocate(export.count.max(1))
+        {
+            eprintln!("omasim: {}", e);
+        }
         let Ok(p) = compute_pipeline(&self.gpu, self.formation_pl, &formation_src(&export)) else {
             return false;
         };
@@ -892,7 +927,15 @@ impl Renderer {
         }
         unsafe { self.gpu.device.destroy_pipeline(self.formation, None) };
         self.formation = p;
+        let trails_changed = export.trails.is_some() != self.export.trails.is_some();
         self.export = export;
+        // Trails frames are made for formations that have trails (see `make_targets`).
+        if trails_changed
+            && self.targets.is_some()
+            && let Err(e) = self.make_targets()
+        {
+            eprintln!("omasim: {}", e);
+        }
         true
     }
 
@@ -904,13 +947,18 @@ impl Renderer {
         if n <= self.capacity {
             return Ok(());
         }
+        self.reallocate(n)
+    }
+
+    /// Room for `n` particles, keeping the first ones as they were (all of them when growing).
+    fn reallocate(&mut self, n: u32) -> Result<(), String> {
         let bytes = n as u64 * 16;
         if bytes > self.gpu.max_storage {
             return Err(format!("{} particles need more memory than the GPU gives one buffer", n));
         }
         let fresh = particle_buffers(&self.gpu, n as usize)?;
         self.wait();
-        let old = self.capacity as u64 * 16;
+        let old = self.capacity.min(n) as u64 * 16;
         self.gpu.one_time(|cmd| unsafe {
             for (a, b) in self._storage.iter().zip(&fresh) {
                 self.gpu.device.cmd_copy_buffer(cmd, a.buf, b.buf, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: old }]);
@@ -939,6 +987,10 @@ impl Renderer {
         unsafe { self.gpu.device.update_descriptor_sets(&vw, &[]) };
         self._storage = fresh;
         self.capacity = n;
+        if self.active > n {
+            self.active = n;
+            self.shift = true;
+        }
         Ok(())
     }
 
@@ -993,7 +1045,10 @@ impl Renderer {
             .iter()
             .map(|&s| tex(s))
             .collect::<Result<Vec<_>, _>>()?;
-        let history = [tex((w, h))?, tex((w, h))?];
+        // The trails frames only for a formation with trails (one in eight of Omasim's):
+        // two full-screen targets are 18 MB of shared memory at 1920x1200.
+        let hsize = if self.export.trails.is_some() { (w, h) } else { (1, 1) };
+        let history = [tex(hsize)?, tex(hsize)?];
         // Unused slots get a 1x1 placeholder that no pass ever renders into.
         let placeholder = tex((1, 1))?;
 
@@ -1278,6 +1333,7 @@ impl Renderer {
         &mut self,
         outs: &mut [(&mut Swapchain, f32)],
         p: &FrameParams,
+        not_before: Option<u64>,
         before_present: impl FnOnce(),
     ) -> bool {
         assert!(outs.len() <= MAX_OUTPUTS);
@@ -1322,16 +1378,23 @@ impl Renderer {
         let indices: Vec<_> = ready.iter().map(|&(_, i, _)| i).collect();
         let mut results = vec![vk::Result::SUCCESS; ready.len()];
         let sd = self.gpu.swapchain_d.as_ref().expect("swapchain support");
-        let r = unsafe {
-            sd.queue_present(
-                self.gpu.queue,
-                &vk::PresentInfoKHR::default()
-                    .wait_semaphores(&signals)
-                    .swapchains(&swapchains)
-                    .image_indices(&indices)
-                    .results(&mut results),
-            )
+        // Not shown before this time (CLOCK_MONOTONIC ns): the refresh the frame is for.
+        // Only when every swapchain here takes present times.
+        let domains: Option<Vec<_>> = ready.iter().map(|&(k, _, _)| outs[k].0.timing_domain).collect();
+        let times: Vec<_> = match (not_before, &domains) {
+            (Some(t), Some(d)) => d.iter().map(|d| crate::vk::present_timing::TimingInfo::at(d.time(t), d.id)).collect(),
+            _ => vec![],
         };
+        let timing = crate::vk::present_timing::TimingsInfo::new(&times);
+        let mut info = vk::PresentInfoKHR::default()
+            .wait_semaphores(&signals)
+            .swapchains(&swapchains)
+            .image_indices(&indices)
+            .results(&mut results);
+        if !times.is_empty() {
+            info.p_next = &timing as *const _ as *const std::ffi::c_void;
+        }
+        let r = unsafe { sd.queue_present(self.gpu.queue, &info) };
         for (n, &(k, _, _)) in ready.iter().enumerate() {
             if matches!(
                 results[n],
@@ -1368,18 +1431,49 @@ impl Renderer {
         let t = std::time::Instant::now();
         self.wait();
         PROF.with(|p| p.borrow_mut().3 += t.elapsed().as_secs_f64());
+        if let Some(q) = self.queries {
+            let mut ts = [0u64; PASSES.len() + 1];
+            let got = unsafe {
+                self.gpu.device.get_query_pool_results(
+                    q,
+                    0,
+                    &mut ts,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                )
+            };
+            if got.is_ok() {
+                let period = self.gpu.ts_period;
+                GPROF.with(|g| {
+                    let mut g = g.borrow_mut();
+                    for i in 0..PASSES.len() {
+                        g.0[i] += ts[i + 1].saturating_sub(ts[i]) as f64 * period / 1e6;
+                    }
+                    g.1 += 1;
+                });
+            }
+        }
     }
 
     pub fn profile() -> String {
         PROF.with(|p| {
             let p = p.borrow();
             let n = p.2.max(1) as f64;
-            format!(
+            let mut s = format!(
                 "record {:.0}us submit {:.0}us wait {:.0}us",
                 p.0 / n * 1e6,
                 p.1 / n * 1e6,
                 p.3 / n * 1e6
-            )
+            );
+            GPROF.with(|g| {
+                let g = g.borrow();
+                if g.1 > 0 {
+                    s += "\ngpu ms/frame:";
+                    for (name, t) in PASSES.iter().zip(g.0) {
+                        s += &format!(" {} {:.3}", name, t / g.1 as f64);
+                    }
+                }
+            });
+            s
         })
     }
 
@@ -1595,6 +1689,11 @@ impl Renderer {
                 d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&m))
             };
         };
+        let stamp = |i: u32| {
+            if let Some(q) = self.queries {
+                unsafe { d.cmd_write_timestamp2(cmd, Stage::ALL_COMMANDS, q, i) };
+            }
+        };
         let images = |b: &[vk::ImageMemoryBarrier2]| unsafe {
             d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(b))
         };
@@ -1681,6 +1780,10 @@ impl Renderer {
         unsafe {
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
                 .map_err(vkerr("vkBeginCommandBuffer"))?;
+            if let Some(q) = self.queries {
+                d.cmd_reset_query_pool(cmd, q, 0, PASSES.len() as u32 + 1);
+                d.cmd_write_timestamp2(cmd, Stage::ALL_COMMANDS, q, 0);
+            }
             // The previous frame's work is done (the fence); make its writes visible.
             mem_barrier(
                 Stage::ALL_COMMANDS,
@@ -1709,6 +1812,7 @@ impl Renderer {
             );
             d.cmd_dispatch(cmd, groups, 1, 1);
             step();
+            stamp(1);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.physics);
             for _ in 0..steps {
                 d.cmd_bind_descriptor_sets(
@@ -1723,6 +1827,7 @@ impl Renderer {
                 step();
                 state = 1 - state;
             }
+            stamp(2);
             mem_barrier(
                 Stage::COMPUTE_SHADER,
                 Access::SHADER_WRITE,
@@ -1788,6 +1893,7 @@ impl Renderer {
             );
             d.cmd_draw(cmd, 6, self.drawn(), 0, 0);
             d.cmd_end_rendering(cmd);
+            stamp(3);
             images(&[barrier(t.scene.image, color, attach, sampled)]);
             // Bloom.
             if self.export.bloom.is_some() {
@@ -1812,6 +1918,7 @@ impl Renderer {
                     );
                 }
             }
+            stamp(4);
             // Final: scene + bloom, trails, background, vignette and tone, to each output.
             let present = |o: &Out| barrier(o.image, color, attach, o.after);
             let (prev, next) = (self.history, 1 - self.history);
@@ -1863,6 +1970,7 @@ impl Renderer {
                     images(&[present(o)]);
                 }
             }
+            stamp(5);
             d.end_command_buffer(cmd)
                 .map_err(vkerr("vkEndCommandBuffer"))?;
         }
@@ -2056,11 +2164,10 @@ impl Renderer {
         })
         .ok()?;
         let px = p.buf.read();
-        // Linear light to sRGB.
-        let level = |v: u8| ((v as f64 / 255.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+        let level = srgb_levels();
         Some(
             px.chunks(4)
-                .flat_map(|c| [level(c[0]), level(c[1]), level(c[2]), 255])
+                .flat_map(|c| [level[c[0] as usize], level[c[1] as usize], level[c[2] as usize], 255])
                 .collect(),
         )
     }
@@ -2072,6 +2179,14 @@ impl Renderer {
             .map(|t| t.sizes.clone())
             .unwrap_or_default()
     }
+}
+
+/// Linear light to sRGB for each 8-bit level, worked out once: the probe converts every
+/// pixel of its picture (some 200,000 values every few seconds), and a table of the 256
+/// answers gives the same bytes as calling powf for each.
+fn srgb_levels() -> &'static [u8; 256] {
+    static LEVELS: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    LEVELS.get_or_init(|| std::array::from_fn(|v| ((v as f64 / 255.0).powf(1.0 / 2.2) * 255.0).round() as u8))
 }
 
 /// An image layout transition with its synchronisation.
@@ -2099,6 +2214,9 @@ impl Drop for Renderer {
         self.probe = None;
         let d = &self.gpu.device;
         unsafe {
+            if let Some(q) = self.queries {
+                d.destroy_query_pool(q, None);
+            }
             for p in [
                 self.formation,
                 self.physics,
@@ -2137,6 +2255,15 @@ impl Drop for Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn srgb_table_matches_the_formula() {
+        let l = srgb_levels();
+        for v in 0..=255u8 {
+            assert_eq!(l[v as usize], ((v as f64 / 255.0).powf(1.0 / 2.2) * 255.0).round() as u8);
+        }
+        assert_eq!((l[0], l[255]), (0, 255));
+    }
 
     #[test]
     fn steps_merge_when_exact() {
@@ -2512,6 +2639,74 @@ mod tests {
                 assert!((t[3] - sx.max(sy) / 0.3).abs() < 1e-3, "{}: dot {} size {}", count, i, t[3]);
             }
         }
+    }
+
+    #[test]
+    fn particle_room_is_given_back_after_a_big_formation() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        let code = |n: u32| format!("// @count {}\ntarget.set(i % 100, Math.floor(i / 100) % 100, 0);\n", n);
+        let load = |n: u32| crate::export::load(&code(n), &Default::default()).unwrap();
+        let mut r = Renderer::new(gpu, load(1000), 64, 64).unwrap();
+        let img = r.offscreen(64, 64).unwrap();
+        let cam = crate::camera::Camera::new(100.0, 0.0, 1.0);
+        let p = FrameParams { time: 1.0, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+        // Small differences keep the room (no reallocation going between formations).
+        assert!(r.set_export(load(1500)));
+        r.set_active(1500);
+        assert!(r.set_export(load(1000)));
+        assert_eq!(r.capacity, 1500);
+        // A big one grows it, and the next small one gives it back, keeping its particles.
+        assert!(r.set_export(load(150_000)));
+        r.set_active(150_000);
+        r.frame_offscreen(&img, &p).unwrap();
+        let before = r.read_positions();
+        assert!(r.set_export(load(1000)));
+        assert_eq!((r.capacity, r.active), (1000, 1000));
+        let after = r.read_positions();
+        for k in 0..2 {
+            assert_eq!(&before[k][..1000], &after[k][..]);
+        }
+        r.set_active(1000);
+        r.frame_offscreen(&img, &p).unwrap();
+        r.wait();
+        assert_eq!(r.read_outputs().1.len(), 1000);
+    }
+
+    #[test]
+    fn trails_frames_come_and_go_with_trails() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        let code = "// @count 200\nconst a = i / count * 6.2831853 + time * 4;\ntarget.set(Math.cos(a) * 30, Math.sin(a) * 30, 0);\ncolor.setRGB(1, 1, 1);\n";
+        let plain = crate::export::load(code, &Default::default()).unwrap();
+        let trails = crate::export::load(&format!("// @trails 0.9\n{}", code), &Default::default()).unwrap();
+        let (w, h) = (320, 200);
+        let mut r = Renderer::new(gpu, plain.clone(), w, h).unwrap();
+        r.settle();
+        let cam = crate::camera::Camera::new(100.0, 0.0, w as f64 / h as f64);
+        let history = |r: &Renderer| r.targets.as_ref().unwrap().history[1].extent;
+        let mut time = 0.0;
+        // Lit pixels after a second of frames.
+        let mut lit = |r: &mut Renderer| {
+            let mut out = vec![];
+            for _ in 0..30 {
+                time += 1.0 / 30.0;
+                let p = FrameParams { time, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+                out = r.snapshot(&p).unwrap();
+            }
+            out.chunks(4).filter(|px| px[..3].iter().any(|&c| c > 40)).count()
+        };
+        assert_eq!(history(&r), (1, 1), "no trails, no full-size trails frames");
+        let without = lit(&mut r);
+        assert!(r.set_export(trails));
+        assert_eq!(history(&r), (w, h));
+        let with = lit(&mut r);
+        assert!(with > without * 3 / 2, "trails drawn after switching to them: {} vs {}", with, without);
+        assert!(r.set_export(plain));
+        assert_eq!(history(&r), (1, 1));
+        let again = lit(&mut r);
+        assert!(again < with * 2 / 3, "and gone after switching back: {} vs {}", again, with);
+        // Resizing keeps to the formation's needs.
+        r.resize(160, 100);
+        assert_eq!(history(&r), (1, 1));
     }
 
     #[test]

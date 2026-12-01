@@ -79,6 +79,8 @@ pub const READS: &str = "a PNG, JPEG, GIF, WebP, SVG, BMP, ICO, TGA, TIFF, QOI o
 pub const SVG_SIDE: u32 = 1024;
 /// The biggest SVG file read.
 pub const SVG_MAX_BYTES: usize = 16 << 20;
+/// The biggest picture, GIF or video file read at all (a video's own limit).
+pub const MAX_FILE: u64 = video::MAX_BYTES as u64;
 const SVG_ERR: &str = "unreadable SVG";
 
 /// What a file is, from its first bytes rather than its name.
@@ -671,10 +673,20 @@ fn svg_tree(bytes: &[u8]) -> Result<(resvg::usvg::Tree, (u32, u32)), String> {
     if bytes.len() > SVG_MAX_BYTES {
         return Err(format!("the SVG is over {} MB", SVG_MAX_BYTES >> 20));
     }
+    // Embedded pictures (data: URLs) are decoded by resvg, past Omasim's own decoders,
+    // so their size is checked first: a small PNG can claim to be 30000 pixels square,
+    // gigabytes once decoded.
+    let embedded = usvg::ImageHrefResolver::default_data_resolver();
     let mut opt = usvg::Options {
         resources_dir: None,
         image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_data: Box::new(move |mime, data, opts| {
+                let raster = matches!(kind(&data), Some(Kind::Png | Kind::Jpeg | Kind::Gif | Kind::Webp));
+                if raster && !size(&data).is_ok_and(|(w, h)| check_size(w, h, &LIMITS).is_ok()) {
+                    return None;
+                }
+                embedded(mime, data, opts)
+            }),
             resolve_string: Box::new(|_, _| None),
         },
         ..Default::default()
@@ -690,9 +702,55 @@ fn svg_tree(bytes: &[u8]) -> Result<(resvg::usvg::Tree, (u32, u32)), String> {
         return Err("the SVG has no size".into());
     }
     let scale = SVG_SIDE as f64 / sw.max(sh);
+    svg_filters_ok(tree.root(), scale as f32)?;
     let w = ((sw * scale).round() as u32).clamp(1, SVG_SIDE);
     let h = ((sh * scale).round() as u32).clamp(1, SVG_SIDE);
     Ok((tree, (w, h)))
+}
+
+/// Cells a filter may read for each pixel it draws (morphology's and convolution's
+/// kernels): enough for any real effect at the size SVGs are drawn here.
+const SVG_KERNEL_MAX: f64 = 4096.0;
+/// Turbulence octaves: past about ten each adds less than a level of colour.
+const SVG_OCTAVES_MAX: u32 = 24;
+
+/// Refuses filters whose cost has no bound in the file's size: resvg runs them on the
+/// CPU for every pixel, so a 200-byte SVG asking for a morphology radius of 100000 (or a
+/// hundred million turbulence octaves) would never finish. `scale` is how many pixels a
+/// unit of the group's parent draws as.
+fn svg_filters_ok(g: &resvg::usvg::Group, scale: f32) -> Result<(), String> {
+    use resvg::usvg::{ImageKind, Node, filter::Kind as F};
+    let (sx, sy) = g.abs_transform().get_scale();
+    let (sx, sy) = ((sx * scale) as f64, (sy * scale) as f64);
+    for f in g.filters() {
+        for p in f.primitives() {
+            let kernel = match p.kind() {
+                F::Morphology(m) => (2.0 * m.radius_x().get() as f64 * sx + 1.0) * (2.0 * m.radius_y().get() as f64 * sy + 1.0),
+                F::ConvolveMatrix(c) => c.matrix().columns() as f64 * c.matrix().rows() as f64,
+                F::Turbulence(t) if t.num_octaves() > SVG_OCTAVES_MAX => {
+                    return Err(format!("the SVG's turbulence filter has {} octaves; the most is {}", t.num_octaves(), SVG_OCTAVES_MAX));
+                }
+                _ => 0.0,
+            };
+            if kernel.is_nan() || kernel > SVG_KERNEL_MAX {
+                return Err("the SVG has a filter too big to draw (a morphology or convolution far wider than the picture needs)".into());
+            }
+        }
+    }
+    for n in g.children() {
+        match n {
+            Node::Group(c) => svg_filters_ok(c, scale)?,
+            Node::Image(i) => {
+                if let ImageKind::SVG(t) = i.kind() {
+                    let inner = i.size().width().max(i.size().height()) / t.size().width().max(t.size().height());
+                    // Drawn into the image's box: its own units at that box's scale.
+                    svg_filters_ok(t.root(), sx.max(sy) as f32 * inner)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn svg_frame(
@@ -754,7 +812,7 @@ mod video {
                 return Err(format!("the video is over {} MB", MAX_BYTES >> 20));
             }
             use std::os::unix::fs::OpenOptionsExt;
-            let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+            let dir = crate::paths::private_dir();
             let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
             let p = dir.join(format!("omasim-video-{}-{}", std::process::id(), n));
             let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
@@ -782,15 +840,30 @@ mod video {
         }
     }
 
+    /// The one demuxer ffmpeg may use, from the same magic numbers `is_video` checks: the
+    /// container is never guessed, so a file can't pass as a playlist or concat list that
+    /// points ffmpeg at other files.
+    pub fn demuxer(b: &[u8]) -> Option<&'static str> {
+        if !super::is_video(b) {
+            None
+        } else if b.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+            Some("matroska")
+        } else if b.starts_with(b"RIFF") {
+            Some("avi")
+        } else {
+            Some("mov")
+        }
+    }
+
     fn rate(s: &str) -> Option<f64> {
         let (n, d) = s.split_once('/').unwrap_or((s, "1"));
         let r = n.trim().parse::<f64>().ok()? / d.trim().parse::<f64>().ok()?;
         (r.is_finite() && r > 0.0).then_some(r)
     }
 
-    fn probe_file(path: &std::path::Path, limits: &Limits) -> Result<Probe, String> {
+    fn probe_file(path: &std::path::Path, demuxer: &str, limits: &Limits) -> Result<Probe, String> {
         let out = tool("ffprobe")
-            .args(["-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0", "-show_entries",
+            .args(["-v", "error", "-protocol_whitelist", "file", "-f", demuxer, "-select_streams", "v:0", "-show_entries",
                 "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,duration:stream_side_data=rotation:stream_tags=rotate:format=duration",
                 "-of", "json"])
             .arg(path)
@@ -829,13 +902,15 @@ mod video {
     }
 
     pub fn probe(bytes: &[u8], limits: &Limits) -> Result<Probe, String> {
+        let d = demuxer(bytes).ok_or("not a video")?;
         let t = Temp::new(bytes)?;
-        probe_file(&t.0, limits)
+        probe_file(&t.0, d, limits)
     }
 
     pub fn frames(bytes: &[u8], limits: &Limits, mut frame: impl FnMut(&[u8], u32)) -> Result<Picture, String> {
+        let d = demuxer(bytes).ok_or("not a video")?;
         let t = Temp::new(bytes)?;
-        let p = probe_file(&t.0, limits)?;
+        let p = probe_file(&t.0, d, limits)?;
         let (w, h) = p.size;
         // The same limits as a GIF's.
         if p.frames > limits.max_frames {
@@ -850,7 +925,7 @@ mod video {
             return Err("the video is too long to convert".into());
         }
         let mut child = tool("ffmpeg")
-            .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i"])
+            .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-f", d, "-i"])
             .arg(&t.0)
             .args(["-an", "-sn", "-frames:v", &p.frames.to_string(), "-vf",
                 &format!("fps={},scale={}:{}:flags=area", p.fps, w, h),
@@ -1377,6 +1452,14 @@ mod tests {
             assert_eq!(decode_all(v, &forced).unwrap().0.frames, 10);
         }
         assert!(decode(b"\0\0\0\x18ftypisom\0\0\0\0junk", &LIMITS, |_, _| {}).unwrap_err().contains("video"));
+        // Never a guessed container: a playlist or concat list is refused before ffmpeg
+        // runs, whatever ffmpeg's own checks would make of it.
+        assert_eq!(video::demuxer(include_bytes!("testdata/clip.webm")), Some("matroska"));
+        assert_eq!(video::demuxer(include_bytes!("testdata/clip.mp4")), Some("mov"));
+        for text in [&b"#EXTM3U\n#EXTINF:1,\nclip.mp4\n"[..], b"ffconcat version 1.0\nfile 'clip.mp4'\n"] {
+            assert_eq!(video::demuxer(text), None);
+            assert!(video::probe(text, &LIMITS).is_err());
+        }
     }
 
     #[test]
@@ -1391,6 +1474,60 @@ mod tests {
         assert!(decode(&long, &small, |_, _| {}).unwrap_err().contains("more than 2 frames"));
         let work = Limits { max_work: 2, max_frames: 100, ..small };
         assert!(decode(&long, &work, |_, _| {}).unwrap_err().contains("too long"));
+    }
+
+    #[test]
+    fn svg_filters_and_pictures_with_no_bound_are_refused() {
+        let svg = |inner: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">{}<rect width="50" height="50" fill="red"/></svg>"#, inner);
+        let filtered = |f: &str| svg(&format!(r#"<filter id="f">{}</filter><rect width="100" height="100" fill="blue" filter="url(#f)"/>"#, f));
+        // Each of these is a few hundred bytes that would take resvg minutes or forever.
+        let convolve = format!(r#"<feConvolveMatrix order="100" kernelMatrix="{}"/>"#, "1 ".repeat(100 * 100));
+        for (f, why) in [
+            (r#"<feMorphology operator="dilate" radius="100000"/>"#, "too big"),
+            (r#"<feTurbulence baseFrequency="0.05" numOctaves="100000000"/>"#, "octaves"),
+            (convolve.as_str(), "too big"),
+        ] {
+            let t = std::time::Instant::now();
+            let r = decode(filtered(f).as_bytes(), &LIMITS, |_, _| {});
+            assert!(r.as_ref().is_err_and(|e| e.contains(why)), "{}: {:?}", &f[..40], r.map(|p| p.width));
+            assert!(t.elapsed().as_secs() < 2);
+        }
+        // Ordinary amounts of the same filters still draw; and under a transform that
+        // blows a small radius up, the radius is judged at the size it's drawn.
+        for f in [r#"<feMorphology operator="dilate" radius="2"/>"#, r#"<feTurbulence baseFrequency="0.05" numOctaves="4"/>"#, r#"<feGaussianBlur stdDeviation="3"/>"#] {
+            decode(filtered(f).as_bytes(), &LIMITS, |_, _| {}).unwrap();
+        }
+        let blown = svg(r#"<filter id="f"><feMorphology radius="1"/></filter><g transform="scale(500)"><rect width="1" height="1" filter="url(#f)"/></g>"#);
+        assert!(decode(blown.as_bytes(), &LIMITS, |_, _| {}).unwrap_err().contains("too big"));
+        // An embedded picture claiming 30000 pixels square (gigabytes decoded) is left
+        // out before resvg decodes it; a small one stays.
+        fn count(g: &resvg::usvg::Group) -> usize {
+            g.children().iter().map(|n| match n {
+                resvg::usvg::Node::Image(_) => 1,
+                resvg::usvg::Node::Group(c) => count(c),
+                _ => 0,
+            }).sum()
+        }
+        let images = |b: &[u8]| count(svg_tree(b).unwrap().0.root());
+        let embed = |w: u32, h: u32| {
+            // A real 4x4 PNG, its header then claiming w x h (with a matching checksum).
+            let mut png = png_bytes(4, 4, png::ColorType::Rgb, &[0; 48]);
+            png[16..20].copy_from_slice(&w.to_be_bytes());
+            png[20..24].copy_from_slice(&h.to_be_bytes());
+            let mut crc = flate2::Crc::new();
+            crc.update(&png[12..29]);
+            png[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+            let b64 = |b: &[u8]| {
+                const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                b.chunks(3).flat_map(|c| {
+                    let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+                    (0..4).map(move |k| if k <= c.len() { A[(n >> (18 - 6 * k)) as usize & 63] as char } else { '=' })
+                }).collect::<String>()
+            };
+            svg(&format!(r#"<image width="10" height="10" href="data:image/png;base64,{}"/>"#, b64(&png)))
+        };
+        assert_eq!(images(embed(30000, 30000).as_bytes()), 0);
+        assert_eq!(images(embed(4, 4).as_bytes()), 1);
     }
 
     #[test]
@@ -1416,3 +1553,4 @@ mod tests {
         assert!(decode(b"GIF89a", &LIMITS, |_, _| {}).is_err());
     }
 }
+

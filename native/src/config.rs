@@ -300,7 +300,7 @@ impl Config {
                 warnings.push(format!("line {}: not understood", n + 1));
                 continue;
             }
-            let num = value.parse::<f64>().ok();
+            let num = number(value);
             match &current {
                 None => match (key, num) {
                     ("interval", Some(v)) => c.interval = v.max(0.0) as u64,
@@ -526,6 +526,12 @@ pub fn toml_value(key: &str, v: f64) -> String {
     }
 }
 
+/// A setting's number: finite only. Rust reads "nan" and "inf" as numbers, and NaN
+/// passes straight through `clamp`, so either would reach the GPU and the saved files.
+pub fn number(s: &str) -> Option<f64> {
+    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -626,6 +632,14 @@ mod tests {
         assert_eq!(c.fps, 240.0);
         assert_eq!(c.for_export("a").brightness, 2.0);
         assert_eq!(w.len(), 3);
+        // NaN and infinity aren't numbers here (NaN would slip through clamp).
+        let mut w = vec![];
+        let c = Config::parse("fps = nan\nlow_battery_level = NaN\n[a]\nbrightness = inf\norbit = nan\n", &mut w);
+        let d = Config::parse("", &mut vec![]);
+        assert_eq!((c.fps, c.low_battery_level), (d.fps, d.low_battery_level));
+        assert!(c.for_export("a").brightness.is_finite() && c.for_export("a").orbit.is_finite());
+        assert_eq!(number("1e308"), Some(1e308));
+        assert_eq!((number("nan"), number("-inf"), number("infinity")), (None, None, None));
     }
 
     #[test]

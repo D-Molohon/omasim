@@ -158,7 +158,7 @@ pub fn from_module(text: &str) -> Option<String> {
                 .trim_start()
                 .strip_prefix('=')?
                 .trim();
-            v.parse::<f64>().ok()
+            crate::config::number(v)
         })
         .unwrap_or(20000.0);
     let speed = assigned(text, "this.speedMult").unwrap_or(1.0);
@@ -794,7 +794,7 @@ pub type Decoded = HashMap<PathBuf, Arc<Sheet>>;
 /// `load_file`, taking the frames from `reuse` when they're there.
 pub fn load_file_reusing(path: &Path, consts: &HashMap<String, f64>, reuse: &Decoded) -> Result<Export, Unsupported> {
     if !reuse.is_empty() {
-        let text = std::fs::read_to_string(path).map_err(|e| Unsupported(format!("{}: {}", path.display(), e)))?;
+        let text = read_code(path).map_err(|e| Unsupported(format!("{}: {}", path.display(), e)))?;
         if let Some(sheet) = frames_path(path, &text)?.and_then(|f| reuse.get(&f)) {
             let mut ex = load(&text, consts)?;
             ex.sheet = Some(sheet.clone());
@@ -822,6 +822,41 @@ pub fn check_file(path: &Path, consts: &HashMap<String, f64>) -> Result<(), Unsu
     Ok(())
 }
 
+/// The most of a formation file read: far more than any formation's code.
+pub const MAX_CODE: u64 = 16 << 20;
+/// The most of a frames file read: the sheet budget, with room for its header.
+pub const MAX_FRAMES: u64 = (sheet::BUDGET as u64) + (1 << 20);
+
+/// A file's bytes, only if it is an ordinary file (after symlinks) of at most `max`
+/// bytes. Files come from themes and downloads, which can hold symlinks: a pipe would
+/// block and a device like /dev/zero never ends, so either would hang the daemon.
+pub fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+    // Opening a pipe without O_NONBLOCK waits for a writer; on a file it changes nothing.
+    const O_NONBLOCK: i32 = 0o4000;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "isn't a file"));
+    }
+    if meta.len() > max {
+        return Err(Error::new(ErrorKind::InvalidData, format!("over {} MB", max >> 20)));
+    }
+    let mut out = Vec::with_capacity(meta.len() as usize);
+    f.take(max + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(Error::new(ErrorKind::InvalidData, format!("over {} MB", max >> 20)));
+    }
+    Ok(out)
+}
+
+/// `read_capped` for formation code, as text.
+pub fn read_code(path: &Path) -> std::io::Result<String> {
+    String::from_utf8(read_capped(path, MAX_CODE)?)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))
+}
+
 /// The path of a formation's frames file, if it has one.
 pub fn frames_path(path: &Path, text: &str) -> Result<Option<PathBuf>, Unsupported> {
     let Some((h, _)) = native_header(text) else { return Ok(None) };
@@ -834,7 +869,7 @@ fn read_file(
     path: &Path,
     consts: &HashMap<String, f64>,
 ) -> Result<(Export, Option<Vec<u8>>), Unsupported> {
-    let text = std::fs::read_to_string(path)
+    let text = read_code(path)
         .map_err(|e| Unsupported(format!("{}: {}", path.display(), e)))?;
     let ex = load(&text, consts)?;
     let Some(name) = &ex.frames else {
@@ -842,7 +877,7 @@ fn read_file(
     };
     let name = frames_name(name)?;
     let file = path.parent().unwrap_or(Path::new(".")).join(name);
-    let bytes = std::fs::read(&file).map_err(|e| Unsupported(format!("{}: {}", name, e)))?;
+    let bytes = read_capped(&file, MAX_FRAMES).map_err(|e| Unsupported(format!("{}: {}", name, e)))?;
     Ok((ex, Some(bytes)))
 }
 
@@ -911,6 +946,103 @@ mod tests {
         let plain = "// @count 4\ntarget.set(i, 0, 0);\n";
         let ex = load(plain, &HashMap::new()).unwrap();
         assert!(ex.frames.is_none() && !ex.compiled.uses_frames);
+    }
+
+    #[test]
+    fn omasims_formations_keep_the_whole_loop_budget() {
+        for (name, text) in theme_exports() {
+            let (_, at) = native_header(&text).unwrap();
+            let c = wgsl::work::cost(&crate::js::parse(&text[at..]).unwrap());
+            let ex = load(&text, &HashMap::new()).unwrap();
+            eprintln!("{}: once {} per iteration {} budget {}", name, c.once, c.per_iteration, ex.compiled.loop_budget);
+            assert_eq!(ex.compiled.loop_budget, wgsl::LOOP_BUDGET, "{}", name);
+        }
+    }
+
+    #[test]
+    fn heavy_loops_get_fewer_turns() {
+        // A long loop body gets fewer iterations a particle, so one group of particles
+        // can't hold the GPU for seconds (a reset, and a frozen desktop meanwhile).
+        let looped = |stmts: usize| {
+            let body: String = (0..stmts).map(|k| format!("  s = s + Math.sin(s * 1.5 + {}) * 0.5;\n", k)).collect();
+            format!("// @count 64\nlet s = 0;\nfor (let k = 0; k < 100000; k++) {{\n{}}}\ntarget.set(s, 0, 0);\n", body)
+        };
+        let budget = |stmts| load(&looped(stmts), &HashMap::new()).map(|e| e.compiled.loop_budget);
+        assert_eq!(budget(10).unwrap(), wgsl::LOOP_BUDGET);
+        let (b400, b1600) = (budget(400).unwrap(), budget(1600).unwrap());
+        assert!(b400 < wgsl::LOOP_BUDGET && b1600 < b400 / 3, "{} {}", b400, b1600);
+        let cost = |stmts| wgsl::work::cost(&crate::js::parse(&looped(stmts)).unwrap());
+        for n in [10, 400, 1600] {
+            let c = cost(n);
+            let b = budget(n).unwrap() as u64;
+            assert!(c.once + b * c.per_iteration <= wgsl::work::MAX_WORK, "{}: {:?} x {}", n, c, b);
+        }
+        // A body too long for even a few turns is refused.
+        assert!(budget(40_000).unwrap_err().0.contains("too long"));
+        // Functions calling each other twice over: 2^30 calls without a single loop.
+        let mut chain = String::from("// @count 64\nfunction f0(x) { return Math.sin(x); }\n");
+        for k in 1..=30 {
+            chain += &format!("function f{k}(x) {{ return f{j}(x) + f{j}(x + 1); }}\n", k = k, j = k - 1);
+        }
+        chain += "target.set(f30(i), 0, 0);\n";
+        assert!(load(&chain, &HashMap::new()).unwrap_err().0.contains("too much work"));
+        // Loops inside functions called from loops count too.
+        let nested = "// @count 64\nfunction g(x) { let s = 0; for (let k = 0; k < 9; k++) { s += Math.sin(x + k); } return s; }\nlet t = 0;\nfor (let j = 0; j < 9; j++) { t += g(j); }\ntarget.set(t, 0, 0);\n";
+        let c = wgsl::work::cost(&crate::js::parse(nested).unwrap());
+        assert!(c.per_iteration > 0 && load(nested, &HashMap::new()).unwrap().compiled.loop_budget == wgsl::LOOP_BUDGET);
+    }
+
+    #[test]
+    fn deeply_nested_code_is_an_error_not_a_crash() {
+        // Kilobytes of brackets once overflowed the parser's stack (a crash at every
+        // start for a formation in the theme). Within the limit, the parser, translator
+        // and naga all cope, on a test thread's small stack.
+        let ok_depth = crate::js::MAX_DEPTH / 3 - 10;
+        let deep = format!("// @count 4\nconst s = {}i{};\ntarget.set(s, 0, 0);\n", "(i + ".repeat(ok_depth), ")".repeat(ok_depth));
+        load(&deep, &HashMap::new()).unwrap();
+        let blocks = format!("// @count 4\n{}target.set(i, 0, 0);{}\n", "if (i > 0) { ".repeat(ok_depth / 2), " }".repeat(ok_depth / 2));
+        load(&blocks, &HashMap::new()).unwrap();
+        // A long chain of plain operators within the limit is fine too.
+        let chain = format!("// @count 4\nconst s = i{};\ntarget.set(s, 0, 0);\n", " + i".repeat(crate::js::MAX_DEPTH - 20));
+        load(&chain, &HashMap::new()).unwrap();
+        for bad in [
+            format!("// @count 4\nconst s = {}1{};\ntarget.set(s, 0, 0);\n", "(".repeat(20_000), ")".repeat(20_000)),
+            format!("// @count 4\nconst s = {}i;\ntarget.set(s, 0, 0);\n", "-".repeat(20_000)),
+            format!("// @count 4\nconst s = {}i;\ntarget.set(s, 0, 0);\n", "!".repeat(20_000)),
+            format!("// @count 4\n{}{}\ntarget.set(i, 0, 0);\n", "{".repeat(20_000), "}".repeat(20_000)),
+            format!("// @count 4\nconst s = {}0{};\ntarget.set(s, 0, 0);\n", "i ? 1 : ".repeat(20_000), ""),
+            format!("// @count 4\nconst s = {}1{};\ntarget.set(s, 0, 0);\n", "Math.sin(".repeat(20_000), ")".repeat(20_000)),
+            format!("// @count 4\nconst s = {}1{};\ntarget.set(s, 0, 0);\n", "[".repeat(20_000), "]".repeat(20_000)),
+            // Long chains build trees as deep as they are long.
+            format!("// @count 4\nconst s = i{};\ntarget.set(s, 0, 0);\n", " + i".repeat(20_000)),
+            format!("// @count 4\nconst s = 2{};\ntarget.set(s, 0, 0);\n", " ** 1".repeat(20_000)),
+            format!("// @count 4\nconst a = [1];\nconst s = a{};\ntarget.set(s, 0, 0);\n", "[0]".repeat(20_000)),
+            format!("// @count 4\nconst s = Math{};\ntarget.set(0, 0, 0);\n", ".x".repeat(20_000)),
+            format!("// @count 4\nconst f = () => 1;\nconst s = f{};\ntarget.set(0, 0, 0);\n", "()".repeat(20_000)),
+        ] {
+            assert!(load(&bad, &HashMap::new()).unwrap_err().0.contains("deep"), "{}", &bad[..60]);
+        }
+    }
+
+    #[test]
+    fn theme_files_that_arent_files_are_refused() {
+        // A theme (a git repository) can carry symlinks: a formation or frames file that
+        // is really a pipe or a device must be an error, not a hung or exhausted daemon.
+        let dir = TempDir::new("special");
+        let f = dir.0.join("7-pic.formation.js");
+        std::fs::write(&f, IMAGE).unwrap();
+        let fifo = dir.0.join("pic.frames.png");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(check_file(&f, &HashMap::new()).unwrap_err().0.contains("isn't a file"));
+        assert!(load_file(&f, &HashMap::new()).unwrap_err().0.contains("isn't a file"));
+        let dev = dir.0.join("8-zero.formation.js");
+        std::os::unix::fs::symlink("/dev/zero", &dev).unwrap();
+        assert!(check_file(&dev, &HashMap::new()).unwrap_err().0.contains("isn't a file"));
+        // Too big is refused after reading at most one byte past the limit.
+        let big = dir.0.join("big");
+        std::fs::write(&big, vec![b'a'; 11]).unwrap();
+        assert_eq!(read_capped(&big, 11).unwrap().len(), 11);
+        assert!(read_capped(&big, 10).unwrap_err().to_string().contains("over"));
     }
 
     #[test]
@@ -1192,3 +1324,4 @@ export class ParticlesSwarm {
         assert!(from_module("<html>// USER CODE INJECTION START</html>").is_none());
     }
 }
+

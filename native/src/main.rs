@@ -10,6 +10,7 @@ mod export;
 mod gpu;
 mod js;
 mod image;
+mod paths;
 mod picture;
 mod portal;
 mod raster;
@@ -39,7 +40,12 @@ fn client(cmd: &str) -> i32 {
         eprintln!("omasim: arguments can't contain new lines or other control characters");
         return 2;
     }
-    let Ok(mut s) = std::os::unix::net::UnixStream::connect(daemon::socket_path()) else {
+    let path = daemon::socket_path();
+    if !path.parent().is_some_and(daemon::is_private) {
+        eprintln!("omasim: {} isn't a private folder of yours, so the daemon isn't asked", path.parent().unwrap_or(&path).display());
+        return 1;
+    }
+    let Ok(mut s) = std::os::unix::net::UnixStream::connect(&path) else {
         eprintln!("omasim: the daemon isn't running (systemctl --user start omasim)");
         return 1;
     };
@@ -65,7 +71,7 @@ fn import(src: &str, opts: &image::Options) -> i32 {
     let read = if src == "-" {
         std::io::stdin().read_to_end(&mut bytes).map(|_| ())
     } else {
-        std::fs::read(src).map(|b| bytes = b)
+        export::read_capped(std::path::Path::new(src), picture::MAX_FILE).map(|b| bytes = b)
     };
     if let Err(e) = read {
         eprintln!("omasim: {}: {}", src, e);
@@ -80,7 +86,7 @@ fn import(src: &str, opts: &image::Options) -> i32 {
         return 1;
     };
     if let Some(file) = image_path(&text) {
-        return match std::fs::read(&file) {
+        return match export::read_capped(std::path::Path::new(&file), picture::MAX_FILE) {
             Ok(b) => import_image(&b, &image::name_from_file(&file), opts),
             Err(e) => {
                 eprintln!("omasim: {}: {}", file, e);
@@ -106,7 +112,7 @@ fn import(src: &str, opts: &image::Options) -> i32 {
             }
         };
         let from = std::path::Path::new(src).parent().unwrap_or(std::path::Path::new(".")).join(&name);
-        return match std::fs::read(&from) {
+        return match export::read_capped(&from, export::MAX_FRAMES) {
             Ok(frames) => hand_over(&text, &name, &frames),
             Err(e) => {
                 eprintln!("omasim: {}: {}", from.display(), e);
@@ -125,11 +131,7 @@ fn import(src: &str, opts: &image::Options) -> i32 {
     code
 }
 
-fn private_dir() -> std::path::PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-}
+use daemon::private_dir;
 
 /// A single path or file:// URI on the clipboard naming a picture or GIF.
 fn image_path(text: &str) -> Option<String> {
@@ -146,11 +148,15 @@ fn image_path(text: &str) -> Option<String> {
     };
     // Enough of the file to see past an SVG's XML declaration and comments; the whole of a
     // smaller file, whose end can matter too (an icon's pictures, a TGA's footer).
+    // Only an ordinary file: a pasted /dev/zero or a pipe would otherwise hang the import.
+    if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
     use std::io::Read;
     let mut head = vec![];
     std::fs::File::open(&path).and_then(|f| f.take(picture::SNIFF as u64).read_to_end(&mut head)).ok()?;
-    if picture::kind(&head).is_none() && std::fs::metadata(&path).is_ok_and(|m| m.len() <= 64 << 20) {
-        head = std::fs::read(&path).ok()?;
+    if picture::kind(&head).is_none() {
+        head = export::read_capped(std::path::Path::new(&path), 64 << 20).ok()?;
     }
     picture::kind(&head).map(|_| path)
 }
@@ -176,7 +182,7 @@ fn percent_decode(s: &str) -> Option<String> {
 /// `omasim image` would. Cancelling prints {"cancelled":true}.
 fn pick(opts: &image::Options) -> i32 {
     match portal::pick_image("Choose a picture or GIF for Omasim") {
-        Ok(Some(path)) => match std::fs::read(&path) {
+        Ok(Some(path)) => match export::read_capped(std::path::Path::new(&path), picture::MAX_FILE) {
             Ok(b) => import_image(&b, &image::name_from_file(&path), opts),
             Err(e) => {
                 eprintln!("omasim: {}: {}", path, e);
@@ -243,7 +249,7 @@ fn image_cmd(src: &str, rest: &[&str]) -> i32 {
         use std::io::Read;
         std::io::stdin().read_to_end(&mut bytes).map(|_| ())
     } else {
-        std::fs::read(src).map(|b| bytes = b)
+        export::read_capped(std::path::Path::new(src), picture::MAX_FILE).map(|b| bytes = b)
     };
     if let Err(e) = read {
         eprintln!("omasim: {}: {}", src, e);
@@ -626,7 +632,7 @@ fn lay_out(src: &std::path::Path, live: &std::path::Path) -> Result<Vec<String>,
     );
     let mut names = vec![];
     for (k, f) in files.iter().enumerate() {
-        let text = std::fs::read_to_string(f).map_err(|e| format!("{}: {}", f.display(), e))?;
+        let text = export::read_code(f).map_err(|e| format!("{}: {}", f.display(), e))?;
         if export::native_header(&text).is_none() {
             return Err(format!("{} isn't a formation file", f.display()));
         }
@@ -943,7 +949,7 @@ fn cpu_ticks() -> f64 {
 /// Renderer cost without Wayland: CPU and wall time per frame, drawing offscreen.
 fn bench(file: &str, args: &[String]) -> Result<(), String> {
     let (mut frames, mut size, mut fps) = (600u32, (1920u32, 1200u32), 15.0f64);
-    let (mut share, mut scale, mut square) = (1.0f64, 1.0f64, false);
+    let (mut share, mut scale, mut square, mut density) = (1.0f64, 1.0f64, false, 100.0f64);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let v = it.next().unwrap_or_else(|| usage());
@@ -960,6 +966,8 @@ fn bench(file: &str, args: &[String]) -> Result<(), String> {
             }
             "--scale" => scale = v.parse::<f64>().unwrap_or_else(|_| usage()).clamp(0.1, 1.0),
             "--shape" => square = v == "square",
+            // The Density setting, 25 to 200 (percent).
+            "--density" => density = config::number(v).unwrap_or_else(|| usage()).clamp(25.0, 200.0),
             "--size" => {
                 let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
                 size = (
@@ -972,7 +980,7 @@ fn bench(file: &str, args: &[String]) -> Result<(), String> {
     }
     let mut ex = export::load_file(std::path::Path::new(file), &HashMap::new()).map_err(|e| e.to_string())?;
     let sparse = 1.0 / share;
-    ex.count = ex.thinned_count(share);
+    ex.count = ex.count_for(density, share);
     let gpu = vk::Gpu::new(None)?;
     let (w, h) = (
         ((size.0 as f64) * scale) as u32,
@@ -1181,6 +1189,12 @@ mod tests {
         assert_eq!(image_path("a cat.gif"), None);
         assert_eq!(image_path("target.set(0, 0, 0);"), None);
         assert_eq!(image_path("file:///bad%zz"), None);
+        // A pasted device or pipe is never read (it would never end, or never start).
+        assert_eq!(image_path("/dev/zero"), None);
+        assert_eq!(image_path("file:///dev/zero"), None);
+        let fifo = dir.join("pipe.gif");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert_eq!(image_path(&fifo.display().to_string()), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

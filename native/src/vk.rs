@@ -7,6 +7,203 @@ use ash::{khr, vk};
 use std::ffi::{CString, c_void};
 use std::rc::Rc;
 
+/// VK_EXT_present_timing, which ash 0.38 predates: only what presenting at a time needs
+/// (no timing queries). Layouts and values from vulkan_core.h 1.4.
+pub mod present_timing {
+    use ash::vk;
+    use std::ffi::{CStr, c_void};
+
+    pub const NAME: &CStr = c"VK_EXT_present_timing";
+    /// The extensions it requires.
+    pub const DEPS: [&CStr; 2] = [c"VK_KHR_present_id2", c"VK_KHR_calibrated_timestamps"];
+    pub const CREATE_BIT: vk::SwapchainCreateFlagsKHR = vk::SwapchainCreateFlagsKHR::from_raw(0x200);
+    const FEATURES: i32 = 1000208000;
+    const TIME_DOMAIN_PROPERTIES: i32 = 1000208002;
+    const TIMINGS_INFO: i32 = 1000208003;
+    const TIMING_INFO: i32 = 1000208004;
+    const CLOCK_MONOTONIC: i32 = 1;
+    const PRESENT_STAGE_LOCAL: i32 = 1000208000;
+    const CALIBRATED_INFO: i32 = 1000208009;
+    /// VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT.
+    const FIRST_PIXEL_OUT: u32 = 4;
+
+    #[repr(C)]
+    pub struct Features {
+        s_type: vk::StructureType,
+        pub p_next: *mut c_void,
+        pub present_timing: vk::Bool32,
+        pub present_at_absolute_time: vk::Bool32,
+        pub present_at_relative_time: vk::Bool32,
+    }
+    impl Default for Features {
+        fn default() -> Self {
+            Features {
+                s_type: vk::StructureType::from_raw(FEATURES),
+                p_next: std::ptr::null_mut(),
+                present_timing: vk::FALSE,
+                present_at_absolute_time: vk::FALSE,
+                present_at_relative_time: vk::FALSE,
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct TimeDomainProperties {
+        s_type: vk::StructureType,
+        p_next: *mut c_void,
+        time_domain_count: u32,
+        p_time_domains: *mut i32,
+        p_time_domain_ids: *mut u64,
+    }
+
+    #[repr(C)]
+    pub struct TimingInfo {
+        s_type: vk::StructureType,
+        p_next: *const c_void,
+        flags: u32,
+        target_time: u64,
+        time_domain_id: u64,
+        present_stage_queries: u32,
+        target_time_domain_present_stage: u32,
+    }
+    impl TimingInfo {
+        /// Shown no earlier than `at` in the domain (0: no constraint).
+        pub fn at(at: u64, domain: u64) -> Self {
+            TimingInfo {
+                s_type: vk::StructureType::from_raw(TIMING_INFO),
+                p_next: std::ptr::null(),
+                flags: 0,
+                target_time: at,
+                time_domain_id: domain,
+                present_stage_queries: 0,
+                target_time_domain_present_stage: FIRST_PIXEL_OUT,
+            }
+        }
+    }
+
+    #[repr(C)]
+    pub struct TimingsInfo {
+        s_type: vk::StructureType,
+        p_next: *const c_void,
+        swapchain_count: u32,
+        p_timing_infos: *const TimingInfo,
+    }
+    impl TimingsInfo {
+        pub fn new(infos: &[TimingInfo]) -> Self {
+            TimingsInfo {
+                s_type: vk::StructureType::from_raw(TIMINGS_INFO),
+                p_next: std::ptr::null(),
+                swapchain_count: infos.len() as u32,
+                p_timing_infos: infos.as_ptr(),
+            }
+        }
+    }
+
+    pub type GetTimeDomainProperties = unsafe extern "system" fn(
+        vk::Device,
+        vk::SwapchainKHR,
+        *mut c_void,
+        *mut u64,
+    ) -> vk::Result;
+
+    /// The swapchain's time domain for present times, converted from CLOCK_MONOTONIC (the
+    /// presentation clock), if it has one.
+    pub fn domain(f: Fns, device: vk::Device, sc: vk::SwapchainKHR) -> Option<Domain> {
+        let mut props = TimeDomainProperties {
+            s_type: vk::StructureType::from_raw(TIME_DOMAIN_PROPERTIES),
+            p_next: std::ptr::null_mut(),
+            time_domain_count: 0,
+            p_time_domains: std::ptr::null_mut(),
+            p_time_domain_ids: std::ptr::null_mut(),
+        };
+        let mut counter = 0u64;
+        // SAFETY: the count query takes null arrays; the second call gets arrays of that count.
+        unsafe {
+            if f.domains(device, sc, &mut props as *mut _ as *mut c_void, &mut counter) != vk::Result::SUCCESS {
+                return None;
+            }
+            let n = props.time_domain_count as usize;
+            let (mut domains, mut ids) = (vec![0i32; n], vec![0u64; n]);
+            props.p_time_domains = domains.as_mut_ptr();
+            props.p_time_domain_ids = ids.as_mut_ptr();
+            let r = f.domains(device, sc, &mut props as *mut _ as *mut c_void, &mut counter);
+            if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+                return None;
+            }
+            let n = (props.time_domain_count as usize).min(n);
+            if let Some(k) = domains[..n].iter().position(|&d| d == CLOCK_MONOTONIC) {
+                return Some(Domain { id: ids[k], offset: 0 });
+            }
+            // Mesa's Wayland swapchains have only their own clock: read it together with
+            // CLOCK_MONOTONIC to convert.
+            let k = domains[..n].iter().position(|&d| d == PRESENT_STAGE_LOCAL)?;
+            let link = SwapchainCalibratedTimestampInfo {
+                s_type: vk::StructureType::from_raw(CALIBRATED_INFO),
+                p_next: std::ptr::null(),
+                swapchain: sc,
+                present_stage: FIRST_PIXEL_OUT,
+                time_domain_id: ids[k],
+            };
+            let infos = [
+                vk::CalibratedTimestampInfoKHR::default().time_domain(vk::TimeDomainKHR::CLOCK_MONOTONIC),
+                vk::CalibratedTimestampInfoKHR {
+                    p_next: &link as *const _ as *const c_void,
+                    time_domain: vk::TimeDomainKHR::from_raw(PRESENT_STAGE_LOCAL),
+                    ..Default::default()
+                },
+            ];
+            let (mut t, mut dev) = ([0u64; 2], 0u64);
+            if (f.calibrated)(device, 2, infos.as_ptr(), t.as_mut_ptr(), &mut dev) != vk::Result::SUCCESS {
+                return None;
+            }
+            Some(Domain { id: ids[k], offset: t[1] as i64 - t[0] as i64 })
+        }
+    }
+
+    /// A swapchain's time domain for present times, and how far its clock is ahead of
+    /// CLOCK_MONOTONIC (ns).
+    #[derive(Clone, Copy, Debug)]
+    pub struct Domain {
+        pub id: u64,
+        pub offset: i64,
+    }
+    impl Domain {
+        /// A CLOCK_MONOTONIC time in this domain.
+        pub fn time(&self, monotonic: u64) -> u64 {
+            (monotonic as i64 + self.offset).max(1) as u64
+        }
+    }
+
+    #[repr(C)]
+    struct SwapchainCalibratedTimestampInfo {
+        s_type: vk::StructureType,
+        p_next: *const c_void,
+        swapchain: vk::SwapchainKHR,
+        present_stage: u32,
+        time_domain_id: u64,
+    }
+
+    pub type GetCalibratedTimestamps = unsafe extern "system" fn(
+        vk::Device,
+        u32,
+        *const vk::CalibratedTimestampInfoKHR<'static>,
+        *mut u64,
+        *mut u64,
+    ) -> vk::Result;
+
+    /// The extension's functions this needs, and vkGetCalibratedTimestampsKHR.
+    #[derive(Clone, Copy)]
+    pub struct Fns {
+        pub domains: GetTimeDomainProperties,
+        pub calibrated: GetCalibratedTimestamps,
+    }
+    impl Fns {
+        unsafe fn domains(&self, d: vk::Device, sc: vk::SwapchainKHR, p: *mut c_void, c: *mut u64) -> vk::Result {
+            unsafe { (self.domains)(d, sc, p, c) }
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, String>;
 
 /// Ids that stay unique for the process's lifetime (Vulkan handles get reused).
@@ -35,6 +232,10 @@ pub struct Gpu {
     pub pool: vk::CommandPool,
     /// The largest storage buffer a shader may read (an image formation's frames must fit).
     pub max_storage: u64,
+    /// Nanoseconds per GPU timestamp tick (for `omasim bench`'s pass timings).
+    pub ts_period: f64,
+    /// VK_EXT_present_timing is on: presents can say the earliest time to show them.
+    pub present_timing: Option<present_timing::Fns>,
 }
 
 impl Gpu {
@@ -107,11 +308,36 @@ impl Gpu {
             let qci = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(qfam)
                 .queue_priorities(&prio)];
-            let dexts: Vec<*const i8> = if display.is_some() {
+            // Present timing (frames held for the refresh they're meant for), if the driver
+            // has it: Mesa carries the time to the compositor as a commit timestamp.
+            let available = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
+            let has = |n: &std::ffi::CStr| available.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
+            let mut timing_features = present_timing::Features::default();
+            let timing = display.is_some()
+                && has(present_timing::NAME)
+                && present_timing::DEPS.iter().all(|d| has(d))
+                && {
+                    let mut f2 = vk::PhysicalDeviceFeatures2 {
+                        p_next: &mut timing_features as *mut _ as *mut c_void,
+                        ..Default::default()
+                    };
+                    instance.get_physical_device_features2(pdev, &mut f2);
+                    timing_features.present_timing == vk::TRUE
+                        && timing_features.present_at_absolute_time == vk::TRUE
+                };
+            let mut dexts: Vec<*const i8> = if display.is_some() {
                 vec![khr::swapchain::NAME.as_ptr()]
             } else {
                 vec![]
             };
+            let mut timing_enable = present_timing::Features::default();
+            timing_enable.present_timing = vk::TRUE;
+            timing_enable.present_at_absolute_time = vk::TRUE;
+            if timing {
+                dexts.push(present_timing::NAME.as_ptr());
+                dexts.extend(present_timing::DEPS.iter().map(|d| d.as_ptr()));
+                f13.p_next = &mut timing_enable as *mut _ as *mut c_void;
+            }
             let device = instance
                 .create_device(
                     pdev,
@@ -147,10 +373,25 @@ impl Gpu {
                 vk::Format::R16G16B16A16_SFLOAT
             };
 
-            let max_storage =
-                instance.get_physical_device_properties(pdev).limits.max_storage_buffer_range as u64;
+            let limits = instance.get_physical_device_properties(pdev).limits;
+            let max_storage = limits.max_storage_buffer_range as u64;
             Ok(Rc::new(Gpu {
                 max_storage,
+                ts_period: limits.timestamp_period as f64,
+                present_timing: timing
+                    .then(|| {
+                        let get = |n: &std::ffi::CStr| instance.get_device_proc_addr(device.handle(), n.as_ptr());
+                        // SAFETY: the functions the extensions define under these names.
+                        Some(present_timing::Fns {
+                            domains: std::mem::transmute::<unsafe extern "system" fn(), present_timing::GetTimeDomainProperties>(
+                                get(c"vkGetSwapchainTimeDomainPropertiesEXT")?,
+                            ),
+                            calibrated: std::mem::transmute::<unsafe extern "system" fn(), present_timing::GetCalibratedTimestamps>(
+                                get(c"vkGetCalibratedTimestampsKHR")?,
+                            ),
+                        })
+                    })
+                    .flatten(),
                 _entry: entry,
                 instance,
                 pdev,
@@ -534,6 +775,8 @@ pub struct Swapchain {
     premultiplied: bool,
     /// Needs recreating before the next frame (out of date or suboptimal).
     pub stale: bool,
+    /// The swapchain's time domain, when it takes present times.
+    pub timing_domain: Option<present_timing::Domain>,
 }
 
 impl Swapchain {
@@ -570,6 +813,7 @@ impl Swapchain {
             drawn: vec![],
             premultiplied,
             stale: false,
+            timing_domain: None,
             shade: Shade::default(),
         })
     }
@@ -606,15 +850,22 @@ impl Swapchain {
                 .iter()
                 .find(|f| f.format == OUT_FORMAT)
                 .ok_or("the display doesn't take BGRA8 images")?;
-            // Omasim paces itself with frame callbacks; FIFO would have the driver wait on a
-            // frame callback of its own for every frame too.
+            // Omasim paces itself. With present timing, FIFO: Mesa sends present times only
+            // there, over the fifo and commit-timing protocols (no frame callbacks of its own).
+            // Without, MAILBOX: FIFO would have the driver wait on a frame callback of its
+            // own for every frame too.
             let modes = si
                 .get_physical_device_surface_present_modes(gpu.pdev, self.surface)
                 .map_err(err("present modes"))?;
-            let mode = [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE]
-                .into_iter()
-                .find(|m| modes.contains(m))
-                .unwrap_or(vk::PresentModeKHR::FIFO);
+            let timing = gpu.present_timing.is_some();
+            let mode = if timing {
+                vk::PresentModeKHR::FIFO
+            } else {
+                [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE]
+                    .into_iter()
+                    .find(|m| modes.contains(m))
+                    .unwrap_or(vk::PresentModeKHR::FIFO)
+            };
             // The screensaver blends over the desktop; the wallpaper is opaque.
             let want = if self.premultiplied {
                 vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
@@ -639,7 +890,7 @@ impl Swapchain {
                 count = count.min(caps.max_image_count);
             }
             let old = self.swapchain;
-            let ci = vk::SwapchainCreateInfoKHR::default()
+            let mut ci = vk::SwapchainCreateInfoKHR::default()
                 .surface(self.surface)
                 .min_image_count(count)
                 .image_format(fmt.format)
@@ -653,9 +904,26 @@ impl Swapchain {
                 .present_mode(mode)
                 .clipped(true)
                 .old_swapchain(old);
-            let sc = sd
-                .create_swapchain(&ci, None)
-                .map_err(err("vkCreateSwapchainKHR"))?;
+            if timing {
+                ci = ci.flags(present_timing::CREATE_BIT);
+            }
+            // With present timing if the compositor allows it, without if not.
+            let (sc, timing) = match sd.create_swapchain(&ci, None) {
+                Ok(sc) => (sc, timing),
+                Err(_) if timing => (
+                    sd.create_swapchain(&ci.flags(vk::SwapchainCreateFlagsKHR::empty()), None)
+                        .map_err(err("vkCreateSwapchainKHR"))?,
+                    false,
+                ),
+                Err(e) => return Err(err("vkCreateSwapchainKHR")(e)),
+            };
+            self.timing_domain = gpu
+                .present_timing
+                .filter(|_| timing)
+                .and_then(|f| present_timing::domain(f, gpu.device.handle(), sc));
+            if std::env::var_os("OMASIM_TRACE_FRAMES").is_some() {
+                eprintln!("swapchain present timing: {:?}", self.timing_domain);
+            }
             self.release_images();
             if old != vk::SwapchainKHR::null() {
                 sd.destroy_swapchain(old, None);

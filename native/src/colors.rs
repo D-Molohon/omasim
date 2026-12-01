@@ -146,15 +146,19 @@ fn lua(stops: &[String], angle: u32) -> String {
     )
 }
 
-/// Splits "rgba(..) rgba(..) 45deg" into its stops and angle.
+/// Splits "rgba(..) rgba(..) 45deg" into its stops and angle. The stops go into Lua
+/// that Hyprland runs, so only colour syntax gets through (letters, digits, brackets,
+/// commas, dots and #): a quote in a theme's colors.toml can't end the string early.
 fn split_gradient(g: &str) -> Option<(Vec<String>, u32)> {
     let mut stops = vec![];
     let mut angle = 0;
     for t in g.split_whitespace() {
         if let Some(a) = t.strip_suffix("deg") {
             angle = a.parse().ok()?;
-        } else {
+        } else if t.chars().all(|c| c.is_ascii_alphanumeric() || "(),.#".contains(c)) {
             stops.push(t.to_string());
+        } else {
+            return None;
         }
     }
     (!stops.is_empty()).then_some((stops, angle))
@@ -179,8 +183,8 @@ pub struct Theme {
 
 impl Theme {
     pub fn load(theme_dir: &Path) -> Option<Theme> {
-        let colors = std::fs::read_to_string(theme_dir.join("colors.toml")).ok()?;
-        let shell = std::fs::read_to_string(theme_dir.join("shell.toml")).unwrap_or_default();
+        let colors = crate::export::read_code(&theme_dir.join("colors.toml")).ok()?;
+        let shell = crate::export::read_code(&theme_dir.join("shell.toml")).unwrap_or_default();
         let accent = toml_str(&colors, "accent")?;
         let border = toml_str(&colors, "hyprland_active_border")?;
         Some(Theme {
@@ -435,6 +439,19 @@ pub fn moved(from: &Palette, to: &Palette) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gradients_carry_only_colours_into_lua() {
+        assert_eq!(
+            split_gradient("rgba(33ccffee) rgba(00ff99ee) 45deg"),
+            Some((vec!["rgba(33ccffee)".into(), "rgba(00ff99ee)".into()], 45))
+        );
+        assert_eq!(split_gradient("#89b4fa 0xff112233"), Some((vec!["#89b4fa".into(), "0xff112233".into()], 0)));
+        // A quote (or anything else Lua could act on) refuses the whole gradient.
+        for bad in [r#"rgba(1)"..os.execute("id").."#, "a\"}", "x;y", "a--b", "a[[b"] {
+            assert_eq!(split_gradient(bad), None, "{}", bad);
+        }
+    }
 
     #[test]
     fn palettes_move_past_a_threshold() {

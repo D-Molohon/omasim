@@ -10,12 +10,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+/// The control socket: in the session's runtime folder, or without one a folder of the
+/// user's own in /tmp (never a socket in /tmp itself, which every user could reach or
+/// take first).
 pub fn socket_path() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    dir.join("omasim.sock")
+    private_dir().join("omasim.sock")
 }
+
+pub use crate::paths::{is_private, private_dir};
 
 /// The screensaver's fade, driven by frame time.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -159,6 +161,8 @@ pub struct State {
     running_apps: Vec<String>,
     running_listed: Vec<String>,
     last_scan: Option<Instant>,
+    /// The processes seen, kept between scans (see apps::Processes).
+    procs: crate::apps::Processes,
     /// The battery (None without one), whether it's low, and whether that turned
     /// performance mode on, or the user turned it off by hand while low.
     battery: Option<crate::battery::Reading>,
@@ -285,6 +289,7 @@ impl State {
             running_apps: vec![],
             running_listed: vec![],
             last_scan: None,
+            procs: Default::default(),
             battery: None,
             battery_low: false,
             battery_started: false,
@@ -310,10 +315,10 @@ impl State {
     /// The theme's omasim.toml with config.toml over it.
     fn read_config(&mut self) {
         let mut warnings = vec![];
-        let theme = std::fs::read_to_string(self.live_dir().join("omasim.toml"))
+        let theme = export::read_code(&self.live_dir().join("omasim.toml"))
             .map(|t| Config::parse(&t, &mut warnings))
             .unwrap_or_default();
-        let global = std::fs::read_to_string(&self.config_path).unwrap_or_default();
+        let global = export::read_code(&self.config_path).unwrap_or_default();
         self.file_config = theme.with_global(&global, &mut warnings);
         for w in warnings {
             eprintln!("omasim: {}", w);
@@ -1178,7 +1183,7 @@ impl State {
     /// gets Omasim's default settings and `@compat casberry`), or an export from
     /// particles.casberry.in (page or module), kept for the user's own use.
     fn import(&mut self, path: &str) -> Result<String, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path, e))?;
+        let text = export::read_code(Path::new(path)).map_err(|e| format!("{}: {}", path, e))?;
         let native = export::native_header(&text).map(|(h, _)| h);
         let is_export = native.is_none()
             && (export::user_code(&text).is_some() || export::from_module(&text).is_some());
@@ -1193,7 +1198,7 @@ impl State {
             Some(name) => {
                 let name = export::frames_name(&name).map_err(|e| e.0)?.to_string();
                 let from = Path::new(path).parent().unwrap_or(Path::new(".")).join(&name);
-                let bytes = std::fs::read(&from).map_err(|e| format!("{}: {}", name, e))?;
+                let bytes = export::read_capped(&from, export::MAX_FRAMES).map_err(|e| format!("{}: {}", name, e))?;
                 sheet::read(&bytes).map_err(|e| format!("{}: {}", name, e))?;
                 Some((name, bytes))
             }
@@ -1377,18 +1382,21 @@ impl State {
         let order: Vec<usize> = std::iter::once(self.index)
             .chain(0..self.exports.len())
             .collect();
+        // Each folder read once a tick, not once a formation (this runs twice a second).
+        let have: Vec<String> = [self.theme_dir.join("backgrounds"), source.join("backgrounds")]
+            .iter()
+            .flat_map(|d| stills(d))
+            .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .collect();
         for i in order {
             let Some(file) = self.exports.get(i).cloned() else {
                 continue;
             };
             let name = export::stem(&file).to_string();
-            if self.no_still.contains(&name)
-                || still_in(&self.theme_dir.join("backgrounds"), &name).is_some()
-                || still_in(&source.join("backgrounds"), &name).is_some()
-            {
+            if self.no_still.contains(&name) || have.contains(&name) {
                 continue;
             }
-            let png = std::env::temp_dir().join(format!(
+            let png = private_dir().join(format!(
                 "omasim-still-{}-{}.png",
                 std::process::id(),
                 name
@@ -1483,7 +1491,7 @@ impl State {
         let mut trash: Vec<PathBuf> = vec![source.join("live").join(&file)];
         trash.extend(still_in(&source.join("backgrounds"), &stem));
         // An image formation's frames go with it.
-        let frames = std::fs::read_to_string(source.join("live").join(&file))
+        let frames = export::read_code(&source.join("live").join(&file))
             .ok()
             .and_then(|t| export::native_header(&t).and_then(|(h, _)| h.frames))
             .filter(|n| export::frames_name(n).is_ok());
@@ -1557,7 +1565,7 @@ impl State {
         {
             return Err(format!("the theme already has {}", export::stem(&other)));
         }
-        let text = std::fs::read_to_string(source.join("live").join(&file))
+        let text = export::read_code(&source.join("live").join(&file))
             .map_err(|e| format!("{}: {}", file, e))?;
         let native = ext == export::NATIVE_EXT;
         // An image formation's frames are renamed with it.
@@ -1698,7 +1706,8 @@ impl State {
             })
             .collect();
         self.running_listed = if self.config.auto_performance && self.active() {
-            crate::apps::running(&all, &crate::apps::processes())
+            self.procs.scan();
+            crate::apps::running(&all, self.procs.list())
         } else {
             vec![]
         };
@@ -1785,9 +1794,7 @@ impl State {
                 | "performance_keep_moving",
                 "false",
             ) => 0.0,
-            _ => value
-                .parse::<f64>()
-                .map_err(|_| format!("not a number: {}", value))?,
+            _ => config::number(value).ok_or_else(|| format!("not a number: {}", value))?,
         };
         let consts_before = self.current_options().consts;
         match key {
@@ -2063,7 +2070,7 @@ impl State {
                 result(r, self)
             }
             ["set", "low_battery_level", v] => {
-                let Ok(n) = v.parse::<f64>() else {
+                let Some(n) = config::number(v) else {
                     return json!({ "error": format!("not a number: {}", v) }).to_string();
                 };
                 let n = n.clamp(1.0, 99.0);
@@ -2377,20 +2384,25 @@ fn set_name_line(text: &str, name: &str) -> String {
 }
 
 fn still_in(dir: &Path, base: &str) -> Option<PathBuf> {
-    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_stem().is_some_and(|s| s.to_string_lossy() == base)
-                && p.extension().is_some_and(|e| {
-                    ["webp", "png", "jpg", "jpeg"]
-                        .contains(&e.to_string_lossy().to_lowercase().as_str())
-                })
-        })
+    let mut found: Vec<PathBuf> = stills(dir)
+        .filter(|p| p.file_stem().is_some_and(|s| s.to_string_lossy() == base))
         .collect();
     found.sort();
     found.into_iter().next()
+}
+
+/// The pictures in a backgrounds/ folder that can be a formation's still.
+fn stills(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().is_some_and(|e| {
+                ["webp", "png", "jpg", "jpeg"].contains(&e.to_string_lossy().to_lowercase().as_str())
+            })
+        })
 }
 
 /// 0 to 1 from the date and time, to the nanosecond (splitmix64's mix of it).
@@ -2450,6 +2462,25 @@ mod tests {
             from: 0.5,
         };
         assert!(h.opacity(t0 + Duration::from_secs_f64(FADE_OUT * 0.5)).1);
+    }
+
+    #[test]
+    fn private_folders_are_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempdir::TempDir::new();
+        let d = tmp.0.join("mine");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(is_private(&d));
+        // Others can enter it, it's a link to a private folder, or it isn't there.
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_private(&d));
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&d, tmp.0.join("link")).unwrap();
+        assert!(!is_private(&tmp.0.join("link")));
+        assert!(!is_private(&tmp.0.join("missing")));
+        // Never /tmp/omasim.sock itself.
+        assert_ne!(socket_path(), std::env::temp_dir().join("omasim.sock"));
     }
 
     /// A live theme laid out from Omasim's own formations, as `omasim init` makes one.
@@ -2517,6 +2548,13 @@ mod tests {
         assert_eq!(st["unsaved"], true);
         let st: Value = serde_json::from_str(&s.command("set bogus 1")).unwrap();
         assert!(st["error"].as_str().unwrap().contains("unknown"));
+        // NaN and infinity are refused, not stored (NaN passes through clamp).
+        for c in ["set brightness nan", "set orbit NaN", "set speed inf", "set low_battery_level nan", "set fps -infinity"] {
+            let st: Value = serde_json::from_str(&s.command(c)).unwrap();
+            assert!(st["error"].as_str().unwrap_or("").contains("not a number"), "{}: {}", c, st);
+        }
+        let st: Value = serde_json::from_str(&s.command("set speed 1e308")).unwrap();
+        assert_eq!(st["options"]["speed"], 5.0);
         // Changing a const recompiles the formation; it keeps its seed.
         let loaded_gen = s.export_gen;
         let seed = s.loaded.as_ref().unwrap().seed;
@@ -2956,3 +2994,4 @@ mod tests {
         assert_eq!(r2, r);
     }
 }
+
