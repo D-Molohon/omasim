@@ -50,7 +50,11 @@
   "Delete this formation": "Delete this formation",
   "Importing…": "Importing…",
   "Import from clipboard": "Import from clipboard",
-  "Copy a .formation.js file or formation code, then click here": "Copy a .formation.js file or formation code, then click here",
+  "Copy formation code, a .formation.js file, or a picture or GIF, then click here": "Copy formation code, a .formation.js file, or a picture or GIF, then click here",
+  "Open image…": "Open image…",
+  "Choosing…": "Choosing…",
+  "Choose a picture or GIF to turn into a formation": "Choose a picture or GIF to turn into a formation",
+  "Import failed": "Import failed",
   "Keep it moving": "Keep it moving",
   "Speed": "Speed",
   "Orbit": "Orbit",
@@ -66,7 +70,6 @@
   "Dim with screen brightness": "Dim with screen brightness",
   "Match window colours": "Match window colours",
   "Particles": "Particles",
-  "Resolution": "Resolution",
   "Frame rate": "Frame rate",
   "%1 FPS": "%1 FPS",
   "Leave": "Leave",
@@ -79,5 +82,9 @@
   "display-off": "display-off",
   "fullscreen": "fullscreen",
   "battery": "battery",
-  "Level": "Level"
+  "Level": "Level",
+  "Rename": "Rename",
+  "Jitter": "Jitter",
+  "Sharpness": "Sharpness",
+  "Density": "Density"
 }

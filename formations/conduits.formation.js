@@ -50,8 +50,12 @@ function coprime(m) {
   return c;
 }
 
-const round = Math.floor(time / cycle);
-const local = time - round * cycle;
+// Each showing starts from its own round, picked by the formation's seed (from the date
+// and time it began showing), so the pipes take different paths every time you look. The
+// rules hold whatever the round: no two pipes touch, and their turns stay out of step.
+const lap = Math.floor(time / cycle);
+const local = time - lap * cycle;
+const round = lap + Math.floor(seed * 200);
 // Each pipe starts at its own moment and grows at its own speed, so their turns never
 // fall into step.
 function seedOf(q) {
@@ -88,7 +92,7 @@ if (!joint) {
 }
 // How far apart the tube's particles are, for sizing them so they always overlap.
 const spacing = (lengths / tubes) * cell;
-const seed = seedOf(p);
+const pipeSeed = seedOf(p);
 const delay = delayOf(p);
 const pace = paceOf(p);
 const total = (grow - delay) * pace;
@@ -100,8 +104,8 @@ const sz = (((p * coprime(13) + round * 7) % pipes) + 0.5) * gap - cell / 2;
 // face goes round each round), and heads inward.
 const face = (p + round) % 6;
 const inward = face < 3 ? 1 : -1;
-const fx = Math.floor(hash(seed + 1) * (2 * half + 1)) - half;
-const fy = Math.floor(hash(seed + 2) * (2 * half + 1)) - half;
+const fx = Math.floor(hash(pipeSeed + 1) * (2 * half + 1)) - half;
+const fy = Math.floor(hash(pipeSeed + 2) * (2 * half + 1)) - half;
 const startX = face % 3 == 0 ? -inward * half : fx;
 const startY = face % 3 == 1 ? -inward * half : (face % 3 == 0 ? fx : fy);
 const startZ = face % 3 == 2 ? -inward * half : fy;
@@ -155,7 +159,7 @@ for (let seg = 0; seg < 31; seg++) {
     if (back >= 0 && pax == back % 3 && pd != (back < 3 ? 1 : -1)) pd = -pd;
   }
   const other = 3 - axis - pax;
-  const want_len = 1 + Math.floor(hash(seed + seg * 5.93 + 3) * 2);
+  const want_len = 1 + Math.floor(hash(pipeSeed + seg * 5.93 + 3) * 2);
   let ax = -1;
   let d = 0;
   let len = 0;
@@ -275,11 +279,16 @@ pz += (hash(i * 9.1) - 0.5) * burst + nz * burst * 0.6;
 target.set(px, py, pz);
 
 // Light from above and to one side. Each pipe takes a colour from anywhere on the wheel,
-// spread so neighbours differ, and drifts through the hues along its length.
-const base = hash(round * 3.3 + 9) + p * 0.618034 + (hash(seed + 9) - 0.5) * 0.2;
-const drift = (hash(seed + 10) - 0.5) * 0.7;
+// spread so neighbours differ (the golden ratio), and drifts through the hues along its
+// length; the seed sets where the colours start, and each round turns them. One showing
+// in twenty, every pipe is the same colour instead.
+const single = hash(seed * 57.31 + 1.7) < 0.05;
+const spread = single ? 0 : p * 0.618034 + (hash(pipeSeed + 9) - 0.5) * 0.2;
+const base = hash(seed * 91.73 + 2.9) + hash(round * 3.3 + 9) + spread;
+const drift = single ? 0 : (hash(pipeSeed + 10) - 0.5) * 0.7;
 const hue = base + drift * (at / total);
-const sat = 0.65 + hash(seed + 11) * 0.35;
+const vivid = 0.55 + hash(seed * 13.17 + 5.3) * 0.15;
+const sat = single ? vivid + 0.2 : vivid + hash(pipeSeed + 11) * (1 - vivid);
 // Each axis its own shade, as if lit from above and to one side, so turns read in depth;
 // the joints catch the light.
 const light = joint ? 0.62 : (along == 1 ? 0.58 : (along == 0 ? 0.46 : 0.36));

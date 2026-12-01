@@ -33,6 +33,8 @@ pub struct Gpu {
     wayland_i: Option<khr::wayland_surface::Instance>,
     pub swapchain_d: Option<khr::swapchain::Device>,
     pub pool: vk::CommandPool,
+    /// The largest storage buffer a shader may read (an image formation's frames must fit).
+    pub max_storage: u64,
 }
 
 impl Gpu {
@@ -145,7 +147,10 @@ impl Gpu {
                 vk::Format::R16G16B16A16_SFLOAT
             };
 
+            let max_storage =
+                instance.get_physical_device_properties(pdev).limits.max_storage_buffer_range as u64;
             Ok(Rc::new(Gpu {
+                max_storage,
                 _entry: entry,
                 instance,
                 pdev,

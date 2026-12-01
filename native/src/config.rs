@@ -16,6 +16,11 @@ pub struct ExportOptions {
     pub height: f64,
     pub orbit: f64, // < 0: the export's own
     pub speed: f64,
+    /// Percent of the formation's dots each way, 25 to 200 (a picture's go
+    /// as far as its frames hold).
+    pub density: f64,
+    /// How much the particles shake, 0 (still) to 10.
+    pub jitter: f64,
     pub consts: BTreeMap<String, f64>,
 }
 
@@ -28,6 +33,8 @@ impl Default for ExportOptions {
             height: 0.0,
             orbit: -1.0,
             speed: 1.0,
+            density: 100.0,
+            jitter: 0.0,
             consts: BTreeMap::new(),
         }
     }
@@ -36,13 +43,15 @@ impl Default for ExportOptions {
 impl ExportOptions {
     /// Sets one option, clamped to its range. False for an unknown key.
     pub fn set(&mut self, key: &str, v: f64) -> bool {
-        match key {
+        match canonical(key) {
             "brightness" => self.brightness = v.clamp(0.05, 2.0),
-            "highlights" => self.highlights = v.clamp(0.0, 4.0),
+            "soften_highlights" => self.highlights = v.clamp(0.0, 4.0),
             "distance" => self.distance = v.clamp(5.0, 2000.0),
             "height" => self.height = v.clamp(-2000.0, 2000.0),
             "orbit" => self.orbit = if v < 0.0 { -1.0 } else { v.clamp(0.0, 30.0) },
             "speed" => self.speed = v.clamp(0.0, 5.0),
+            "density" => self.density = v.clamp(25.0, 200.0),
+            "jitter" => self.jitter = v.clamp(0.0, 10.0),
             _ => match key.strip_prefix("const.") {
                 Some(name) if !name.is_empty() => {
                     self.consts.insert(name.to_string(), v);
@@ -73,9 +82,6 @@ pub struct Config {
     /// Performance mode keeps the wallpaper moving, lighter (true), or freezes the moment it
     /// was turned on as a still and releases the GPU (false).
     pub performance_motion: bool,
-    /// The share of each formation's particles drawn, 0.5 to 1. Formations spread their
-    /// particles over the shape by index, so fewer keeps the shape evenly filled, sparser.
-    pub particles: f64,
     /// Performance mode's frame-rate cap and the share of particles it keeps.
     pub performance_fps: f64,
     pub performance_particles: f64,
@@ -186,7 +192,6 @@ impl Default for Config {
             follow_colors: true,
             performance_motion: true,
             performance_fps: 15.0,
-            particles: 0.75,
             performance_particles: 0.25,
             performance_scale: 0.5,
             palettes: BTreeMap::new(),
@@ -240,10 +245,7 @@ fn valid_key(k: &str) -> bool {
 
 impl Config {
     pub fn for_export(&self, name: &str) -> ExportOptions {
-        self.exports
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| self.defaults.clone())
+        self.exports.get(name).cloned().unwrap_or_else(|| self.defaults.clone())
     }
 
     /// Gain from the backlight level (0..1): the floor at 0%, 1 at 100%.
@@ -293,7 +295,7 @@ impl Config {
                 warnings.push(format!("line {}: not understood", n + 1));
                 continue;
             };
-            let (key, value) = (key.trim(), value.trim());
+            let (key, value) = (canonical(key.trim()), value.trim());
             if !valid_key(key) || value.is_empty() {
                 warnings.push(format!("line {}: not understood", n + 1));
                 continue;
@@ -304,26 +306,28 @@ impl Config {
                     ("interval", Some(v)) => c.interval = v.max(0.0) as u64,
                     ("fps", Some(v)) => c.fps = v.clamp(1.0, 240.0).trunc(),
                     ("pause_on_battery", _) => c.pause_on_battery = value == "true",
-                    ("follow_brightness", _) => c.follow_brightness = value == "true",
-                    ("follow_colors", _) => c.follow_colors = value == "true",
-                    ("performance_motion", _) => c.performance_motion = value == "true",
+                    ("dim_with_brightness", _) => c.follow_brightness = value == "true",
+                    ("match_window_colors", _) => c.follow_colors = value == "true",
+                    ("performance_keep_moving", _) => c.performance_motion = value == "true",
                     ("auto_performance", _) => c.auto_performance = value == "true",
                     ("performance_apps", _) => {
                         c.performance_apps = crate::apps::parse(value.trim_matches('"'))
                     }
                     ("performance_fps", Some(v)) => c.performance_fps = v.clamp(1.0, 240.0).trunc(),
-                    ("particles", Some(v)) => c.particles = v.clamp(0.5, 1.0),
+                    // Settings from earlier versions, now fixed: the particle share
+                    // (PARTICLES) and 1.1's experimental mode.
+                    ("particles" | "experimental", _) => {}
                     ("performance_particles", Some(v)) => {
                         c.performance_particles = v.clamp(0.02, 1.0)
                     }
-                    ("performance_scale", Some(v)) => c.performance_scale = v.clamp(0.25, 1.0),
+                    ("performance_sharpness", Some(v)) => c.performance_scale = v.clamp(0.25, 1.0),
                     ("brightness_floor", Some(v)) => c.brightness_floor = v.clamp(0.0, 1.0),
                     ("hold", _) => c.hold = value == "true",
                     ("live_colors", _) => c.live_colors = value == "true",
                     ("pause_blur", _) => c.pause_blur = value == "true",
                     ("low_battery", _) => c.low_battery = value == "true",
                     ("low_battery_level", Some(v)) => c.low_battery_level = v.clamp(1.0, 99.0),
-                    ("window_shade", Some(v)) => c.window_shade = v.clamp(0.0, 1.0),
+                    ("window_opacity", Some(v)) => c.window_shade = v.clamp(0.0, 1.0),
                     ("particle_shape", _) => c.square = value.trim_matches('"') == "square",
                     ("screens", _) => match value.trim_matches('"') {
                         "mirror" => c.mirror = true,
@@ -410,6 +414,18 @@ impl Config {
         s
     }
 
+    /// Renames a section (a formation's settings, when the formation is renamed). Its
+    /// header is rewritten in place, so its settings and comments stay as they were.
+    pub fn rename_section(text: &str, from: &str, to: &str) -> String {
+        text.split('\n')
+            .map(|l| match section_name(strip_comment(l).trim()) {
+                Some(h) if h == from => format!("[{}]", to),
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub fn update_text(text: &str, section: &str, key: &str, value: &str) -> String {
         let mut lines: Vec<String> = text.split('\n').map(String::from).collect();
         if lines.last().is_some_and(|l| l.is_empty()) {
@@ -469,9 +485,29 @@ impl Config {
 }
 
 /// How a value is written back to omasim.toml.
+/// A setting's name now, for one given by the name it had before 1.1 (each is named after
+/// its control in the bar widget's panel), so saved settings and scripts keep working.
+pub fn canonical(key: &str) -> &str {
+    match key {
+        "resolution" => "density",
+        "highlights" => "soften_highlights",
+        "window_shade" => "window_opacity",
+        "follow_brightness" => "dim_with_brightness",
+        "follow_colors" => "match_window_colors",
+        "performance_scale" => "performance_sharpness",
+        "performance_motion" => "performance_keep_moving",
+        k => k,
+    }
+}
+
+/// The share of each formation's particles drawn (outside performance mode). Formations
+/// spread their particles over the shape by index, so fewer keeps the shape evenly filled,
+/// sparser; resolution sets how many there are.
+pub const PARTICLES: f64 = 0.75;
+
 pub fn toml_value(key: &str, v: f64) -> String {
     match key {
-        "follow_brightness" | "follow_colors" | "performance_motion" | "enabled" | "hold"
+        "dim_with_brightness" | "match_window_colors" | "performance_keep_moving" | "enabled" | "hold"
         | "auto_performance" | "live_colors" | "pause_blur" => {
             (if v != 0.0 { "true" } else { "false" }).into()
         }
@@ -541,6 +577,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn settings_keep_working_by_their_old_names() {
+        let mut w = vec![];
+        let c = Config::default().with_global("window_shade = 0.2\nfollow_brightness = false\nfollow_colors = false\nperformance_scale = 0.75\nperformance_motion = false\n", &mut w);
+        assert!(w.is_empty(), "{:?}", w);
+        assert_eq!((c.window_shade, c.follow_brightness, c.follow_colors, c.performance_scale, c.performance_motion), (0.2, false, false, 0.75, false));
+        let mut o = ExportOptions::default();
+        assert!(o.set("highlights", 0.5) && o.set("resolution", 150.0));
+        assert_eq!((o.highlights, o.density), (0.5, 150.0));
+    }
+
+    #[test]
+    fn settings_from_earlier_versions_are_quietly_ignored() {
+        let mut w = vec![];
+        let c = Config::default().with_global("particles = 0.5\nexperimental = true\n", &mut w);
+        assert!(w.is_empty(), "{:?}", w);
+        assert_eq!(c.fps, Config::default().fps);
+    }
 
     #[test]
     fn parse_sections_and_defaults() {
@@ -614,7 +669,7 @@ mod tests {
     fn values() {
         assert_eq!(toml_value("fps", 30.0), "30");
         assert_eq!(toml_value("speed", 0.5), "0.5");
-        assert_eq!(toml_value("follow_brightness", 1.0), "true");
+        assert_eq!(toml_value("dim_with_brightness", 1.0), "true");
         assert_eq!(toml_value("height", -6.0), "-6");
     }
 

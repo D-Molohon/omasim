@@ -115,6 +115,9 @@ struct Head {
     over: Option<Surf>,
     renderer: Option<Renderer>,
     loaded_gen: u64,
+    /// The formation showing (its name), so reloading it (a setting changed) keeps the
+    /// camera where it had turned to and the formation's clock.
+    loaded_name: Option<String>,
     camera: Camera,
     cam_opts: (f64, f64),
     last: Option<Instant>,
@@ -454,6 +457,7 @@ impl App {
                     over: None,
                     renderer: None,
                     loaded_gen: 0,
+                    loaded_name: None,
                     camera: Camera::new(-1.0, 0.0, 1.6),
                     cam_opts: (f64::NAN, f64::NAN),
                     last: None,
@@ -482,7 +486,8 @@ impl App {
         let render_scale = self.state.render_scale();
         for h in self.heads.iter_mut() {
             if let Some(r) = h.renderer.as_mut() {
-                r.set_thinning(1, crate::gpu::particle_grow(grow, render_scale));
+                let g = crate::gpu::particle_grow_for(&r.export, grow, render_scale);
+                r.set_thinning(1, g);
                 r.set_square(square);
             }
             // A new resolution: reconfigure the swapchain and the renderer's targets, as a
@@ -543,6 +548,7 @@ impl App {
             && let Some(j) = self.heads.iter().position(|h| h.renderer.is_some())
         {
             let r = self.heads[j].renderer.take();
+            let name = self.heads[j].loaded_name.clone();
             let (generation, anim, camera, cam_opts) = (
                 self.heads[j].loaded_gen,
                 self.heads[j].anim,
@@ -552,6 +558,7 @@ impl App {
             let h = &mut self.heads[l];
             h.renderer = r;
             (h.loaded_gen, h.anim, h.camera, h.cam_opts) = (generation, anim, camera, cam_opts);
+            h.loaded_name = name;
             h.last = None;
             if let Some(size) = h
                 .wall
@@ -622,6 +629,8 @@ impl App {
                 };
                 let h = &mut self.heads[i];
                 if h.loaded_gen != generation {
+                    let same = !ex.stem.is_empty() && h.loaded_name.as_deref() == Some(ex.stem.as_str());
+                    h.loaded_name = Some(ex.stem.clone());
                     if let Some(r) = h.renderer.as_mut() {
                         // The particles stay where they are and fly into the new formation.
                         if !r.set_export(ex) {
@@ -629,8 +638,10 @@ impl App {
                         }
                     }
                     h.loaded_gen = generation;
-                    h.anim = self.state.anim_ms / 1000.0;
-                    h.cam_opts = (f64::NAN, f64::NAN);
+                    if !same {
+                        h.anim = self.state.anim_ms / 1000.0;
+                        h.cam_opts = (f64::NAN, f64::NAN);
+                    }
                 }
                 if h.renderer.is_none()
                     && let Some(w) = h.wall.as_ref().filter(|w| w.configured)
@@ -776,6 +787,7 @@ impl App {
             return;
         };
         let gain = self.state.gain() as f32;
+        let share = self.state.particle_share();
         let h = &mut self.heads[i];
         let Some(ex) = h
             .renderer
@@ -812,6 +824,14 @@ impl App {
             0.0
         };
         h.camera.rotate(Camera::orbit_rate(orbit) * dt);
+        let distance = h.camera.pos.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if let Some(r) = h.renderer.as_mut() {
+            r.set_jitter(opts.jitter, distance);
+            // Density and the particle share (performance mode's) are live too: the
+            // renderer draws that many, growing its room when it needs more.
+            let n = r.export.count_for(opts.density, share);
+            r.set_active(n);
+        }
 
         let p = FrameParams {
             time: h.anim as f32,

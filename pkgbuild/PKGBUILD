@@ -1,5 +1,5 @@
 pkgname=omasim
-pkgver=1.0.7
+pkgver=1.1.0
 pkgrel=1
 pkgdesc='Live particle formations as the Omarchy wallpaper and screensaver, drawn natively with Vulkan'
 arch=('x86_64' 'aarch64')
@@ -8,6 +8,7 @@ license=('MIT')
 # Rust comes from the user's toolchain (mise or rustup) rather than a makedepend, so
 # installing doesn't fight an existing one.
 depends=('vulkan-icd-loader' 'wayland' 'jq' 'owe' 'wl-clipboard')
+optdepends=('ffmpeg: importing videos as formations')
 makedepends=()
 # A release Rust build carries no debug info, so a -debug package would be empty.
 options=('!debug')

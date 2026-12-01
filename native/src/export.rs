@@ -3,8 +3,11 @@
 //! page or module), whose formation code and settings Omasim maps onto its own renderer.
 
 use crate::js;
+use crate::sheet::{self, Sheet};
 use crate::wgsl::{self, Compiled, Value};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Physics {
@@ -20,7 +23,16 @@ pub enum Physics {
 
 #[derive(Debug, Clone)]
 pub struct Export {
+    /// Particles: at 100% resolution once loaded (see `at_resolution`).
     pub count: u32,
+    /// The file's own count (`@count`).
+    pub file_count: u32,
+    /// The share of its particles the daemon thinned it to (1: all).
+    pub share: f64,
+    /// The file it came from (its stem, as the theme's settings name it), when one.
+    pub stem: String,
+    /// Its `seed`, 0 to 1 (the daemon picks one each time it's shown; 0 elsewhere).
+    pub seed: f64,
     pub speed: f64,
     pub spins: bool,
     pub spin_rate: f64,
@@ -33,7 +45,15 @@ pub struct Export {
     pub vignette: Option<(f64, f64)>, // offset, darkness
     pub bg: [f64; 3],                 // linear
     pub compiled: Compiled,
+    /// An image formation's frames file (`// @frames`), beside the formation.
+    pub frames: Option<String>,
+    /// Its frames, once `load_file` has read them.
+    pub sheet: Option<Arc<Sheet>>,
+    /// A picture's frames' resolution (`// @resolution`), in percent: `@count` is that
+    /// many dots, and 100% a share of them.
+    pub full: Option<f64>,
 }
+
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bloom {
@@ -174,10 +194,19 @@ pub struct Header {
     /// Camera distance and height for omasim.toml, when the file suggests them.
     pub distance: Option<f64>,
     pub height: Option<f64>,
+    /// Jitter and density to start at (`@jitter`, `@start-density`), for
+    /// omasim.toml too.
+    pub jitter: Option<f64>,
+    pub start_density: Option<f64>,
     /// param() values, by id.
     pub params: Vec<(String, f64)>,
     /// `@compat casberry`: the code uses particles.casberry.in's names (an import).
     pub compat: bool,
+    /// `@frames name.frames.png`: an image formation's frames file.
+    pub frames: Option<String>,
+    /// `@resolution N`: the resolution (percent) its frames hold. The `resolution`
+    /// constant picks how much of it is drawn, by drawing that share of `@count`.
+    pub resolution: Option<f64>,
 }
 
 impl Default for Header {
@@ -199,8 +228,12 @@ impl Default for Header {
             background: "#000000".into(),
             distance: None,
             height: None,
+            jitter: None,
+            start_density: None,
             params: vec![],
             compat: false,
+            frames: None,
+            resolution: None,
         }
     }
 }
@@ -325,8 +358,12 @@ pub fn native_header(text: &str) -> Option<(Header, usize)> {
             }
             "background" => h.background = value.to_string(),
             "distance" => h.distance = nums.first().copied(),
+            "jitter" => h.jitter = nums.first().copied().filter(|v| v.is_finite()),
+            "start-density" | "start-resolution" => h.start_density = nums.first().copied().filter(|v| v.is_finite()),
             "height" => h.height = nums.first().copied(),
             "compat" => h.compat = value.eq_ignore_ascii_case("casberry"),
+            "frames" => h.frames = Some(value.trim().to_string()),
+            "resolution" => h.resolution = nums.first().copied().filter(|v| v.is_finite() && *v > 0.0),
             "param" => {
                 let mut it = value.split_whitespace();
                 if let (Some(id), Some(v)) = (it.next(), it.next().and_then(|v| v.parse().ok())) {
@@ -423,14 +460,27 @@ fn load_native(
     code: &str,
     consts: &HashMap<String, f64>,
 ) -> Result<Export, Unsupported> {
-    let stmts = js::parse(&with_consts(code, consts))
+    let code = with_consts(code, consts);
+    let stmts = js::parse(&code)
         .map_err(|e| Unsupported(format!("formation code: {}", e)))?;
     let params: HashMap<String, f64> = h.params.iter().cloned().collect();
     let names = HashMap::from([("COUNT".to_string(), h.count as f64)]);
     let compiled = wgsl::compile(&stmts, &params, &names, h.compat)
         .map_err(|e| Unsupported(format!("formation code: {}", e)))?;
-    with_overrides(Export {
+    if compiled.uses_frames && h.frames.is_none() {
+        return Err(Unsupported(
+            "frame() and pixel() need an image formation's frames: a // @frames line".into(),
+        ));
+    }
+    if let Some(name) = &h.frames {
+        frames_name(name)?;
+    }
+    let mut ex = with_overrides(Export {
         count: h.count,
+        file_count: h.count,
+        share: 1.0,
+        stem: String::new(),
+        seed: 0.0,
         speed: h.speed,
         spins: h.spin.is_some(),
         spin_rate: h.spin.unwrap_or(0.0),
@@ -443,7 +493,12 @@ fn load_native(
         vignette: h.vignette,
         bg: hex_color(&h.background).unwrap_or([0.0; 3]),
         compiled,
-    })
+        frames: h.frames.clone(),
+        sheet: None,
+        full: h.frames.as_ref().and(h.resolution),
+    })?;
+    ex.count = ex.at_resolution(100.0);
+    Ok(ex)
 }
 
 /// Constant setEffects() and setPhysics() calls in the formation code apply once, over
@@ -597,6 +652,10 @@ fn load_page(html: &str, consts: &HashMap<String, f64>) -> Result<Export, Unsupp
     let noise = const_num(html, "NOISE_STRENGTH").unwrap_or(0.0);
     with_overrides(Export {
         count,
+        file_count: count,
+        share: 1.0,
+        stem: String::new(),
+        seed: 0.0,
         speed: const_num(html, "SPEED_MULT").unwrap_or(1.0),
         spins: const_str(html, "AUTO_SPIN") != Some("false"),
         spin_rate: assigned(html, "controls.autoRotateSpeed").unwrap_or(2.0),
@@ -609,7 +668,182 @@ fn load_page(html: &str, consts: &HashMap<String, f64>) -> Result<Export, Unsupp
         vignette,
         bg,
         compiled,
+        frames: None,
+        sheet: None,
+        full: None,
     })
+}
+
+/// Image formations this small are never thinned: there's little to save, and sampling
+/// pixel art unevenly (27 dots for 32 pixels) makes it lopsided. (A 64 x 64 picture in
+/// four layers.)
+pub const KEEP_WHOLE: u32 = 64 * 64 * 4;
+
+impl Export {
+    /// The particles it runs with at `share` of them (the particles setting, performance
+    /// mode).
+    /// The particle count at `r` percent resolution (each way): the file's own count is
+    /// 100%, or for a picture its frames' resolution; never more than 4 times the count, or
+    /// what a picture's frames hold.
+    pub fn at_resolution(&self, r: f64) -> u32 {
+        let r = if r.is_finite() { r.clamp(25.0, 200.0) / 100.0 } else { 1.0 };
+        let file = self.file_count as f64;
+        let (usual, most) = match self.full {
+            Some(f) if f > 0.0 => (file * (100.0 / f).powi(2), file),
+            _ => (file, file * 4.0),
+        };
+        ((usual * r * r).round().min(most) as u32).clamp(1, MAX_PARTICLES)
+    }
+
+    /// The particles used at `r` percent resolution, with the `share` the formation was
+    /// thinned to: what the renderer draws, live, out of its room for 200%.
+    pub fn count_at(&self, r: f64) -> u32 {
+        self.count_for(r, self.share)
+    }
+
+    /// The particles used at `r` percent resolution with `share` of them (performance
+    /// mode's, or the usual 75%): both change what the renderer draws, live.
+    pub fn count_for(&self, r: f64, share: f64) -> u32 {
+        thin(self.at_resolution(r), self.frames.is_some(), share)
+    }
+
+    pub fn thinned_count(&self, share: f64) -> u32 {
+        thin(self.count, self.frames.is_some(), share)
+    }
+}
+
+/// `share` of `n` particles; a small picture keeps all of them.
+fn thin(n: u32, picture: bool, share: f64) -> u32 {
+    if picture && n <= KEEP_WHOLE {
+        return n;
+    }
+    ((n as f64 * share).round() as u32).max(1)
+}
+
+/// The most particles a formation is given, whatever its resolution.
+pub const MAX_PARTICLES: u32 = 2_000_000;
+
+/// The longest name a formation may have, so it fits on one line of the bar widget's list.
+pub const NAME_MAX: usize = 20;
+
+/// A name as it may be written into a formation's `// @name` line: control characters
+/// (new lines above all, which would start a line of code) dropped and runs of
+/// whitespace made one space. Empty when nothing printable is left.
+pub fn clean_name(name: &str) -> String {
+    name.split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.chars().filter(|c| !c.is_control()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A cleaned name cut to `NAME_MAX` characters, at a word break where there is one, for
+/// a name that comes from somewhere long (a file name, an export's title).
+pub fn fit_name(name: &str) -> String {
+    let name = clean_name(name);
+    if name.chars().count() <= NAME_MAX {
+        return name;
+    }
+    let cut: String = name.chars().take(NAME_MAX + 1).collect();
+    match cut.rfind(' ') {
+        Some(i) if i > 0 => cut[..i].trim_end().to_string(),
+        _ => cut.chars().take(NAME_MAX).collect(),
+    }
+}
+
+/// The part of a formation's file name made from its name: lowercase ASCII letters and
+/// digits, with single hyphens between words ("Sunset, 2!" → "sunset-2"). Nothing else
+/// gets into a file name, so a name can't add a folder, a dot file or a quote. Empty when
+/// the name has no letters or digits.
+pub fn slug(name: &str) -> String {
+    name.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// A frames file's name as a formation may give it: a plain `*.frames.png` beside the
+/// formation, so a theme can't point at files elsewhere.
+pub fn frames_name(name: &str) -> Result<&str, Unsupported> {
+    let ok = name.ends_with(sheet::EXT)
+        && name.len() > sheet::EXT.len()
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\', '\0']);
+    if ok {
+        Ok(name)
+    } else {
+        Err(Unsupported(format!(
+            "@frames must name a file beside the formation ending in {} (not {:?})",
+            sheet::EXT,
+            name
+        )))
+    }
+}
+
+/// A formation file. An image formation's frames are read from beside it, checked, and
+/// kept with it for the GPU.
+pub fn load_file(path: &Path, consts: &HashMap<String, f64>) -> Result<Export, Unsupported> {
+    load_file_reusing(path, consts, &HashMap::new())
+}
+
+/// Frames already decoded, by their file's path: a formation reloaded because a constant
+/// changed (a slider moving) takes its frames from here rather than reading them again.
+pub type Decoded = HashMap<PathBuf, Arc<Sheet>>;
+
+/// `load_file`, taking the frames from `reuse` when they're there.
+pub fn load_file_reusing(path: &Path, consts: &HashMap<String, f64>, reuse: &Decoded) -> Result<Export, Unsupported> {
+    if !reuse.is_empty() {
+        let text = std::fs::read_to_string(path).map_err(|e| Unsupported(format!("{}: {}", path.display(), e)))?;
+        if let Some(sheet) = frames_path(path, &text)?.and_then(|f| reuse.get(&f)) {
+            let mut ex = load(&text, consts)?;
+            ex.sheet = Some(sheet.clone());
+            ex.stem = path.file_name().map(|f| stem(&*f.to_string_lossy()).to_string()).unwrap_or_default();
+            return Ok(ex);
+        }
+    }
+    let (mut ex, bytes) = read_file(path, consts)?;
+    if let (Some(name), Some(bytes)) = (&ex.frames, bytes) {
+        let s = sheet::read(&bytes).map_err(|e| Unsupported(format!("{}: {}", name, e)))?;
+        ex.sheet = Some(Arc::new(s));
+    }
+    ex.stem = path.file_name().map(|f| stem(&*f.to_string_lossy()).to_string()).unwrap_or_default();
+    Ok(ex)
+}
+
+/// Whether a formation file can be drawn, without decoding an image formation's frames
+/// (only their file's frame list is checked): for listing formations, which happens
+/// whenever the theme changes.
+pub fn check_file(path: &Path, consts: &HashMap<String, f64>) -> Result<(), Unsupported> {
+    let (ex, bytes) = read_file(path, consts)?;
+    if let (Some(name), Some(bytes)) = (&ex.frames, bytes) {
+        sheet::check(&bytes).map_err(|e| Unsupported(format!("{}: {}", name, e)))?;
+    }
+    Ok(())
+}
+
+/// The path of a formation's frames file, if it has one.
+pub fn frames_path(path: &Path, text: &str) -> Result<Option<PathBuf>, Unsupported> {
+    let Some((h, _)) = native_header(text) else { return Ok(None) };
+    let Some(name) = h.frames else { return Ok(None) };
+    let name = frames_name(&name)?;
+    Ok(Some(path.parent().unwrap_or(Path::new(".")).join(name)))
+}
+
+fn read_file(
+    path: &Path,
+    consts: &HashMap<String, f64>,
+) -> Result<(Export, Option<Vec<u8>>), Unsupported> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| Unsupported(format!("{}: {}", path.display(), e)))?;
+    let ex = load(&text, consts)?;
+    let Some(name) = &ex.frames else {
+        return Ok((ex, None));
+    };
+    let name = frames_name(name)?;
+    let file = path.parent().unwrap_or(Path::new(".")).join(name);
+    let bytes = std::fs::read(&file).map_err(|e| Unsupported(format!("{}: {}", name, e)))?;
+    Ok((ex, Some(bytes)))
 }
 
 #[cfg(test)]
@@ -632,6 +866,122 @@ mod tests {
         out.sort();
         assert!(out.len() >= 6, "Omasim's formations are missing");
         out
+    }
+
+    const IMAGE: &str = "// @name Picture\n// @count 4\n// @frames pic.frames.png\nconst c = pixel(i % 2, Math.floor(i / 2), frame());\ntarget.set(i, 0, 0);\ncolor.setRGB(c[0], c[1], c[2]);\nsize(c[3]);\n";
+
+    /// A folder of its own under the system's temp folder, removed when dropped.
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let d = std::env::temp_dir().join(format!("omasim-test-{}-{}", tag, std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            TempDir(d)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn small_sheet() -> Sheet {
+        Sheet {
+            w: 2,
+            h: 2,
+            delays: vec![50, 50],
+            pixels: sheet::Pixels::Rgba((0..32).map(|v| v as u8 * 8).collect()),
+        }
+    }
+
+    #[test]
+    fn image_formations_need_their_frames_header() {
+        let ex = load(IMAGE, &HashMap::new()).unwrap();
+        assert_eq!(ex.frames.as_deref(), Some("pic.frames.png"));
+        assert!(ex.compiled.uses_frames);
+        assert!(ex.sheet.is_none(), "load reads no files");
+        let bare = IMAGE.replace("// @frames pic.frames.png\n", "");
+        assert!(load(&bare, &HashMap::new()).unwrap_err().0.contains("@frames"));
+        for bad in ["../pic.frames.png", "/etc/pic.frames.png", "pic.png", ".frames.png", "a\\b.frames.png", ".hidden.frames.png"] {
+            let text = IMAGE.replace("pic.frames.png", bad);
+            assert!(load(&text, &HashMap::new()).is_err(), "{} was accepted", bad);
+        }
+        // Ordinary formations are untouched.
+        let plain = "// @count 4\ntarget.set(i, 0, 0);\n";
+        let ex = load(plain, &HashMap::new()).unwrap();
+        assert!(ex.frames.is_none() && !ex.compiled.uses_frames);
+    }
+
+    #[test]
+    fn image_formations_load_their_frames_from_beside_them() {
+        let dir = TempDir::new("frames");
+        let f = dir.0.join("7-pic.formation.js");
+        std::fs::write(&f, IMAGE).unwrap();
+        // No frames file yet: it can't be drawn, and says why.
+        assert!(load_file(&f, &HashMap::new()).unwrap_err().0.contains("pic.frames.png"));
+        assert!(check_file(&f, &HashMap::new()).is_err());
+        let s = small_sheet();
+        std::fs::write(dir.0.join("pic.frames.png"), sheet::write(&s).unwrap()).unwrap();
+        let ex = load_file(&f, &HashMap::new()).unwrap();
+        assert_eq!(ex.sheet.as_deref(), Some(&s));
+        assert!(check_file(&f, &HashMap::new()).is_ok());
+        // A damaged frames file is refused by both.
+        std::fs::write(dir.0.join("pic.frames.png"), b"\x89PNG\r\n\x1a\nnope").unwrap();
+        assert!(load_file(&f, &HashMap::new()).is_err());
+        assert!(check_file(&f, &HashMap::new()).is_err());
+        // An ordinary formation needs nothing beside it.
+        let g = dir.0.join("0-plain.formation.js");
+        std::fs::write(&g, "// @count 4\ntarget.set(i, 0, 0);\n").unwrap();
+        assert!(load_file(&g, &HashMap::new()).unwrap().sheet.is_none());
+    }
+
+    /// An image formation's translated code, with the frames helpers, is valid WGSL (for
+    /// machines without a GPU to run the renderer's test).
+    #[test]
+    fn names_are_cleaned_fitted_and_slugged() {
+        assert_eq!(clean_name("  Sun\nconst x = 1;\t\u{7}set  "), "Sun const x = 1; set");
+        assert_eq!(clean_name("\n\r\t"), "");
+        assert_eq!(fit_name("Screenshot 2026 11 30 04 18 56 Firefox"), "Screenshot 2026 11");
+        assert_eq!(fit_name("Abcdefghijklmnopqrstuvwxyz"), "Abcdefghijklmnopqrst");
+        assert_eq!(fit_name("Breathing Lattice"), "Breathing Lattice");
+        assert!(fit_name(&"é".repeat(30)).chars().count() == NAME_MAX);
+        assert_eq!(slug("Sunset, 2!"), "sunset-2");
+        assert_eq!(slug("../../etc/passwd"), "etc-passwd");
+        assert_eq!(slug("a\"b'c`d$(e)"), "a-b-c-d-e");
+        assert_eq!(slug(".hidden"), "hidden");
+        assert_eq!(slug("日本"), "");
+    }
+
+    #[test]
+    fn small_image_formations_stay_whole() {
+        let mut ex = load(IMAGE, &HashMap::new()).unwrap();
+        ex.count = 32 * 32;
+        assert_eq!(ex.thinned_count(0.25), 1024);
+        ex.count = 64 * 64 * 4;
+        assert_eq!(ex.thinned_count(0.25), 64 * 64 * 4, "a 64 x 64 picture in four layers");
+        ex.count = 160 * 90 * 3;
+        assert_eq!(ex.thinned_count(0.25), 10800);
+        let mut plain = load("// @count 1000\ntarget.set(i, 0, 0);\n", &HashMap::new()).unwrap();
+        assert_eq!(plain.thinned_count(0.25), 250);
+        plain.count = 1;
+        assert_eq!(plain.thinned_count(0.02), 1);
+    }
+
+    #[test]
+    fn image_formations_compile() {
+        let ex = load(IMAGE, &HashMap::new()).unwrap();
+        let src = format!(
+            "{}\n{}\n{}\n@compute @workgroup_size(64) fn main() {{ formation(); }}",
+            wgsl::PRELUDE,
+            wgsl::FRAMES,
+            ex.compiled.wgsl
+        );
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("{}\n{}", e.emit_to_string(&src), ex.compiled.wgsl));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap();
     }
 
     /// Every one of Omasim's formations translates, and the result is valid WGSL.

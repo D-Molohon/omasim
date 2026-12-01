@@ -40,12 +40,14 @@ pub struct FrameUniform {
     pub crop_x: f32,
     pub crop_y: f32,
     pub m_vv: f32,
-    pub pad: [f32; 3],
+    pub jitter_reach: f32,
+    pub jitter_rate: f32,
+    pub shift: u32,
     /// The wallpaper darkened behind windows (see vk::Shade), in output pixels.
     pub shade: f32,
     pub shade_radius: f32,
     pub shade_count: u32,
-    pub pad2: f32,
+    pub formation_seed: f32,
     pub rects: [[f32; 4]; MAX_SHADE_RECTS],
 }
 
@@ -62,6 +64,9 @@ struct BlurUniform {
 
 const COMMON: &str = include_str!("shaders/common.wgsl");
 const FORMATION: &str = include_str!("shaders/formation.wgsl");
+/// Jitter's reach per unit, as a share of the camera's distance: a picture's dot at 100%
+/// is 0.00588 of its distance (50), and a jitter of 1 reaches 1.5 dots.
+pub const JITTER_REACH: f64 = 1.5 * 0.00588;
 const PHYSICS: &str = include_str!("shaders/physics.wgsl");
 const SCENE: &str = include_str!("shaders/scene.wgsl");
 const POST: &str = include_str!("shaders/post.wgsl");
@@ -151,6 +156,13 @@ pub fn particle_grow(sparseness: f64, scale: f64) -> f32 {
     (sparseness.max(1.0).powf(0.25) / scale.clamp(0.1, 1.0).powf(GROW_RES)) as f32
 }
 pub const GROW_RES: f64 = 1.0;
+
+/// `particle_grow` for a formation. An image formation (`// @frames`) lays its grid out
+/// from its particle count and sizes its dots to touch, so they're never enlarged further:
+/// that would blur the picture into blobs.
+pub fn particle_grow_for(export: &Export, sparseness: f64, scale: f64) -> f32 {
+    if export.frames.is_some() { 1.0 } else { particle_grow(sparseness, scale) }
+}
 
 /// The physics rate for a display: about 60 steps a second. On a display
 /// within 2% of a multiple of 60 Hz (59.95, 120, 240) it steps once every Nth refresh
@@ -256,6 +268,8 @@ pub struct Renderer {
     uniforms: Vec<Buffer>,
     blur_u: Vec<Buffer>,
     _storage: Vec<Buffer>,
+    /// The formation's frames (`wgsl::FRAMES`), or a placeholder with none.
+    sheet: Buffer,
     layouts: Vec<vk::DescriptorSetLayout>,
     formation_l: vk::DescriptorSetLayout,
     post_tex_l: vk::DescriptorSetLayout,
@@ -292,6 +306,15 @@ pub struct Renderer {
     /// Simulate and draw only every stride-th particle (performance mode's lighter wallpaper).
     stride: u32,
     grow: f32,
+    /// Jitter's reach (world units) and jumps a second.
+    jitter: (f32, f32),
+    /// Particles in use, up to `capacity`: resolution changes this as it moves. The rest
+    /// keep their place, undrawn, until they're used again.
+    active: u32,
+    /// Particles the buffers hold. They grow when more are asked for (see `grow`).
+    capacity: u32,
+    /// The next frame moves each particle with its target (the count changed).
+    shift: bool,
     square: bool,
     /// Places unsimulated particles on their targets in the next frame that steps (see
     /// physics.wgsl).
@@ -455,17 +478,60 @@ fn graphics_pipeline(
 
 fn formation_src(export: &Export) -> String {
     format!(
-        "{}\nconst LOOP_BUDGET: u32 = {}u;\n{}\n{}\n{}",
+        "{}\nconst LOOP_BUDGET: u32 = {}u;\n{}\n{}\n{}\n{}",
         COMMON,
         wgsl::LOOP_BUDGET,
         wgsl::PRELUDE,
+        wgsl::FRAMES,
         export.compiled.wgsl,
         FORMATION
     )
 }
 
+/// The GPU buffer of a formation's frames: its sheet, or the placeholder with no frames.
+fn sheet_buffer(gpu: &Rc<Gpu>, export: &Export) -> Result<Buffer, String> {
+    let words = match &export.sheet {
+        Some(s) => s.gpu_words(),
+        None => crate::sheet::NO_FRAMES.to_vec(),
+    };
+    let bytes: &[u8] = bytemuck::cast_slice(&words);
+    if bytes.len() as u64 > gpu.max_storage {
+        return Err(format!(
+            "the frames take {} MB; this GPU reads at most {} MB in one buffer",
+            bytes.len() >> 20,
+            gpu.max_storage >> 20
+        ));
+    }
+    Buffer::with_data(gpu, vk::BufferUsageFlags::STORAGE_BUFFER, bytes)
+}
+
 fn as_bytes(data: &[[f32; 4]]) -> &[u8] {
     bytemuck::cast_slice(data)
+}
+
+/// The particle buffers for `count` particles: targets, colours, then the ping-pong
+/// positions and velocities. Particles start scattered through a 100-unit cube, each
+/// with its target where it is, and fly into the formation.
+fn particle_buffers(gpu: &Rc<Gpu>, count: usize) -> Result<Vec<Buffer>, String> {
+    let mut rng = 0x9e3779b9u32;
+    let mut rand = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        rng as f32 / 4294967296.0
+    };
+    let start: Vec<[f32; 4]> = (0..count)
+        .map(|_| [(rand() - 0.5) * 100.0, (rand() - 0.5) * 100.0, (rand() - 0.5) * 100.0, 1.0])
+        .collect();
+    let zeros = vec![[0.0f32; 4]; count];
+    let green = wgsl::hex_to_linear(0x00ff88);
+    let colors0: Vec<[f32; 4]> = vec![[green[0] as f32, green[1] as f32, green[2] as f32, 1.0]; count];
+    // Copied from when the buffers grow (see `grow`), and read back by tests.
+    let sb = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
+    [&start, &colors0, &start, &start, &zeros, &zeros]
+        .iter()
+        .map(|data| Buffer::with_data(gpu, sb, as_bytes(data)))
+        .collect()
 }
 
 impl Renderer {
@@ -474,7 +540,6 @@ impl Renderer {
         let d = &g.device;
         let count = export.count as usize;
         let ub = vk::BufferUsageFlags::UNIFORM_BUFFER;
-        let sb = vk::BufferUsageFlags::STORAGE_BUFFER;
         let uniforms = (0..MAX_OUTPUTS)
             .map(|_| Buffer::mapped(&gpu, std::mem::size_of::<FrameUniform>() as u64, ub))
             .collect::<Result<Vec<_>, _>>()?;
@@ -482,33 +547,8 @@ impl Renderer {
             .map(|_| Buffer::mapped(&gpu, std::mem::size_of::<BlurUniform>() as u64, ub))
             .collect::<Result<Vec<_>, _>>()?;
 
-        // Particles start scattered through a 100-unit cube and fly into the formation.
-        let mut rng = 0x9e3779b9u32;
-        let mut rand = || {
-            rng ^= rng << 13;
-            rng ^= rng >> 17;
-            rng ^= rng << 5;
-            rng as f32 / 4294967296.0
-        };
-        let start: Vec<[f32; 4]> = (0..count)
-            .map(|_| {
-                [
-                    (rand() - 0.5) * 100.0,
-                    (rand() - 0.5) * 100.0,
-                    (rand() - 0.5) * 100.0,
-                    1.0,
-                ]
-            })
-            .collect();
-        let zeros = vec![[0.0f32; 4]; count];
-        let green = wgsl::hex_to_linear(0x00ff88);
-        let colors0: Vec<[f32; 4]> =
-            vec![[green[0] as f32, green[1] as f32, green[2] as f32, 1.0]; count];
-        // targets, colors, pos0, pos1, vel0, vel1
-        let storage = [&start, &colors0, &start, &start, &zeros, &zeros]
-            .iter()
-            .map(|data| Buffer::with_data(&gpu, sb, as_bytes(data)))
-            .collect::<Result<Vec<_>, _>>()?;
+        let sheet = sheet_buffer(&gpu, &export)?;
+        let storage = particle_buffers(&gpu, count)?;
         let (targets_b, colors_b, pos, vel) = (
             &storage[0],
             &storage[1],
@@ -522,7 +562,7 @@ impl Renderer {
         let u = vk::DescriptorType::UNIFORM_BUFFER;
         let s = vk::DescriptorType::STORAGE_BUFFER;
         let tex = vk::DescriptorType::SAMPLED_IMAGE;
-        let formation_l = set_layout(g, &[(u, cs), (s, cs), (s, cs)])?;
+        let formation_l = set_layout(g, &[(u, cs), (s, cs), (s, cs), (s, cs), (s, cs), (s, cs)])?;
         let physics_l = set_layout(g, &[(u, cs), (s, cs), (s, cs), (s, cs), (s, cs), (s, cs)])?;
         let frame_l = set_layout(g, &[(u, vs | fs)])?;
         let scene_l = set_layout(g, &[(s, vs), (s, vs), (s, vs)])?;
@@ -606,7 +646,7 @@ impl Renderer {
             d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .max_sets(32)
-                    .pool_sizes(&sizes(&[(u, 32), (s, 24)])),
+                    .pool_sizes(&sizes(&[(u, 32), (s, 32)])),
                 None,
             )
         }
@@ -643,6 +683,9 @@ impl Renderer {
             buf(formation_set, 0, u, &uniforms[0]),
             buf(formation_set, 1, s, targets_b),
             buf(formation_set, 2, s, colors_b),
+            buf(formation_set, 3, s, &sheet),
+            buf(formation_set, 4, s, pos[0]),
+            buf(formation_set, 5, s, pos[1]),
         ];
         for st in 0..2 {
             let dst = 1 - st;
@@ -708,6 +751,7 @@ impl Renderer {
             uniforms,
             blur_u,
             _storage: storage,
+            sheet,
             layouts: vec![formation_l, physics_l, frame_l, scene_l, post_tex_l, blur_l],
             formation_l,
             post_tex_l,
@@ -737,6 +781,10 @@ impl Renderer {
             step_debt: 0.0,
             stride: 1,
             grow: 1.0,
+            jitter: (0.0, 0.0),
+            active: count as u32,
+            capacity: count as u32,
+            shift: false,
             square: false,
             snap: 0,
             fence,
@@ -767,21 +815,131 @@ impl Renderer {
         }
     }
 
+    /// Every particle's colour and target (scale in w) as the formation last wrote them.
+    #[cfg(test)]
+    fn read_outputs(&self) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+        self.wait();
+        let read = |b: &Buffer| -> Vec<[f32; 4]> {
+            let out = Buffer::mapped(&self.gpu, b.size, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+            self.gpu
+                .one_time(|cmd| unsafe {
+                    self.gpu.device.cmd_copy_buffer(
+                        cmd,
+                        b.buf,
+                        out.buf,
+                        &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: b.size }],
+                    )
+                })
+                .unwrap();
+            bytemuck::cast_slice(out.read()).to_vec()
+        };
+        // storage holds targets, colours, then positions and velocities.
+        (read(&self._storage[1]), read(&self._storage[0]))
+    }
+
+    /// Both ping-pong position buffers (tests).
+    #[cfg(test)]
+    fn read_positions(&self) -> [Vec<[f32; 4]>; 2] {
+        let swap = |r: &Renderer, a: usize| {
+            let b = &r._storage[a];
+            let out = Buffer::mapped(&r.gpu, b.size, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+            r.gpu
+                .one_time(|cmd| unsafe {
+                    r.gpu.device.cmd_copy_buffer(cmd, b.buf, out.buf, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: b.size }]);
+                })
+                .unwrap();
+            bytemuck::cast_slice::<u8, [f32; 4]>(out.read()).to_vec()
+        };
+        self.wait();
+        [swap(self, 2), swap(self, 3)]
+    }
+
     /// Switches formation without resetting the particles, so they fly from the old
     /// formation into the new one. Returns false when it can't (a different particle
     /// count, or the shader failed to build); build a new Renderer then.
     pub fn set_export(&mut self, export: Export) -> bool {
-        if export.count != self.export.count {
+        if export.count > self.capacity && self.grow(export.count).is_err() {
             return false;
         }
         let Ok(p) = compute_pipeline(&self.gpu, self.formation_pl, &formation_src(&export)) else {
             return false;
         };
+        // The frames go with the formation (a placeholder for one without); the old ones
+        // stay bound until the GPU is done with them.
+        // Unchanged frames (a constant changed) stay on the GPU.
+        let same = matches!((&export.sheet, &self.export.sheet), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b));
+        let sheet = if !same && (export.sheet.is_some() || self.export.sheet.is_some()) {
+            match sheet_buffer(&self.gpu, &export) {
+                Ok(b) => Some(b),
+                Err(_) => {
+                    unsafe { self.gpu.device.destroy_pipeline(p, None) };
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
         self.invalidate();
+        if let Some(b) = sheet {
+            let info = [b.info()];
+            let w = vk::WriteDescriptorSet::default()
+                .dst_set(self.formation_set)
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&info);
+            unsafe { self.gpu.device.update_descriptor_sets(&[w], &[]) };
+            self.sheet = b;
+        }
         unsafe { self.gpu.device.destroy_pipeline(self.formation, None) };
         self.formation = p;
         self.export = export;
         true
+    }
+
+    /// Makes room for `n` particles, keeping every one there is as it is (place, speed,
+    /// target, colour): new buffers, the old ones copied into their start, and the
+    /// formation, physics and scene passes pointed at them. The new particles start where
+    /// their targets are, so they land in place when used (see formation.wgsl's shift).
+    fn grow(&mut self, n: u32) -> Result<(), String> {
+        if n <= self.capacity {
+            return Ok(());
+        }
+        let bytes = n as u64 * 16;
+        if bytes > self.gpu.max_storage {
+            return Err(format!("{} particles need more memory than the GPU gives one buffer", n));
+        }
+        let fresh = particle_buffers(&self.gpu, n as usize)?;
+        self.wait();
+        let old = self.capacity as u64 * 16;
+        self.gpu.one_time(|cmd| unsafe {
+            for (a, b) in self._storage.iter().zip(&fresh) {
+                self.gpu.device.cmd_copy_buffer(cmd, a.buf, b.buf, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: old }]);
+            }
+        })?;
+        let s = vk::DescriptorType::STORAGE_BUFFER;
+        let (t, c, p, v) = (&fresh[0], &fresh[1], [&fresh[2], &fresh[3]], [&fresh[4], &fresh[5]]);
+        let mut writes = vec![
+            (self.formation_set, 1, t),
+            (self.formation_set, 2, c),
+            (self.formation_set, 4, p[0]),
+            (self.formation_set, 5, p[1]),
+        ];
+        for st in 0..2 {
+            let (ps, ss) = (self.physics_sets[st], self.scene_sets[st]);
+            writes.extend([(ps, 1, t), (ps, 2, p[st]), (ps, 3, v[st]), (ps, 4, p[1 - st]), (ps, 5, v[1 - st])]);
+            writes.extend([(ss, 0, p[st]), (ss, 1, t), (ss, 2, c)]);
+        }
+        let infos: Vec<[vk::DescriptorBufferInfo; 1]> = writes.iter().map(|w| [w.2.info()]).collect();
+        let vw: Vec<_> = writes
+            .iter()
+            .zip(&infos)
+            .map(|(w, info)| vk::WriteDescriptorSet::default().dst_set(w.0).dst_binding(w.1).descriptor_type(s).buffer_info(info))
+            .collect();
+        self.invalidate();
+        unsafe { self.gpu.device.update_descriptor_sets(&vw, &[]) };
+        self._storage = fresh;
+        self.capacity = n;
+        Ok(())
     }
 
     fn make_targets(&mut self) -> Result<(), String> {
@@ -1064,7 +1222,7 @@ impl Renderer {
             bg: [e.bg[0] as f32, e.bg[1] as f32, e.bg[2] as f32, 1.0],
             time: p.time,
             dt,
-            count: e.count,
+            count: self.active,
             seed: self.seed,
             m_ee: m[0],
             m_ev: m[1],
@@ -1095,7 +1253,9 @@ impl Renderer {
             crop_x: crop.0,
             crop_y: crop.1,
             m_vv: m[3],
-            pad: [0.0; 3],
+            jitter_reach: self.jitter.0,
+            jitter_rate: self.jitter.1,
+            shift: if self.shift { self.state as u32 + 1 } else { 0 },
             shade: if n > 0 {
                 sh.amount.clamp(0.0, 1.0)
             } else {
@@ -1103,7 +1263,7 @@ impl Renderer {
             },
             shade_radius: sh.radius * sx,
             shade_count: n as u32,
-            pad2: 0.0,
+            formation_seed: e.seed as f32,
             rects,
         }
     }
@@ -1287,6 +1447,8 @@ impl Renderer {
                 c
             }
         };
+        // The formation pass runs every frame, so the move is done.
+        self.shift = false;
         if steps > 0 {
             self.snap = 0;
         }
@@ -1342,7 +1504,29 @@ impl Renderer {
 
     /// Particles simulated and drawn: all of them, or every stride-th.
     fn drawn(&self) -> u32 {
-        self.export.count.div_ceil(self.stride)
+        self.active.div_ceil(self.stride)
+    }
+
+    /// Uses `n` of the particles (at most the formation's count), live. Recorded frames
+    /// bake the count in, so a new one re-records them.
+    ///
+    /// The particles then move with their targets for a frame (see formation.wgsl). More
+    /// than the buffers hold grows them, straight to room for the formation's 200%, so
+    /// a slider moving up grows them once.
+    pub fn set_active(&mut self, n: u32) {
+        let n = n.max(1);
+        if n > self.capacity {
+            let room = self.export.count_at(200.0).max(n);
+            if let Err(e) = self.grow(room) {
+                eprintln!("omasim: {}", e);
+            }
+        }
+        let n = n.min(self.capacity);
+        if n != self.active {
+            self.active = n;
+            self.shift = true;
+            self.invalidate();
+        }
     }
 
     /// Thins the particles out (1 = all of them) and sizes the rest (see particle_grow).
@@ -1350,6 +1534,15 @@ impl Renderer {
     /// Square particles instead of discs.
     pub fn set_square(&mut self, square: bool) {
         self.square = square;
+    }
+
+    /// Jitter, 0 (none) to 10, for a camera `distance` away: as strong on
+    /// screen whatever the formation's size. At 2 a particle jumps up to 0.0176 x the
+    /// distance (3 dots of a picture at 100%), 17 times a second; at 10 five times as far,
+    /// 20 times a second (more and the springs couldn't follow).
+    pub fn set_jitter(&mut self, jitter: f64, distance: f64) {
+        let j = if jitter.is_finite() { jitter.clamp(0.0, 10.0) } else { 0.0 };
+        self.jitter = ((j * JITTER_REACH * distance) as f32, (2.0 + j * 7.5).min(20.0) as f32);
     }
 
     pub fn set_thinning(&mut self, stride: u32, grow: f32) {
@@ -2018,6 +2211,309 @@ mod tests {
 
     /// One frame drawn to targets of other shapes than the scene, each read back: the
     /// formation stays round and centred in all of them (OMASIM_TEST_OUT=dir saves them).
+    /// Two frames of 2x2 dots: frame 0 red, green, blue, clear; frame 1 white, grey,
+    /// yellow, black. Shows for 100 ms then 300 ms.
+    fn two_frames(indexed: bool) -> crate::sheet::Sheet {
+        use crate::sheet::{Pixels, Sheet};
+        let f0 = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0]];
+        let f1 = [[255, 255, 255, 255], [128, 128, 128, 255], [255, 255, 0, 255], [0, 0, 0, 255]];
+        let pixels = if indexed {
+            let pal = |f: &[[u8; 4]; 4]| {
+                let mut p = [0u8; 1024];
+                for (k, c) in f.iter().enumerate() {
+                    p[k * 4..k * 4 + 4].copy_from_slice(c);
+                }
+                p
+            };
+            // Frame 1's indices run backwards, so a mix-up between frames shows.
+            Pixels::Indexed {
+                index: vec![0, 1, 2, 3, 3, 2, 1, 0],
+                palettes: vec![pal(&f0), pal(&[f1[3], f1[2], f1[1], f1[0]])],
+                palette_of: vec![0, 1],
+            }
+        } else {
+            Pixels::Rgba(f0.iter().chain(f1.iter()).flatten().copied().collect())
+        };
+        Sheet { w: 2, h: 2, delays: vec![100, 300], pixels }
+    }
+
+    #[test]
+    fn image_formations_read_their_frames() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        // Dots 0-3 show the frame due now; dots 4-7 always frame 1; alpha sets the size.
+        let text = "// @count 8\n// @frames test.frames.png\nconst k = i % 4;\nconst f = i < 4 ? frame() : 1;\nconst c = pixel(k % 2, Math.floor(k / 2), f);\ntarget.set(i, 0, 0);\ncolor.setRGB(c[0], c[1], c[2]);\nsize(c[3]);\n";
+        let lin = |v: u8| v as f32 / 255.0;
+        let f0 = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0]];
+        let f1 = [[255, 255, 255, 255], [128, 128, 128, 255], [255, 255, 0, 255], [0, 0, 0, 255]];
+        let check = |r: &Renderer, now: &[[u8; 4]; 4], what: &str| {
+            let (colors, targets) = r.read_outputs();
+            for i in 0..8 {
+                let want = if i < 4 { now[i] } else { f1[i - 4] };
+                let got = colors[i];
+                for c in 0..3 {
+                    assert!((got[c] - lin(want[c])).abs() < 2e-3, "{}: dot {} {:?} want {:?}", what, i, got, want);
+                }
+                assert!((targets[i][3] - want[3] as f32 / 255.0).abs() < 2e-3, "{}: dot {} alpha", what, i);
+            }
+        };
+        for indexed in [false, true] {
+            let mut ex = crate::export::load(text, &Default::default()).unwrap();
+            assert!(ex.compiled.uses_frames);
+            ex.sheet = Some(std::sync::Arc::new(two_frames(indexed)));
+            let mut r = Renderer::new(gpu.clone(), ex, 64, 64).unwrap();
+            let cam = crate::camera::Camera::new(100.0, 0.0, 1.0);
+            let img = r.offscreen(64, 64).unwrap();
+            for (t, now) in [(0.05, &f0), (0.2, &f1), (0.399, &f1), (0.45, &f0), (40.1, &f1)] {
+                let p = FrameParams { time: t, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+                r.frame_offscreen(&img, &p).unwrap();
+                check(&r, now, &format!("indexed {} at {} s", indexed, t));
+            }
+            // Switching to the same formation without its frames file: every dot clear.
+            let bare = crate::export::load(text, &Default::default()).unwrap();
+            assert!(r.set_export(bare));
+            let p = FrameParams { time: 0.05, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+            r.frame_offscreen(&img, &p).unwrap();
+            let (colors, targets) = r.read_outputs();
+            assert!(colors.iter().take(8).all(|c| c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0));
+            assert!(targets.iter().take(8).all(|t| t[3] == 0.0));
+            // And back to frames: the new sheet is bound.
+            let mut again = crate::export::load(text, &Default::default()).unwrap();
+            again.sheet = Some(std::sync::Arc::new(two_frames(!indexed)));
+            assert!(r.set_export(again));
+            r.frame_offscreen(&img, &p).unwrap();
+            check(&r, &f0, "after switching back");
+        }
+    }
+
+    #[test]
+    fn resolution_changes_the_particles_drawn_live() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        // Each particle's target is its own z: the frame's time. Only the particles in use
+        // are given a target, so those with this frame's time are the ones drawn.
+        let text = "// @name G\n// @count 400\ntarget.set(i % 20, Math.floor(i / 20), time);\n";
+        let mut ex = crate::export::load(text, &Default::default()).unwrap();
+        // Room for 100%: 200% grows it.
+        ex.count = ex.at_resolution(100.0);
+        assert_eq!((ex.count, ex.count_at(200.0), ex.count_at(50.0)), (400, 1600, 100));
+        let mut r = Renderer::new(gpu, ex, 64, 64).unwrap();
+        let img = r.offscreen(64, 64).unwrap();
+        let cam = crate::camera::Camera::new(100.0, 0.0, 1.0);
+        let used = |r: &mut Renderer, res: f64, time: f32| {
+            r.set_active(r.export.count_at(res));
+            let p = FrameParams { time, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+            r.frame_offscreen(&img, &p).unwrap();
+            r.read_outputs().1.iter().filter(|t| (t[2] - time).abs() < 1e-3).count()
+        };
+        assert_eq!(used(&mut r, 100.0, 1.0), 400);
+        assert_eq!(used(&mut r, 50.0, 2.0), 100);
+        // Growing keeps every particle as it was.
+        let (before, targets) = (r.read_positions(), r.read_outputs().1);
+        r.set_active(r.export.count_at(200.0));
+        assert_eq!(r.capacity, 1600);
+        let (after, targets2) = (r.read_positions(), r.read_outputs().1);
+        for k in 0..2 {
+            assert_eq!(&before[k][..400], &after[k][..400]);
+        }
+        assert_eq!(&targets[..400], &targets2[..400]);
+        assert_eq!(used(&mut r, 200.0, 3.0), 1600);
+        assert_eq!(used(&mut r, 100.0, 4.0), 400);
+        assert_eq!(r.capacity, 1600, "grown once, kept");
+    }
+
+    #[test]
+    fn particles_keep_moving_after_a_resolution_change() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        // Soft springs (as Dipole Field's), targets running at 20 units a second, and
+        // rows spaced by the count (as Ocean Grid's grid is), so a new count moves them.
+        let text = "// @name M\n// @count 200\n// @physics elastic\n// @stiffness 5\n// @damping 0.14\ntarget.set(time * 20 + (i % 10), Math.floor(i / 10) * 200 / count, 0);\n";
+        let mut ex = crate::export::load(text, &Default::default()).unwrap();
+        ex.count = ex.at_resolution(200.0);
+        let mut r = Renderer::new(gpu, ex, 64, 64).unwrap();
+        let img = r.offscreen(64, 64).unwrap();
+        let cam = crate::camera::Camera::new(100.0, 0.0, 1.0);
+        let mut t = 0.0f32;
+        // The particles' mean speed along x over a frame.
+        let mut speed = |r: &mut Renderer| {
+            let n = r.active as usize;
+            let x = |r: &Renderer| { let p = r.read_positions(); (0..n).map(|i| p[0][i][0].max(p[1][i][0])).sum::<f32>() / n as f32 };
+            let before = x(r);
+            t += 1.0 / 30.0;
+            let p = FrameParams { time: t, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+            r.frame_offscreen(&img, &p).unwrap();
+            (x(r) - before) * 30.0
+        };
+        // Settled, at 100%.
+        r.set_active(r.export.count_at(100.0));
+        let settled = (0..150).map(|_| speed(&mut r)).last().unwrap();
+        // Down to 50% and on: the particles carry on at their speed, not from rest.
+        r.set_active(r.export.count_at(50.0));
+        let after: Vec<f32> = (0..10).map(|_| speed(&mut r)).collect();
+        eprintln!("settled {:.1}, after {:?}", settled, after);
+        // The first frame's mean jumps (the particles in use are different ones).
+        assert!(after[1..].iter().all(|v| (v / settled - 1.0).abs() < 0.05), "settled {:.1}, after {:?}", settled, after);
+        // And the rows are spaced for the new count at once (not flying over).
+        let targets = r.read_outputs().1;
+        let n = r.active as usize;
+        let off = r.read_positions().iter().map(|p| (0..n).map(|i| (p[i][1] - targets[i][1]).abs()).fold(0.0f32, f32::max)).fold(f32::MAX, f32::min);
+        assert!(off < 0.05, "{}", off);
+    }
+
+    #[test]
+    fn conduits_takes_new_paths_for_each_seed() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../formations/conduits.formation.js");
+        let targets = |seed: f64| {
+            let mut ex = crate::export::load_file(&path, &Default::default()).unwrap();
+            ex.count = 4000;
+            ex.seed = seed;
+            let mut r = Renderer::new(gpu.clone(), ex, 64, 64).unwrap();
+            let img = r.offscreen(64, 64).unwrap();
+            let cam = crate::camera::Camera::new(76.0, 38.0, 1.0);
+            let p = FrameParams { time: 30.0, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+            r.frame_offscreen(&img, &p).unwrap();
+            let (colors, targets) = r.read_outputs();
+            // How alike the pipes' hues are: 1 when all one hue, near 0 for the whole wheel.
+            let (mut x, mut y, mut n) = (0.0f32, 0.0f32, 0.0f32);
+            for (c, _) in colors.iter().zip(&targets).filter(|(c, t)| t[3] > 0.0 && c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]) > 0.05) {
+                let a = (3f32.sqrt() * (c[1] - c[2])).atan2(2.0 * c[0] - c[1] - c[2]);
+                (x, y, n) = (x + a.cos(), y + a.sin(), n + 1.0);
+            }
+            (targets, (x * x + y * y).sqrt() / n.max(1.0))
+        };
+        let alike = |seed: f64| targets(seed).1;
+        let targets = |seed: f64| targets(seed).0;
+        // A rainbow, but one showing in twenty all one colour.
+        let a: Vec<f32> = (0..200).map(|k| alike((k as f64 + 0.5) / 200.0)).collect();
+        let single = a.iter().filter(|v| **v > 0.97).count();
+        let rainbow = a.iter().filter(|v| **v < 0.5).count();
+        eprintln!("single {} rainbow {} of 200", single, rainbow);
+        assert!((3..=20).contains(&single) && single + rainbow == 200, "single {} rainbow {}", single, rainbow);
+        let (a, a2, b) = (targets(0.1), targets(0.1), targets(0.6));
+        let differ = |x: &Vec<[f32; 4]>, y: &Vec<[f32; 4]>| (0..4000).filter(|&i| (0..3).any(|k| (x[i][k] - y[i][k]).abs() > 1e-3)).count();
+        assert_eq!(differ(&a, &a2), 0, "the same seed draws the same pipes");
+        assert!(differ(&a, &b) > 3000, "another seed, other pipes: {}", differ(&a, &b));
+    }
+
+    #[test]
+    fn picture_jitter_is_as_strong_at_any_resolution() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        // A 400 x 300 picture (it holds 200%), turned face-on, shaken.
+        let mut png = vec![];
+        {
+            let mut e = png::Encoder::new(&mut png, 400, 300);
+            e.set_color(png::ColorType::Rgba);
+            e.write_header().unwrap().write_image_data(&vec![200u8; 400 * 300 * 4]).unwrap();
+        }
+        let prep = crate::image::prepare(&png, "x", &crate::image::Options::default()).unwrap();
+        let sheet = std::sync::Arc::new(crate::sheet::read(&prep.frames).unwrap());
+        // The mean distance each dot's target moves, for a resolution and jitter.
+        let shake_in = |text: &str, sheet: Option<std::sync::Arc<crate::sheet::Sheet>>, res: f64, jitter: f64, distance: f64| -> (f64, f64) {
+            let targets = |j: f64| {
+                let mut ex = crate::export::load(text, &Default::default()).unwrap();
+                ex.count = ex.at_resolution(res);
+                ex.sheet = sheet.clone();
+                let n = ex.count;
+                let mut r = Renderer::new(gpu.clone(), ex, 64, 64).unwrap();
+                r.set_jitter(j, distance);
+                let img = r.offscreen(64, 64).unwrap();
+                let cam = crate::camera::Camera::new(100.0, 0.0, 1.0);
+                let p = FrameParams { time: 3.0, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+                r.frame_offscreen(&img, &p).unwrap();
+                (r.read_outputs().1, n)
+            };
+            let ((still, n), (shaken, _)) = (targets(0.0), targets(jitter));
+            let drawn: Vec<usize> = (0..n as usize).filter(|&i| still[i][3] > 0.0).collect();
+            let d: f64 = drawn.iter().map(|&i| (0..3).map(|k| ((shaken[i][k] - still[i][k]) as f64).powi(2)).sum::<f64>().sqrt()).sum::<f64>() / drawn.len() as f64;
+            (d, still[drawn[0]][3] as f64)
+        };
+        let shake = |res: f64, jitter: f64| shake_in(&prep.formation, Some(sheet.clone()), res, jitter, 50.0);
+        let spacing = (64.0f64 / 326.0).min(36.0 / 245.0);
+        let unit = spacing * 2.0; // a dot at 100%
+        let (low, low_dot) = shake(25.0, 10.0);
+        let (usual, _) = shake(100.0, 10.0);
+        let (high, high_dot) = shake(200.0, 10.0);
+        let (two, _) = shake(100.0, 2.0);
+        eprintln!("jitter 10: {:.3} at 25%, {:.3} at 100%, {:.3} at 200%; 2 at 100%: {:.3}; a dot is {:.3}", low, usual, high, two, unit);
+        // Each axis moves up to reach, so a dot moves about 0.96 x reach on average.
+        let reach = |j: f64| j * 1.5 * unit;
+        for (got, j) in [(low, 10.0), (usual, 10.0), (high, 10.0), (two, 2.0)] {
+            assert!((got / (0.96 * reach(j)) - 1.0).abs() < 0.12, "{} vs {}", got, 0.96 * reach(j));
+        }
+        assert!(low_dot > high_dot * 6.0, "25% draws much bigger dots than 200%");
+        // Any formation shakes the same on screen: twice as far from twice the distance.
+        let (far, _) = shake_in("// @name B\n// @count 500\ntarget.set(i % 20, Math.floor(i / 20), 0);\n", None, 100.0, 10.0, 100.0);
+        assert!((far / (2.0 * 0.96 * reach(10.0)) - 1.0).abs() < 0.12, "{}", far);
+    }
+
+    #[test]
+    fn image_formations_sample_coarser_with_fewer_particles() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        use crate::sheet::{Pixels, Sheet};
+        // 8 x 4 pixels, each its own colour: red = x * 30, green = y * 60.
+        let (pw, ph) = (8u32, 4u32);
+        let mut px = vec![];
+        for y in 0..ph {
+            for x in 0..pw {
+                px.extend([(x * 30) as u8, (y * 60) as u8, 200, 255]);
+            }
+        }
+        let sheet = std::sync::Arc::new(Sheet { w: pw, h: ph, delays: vec![0], pixels: Pixels::Rgba(px) });
+        let text = crate::image::template("T", "t.frames.png", pw, ph, crate::picture::Kind::Png, 1, &crate::image::Options { layers: 1, ..Default::default() });
+        let lin = |v: u32| v as f32 / 255.0;
+        let spacing = (64.0f32 / 8.0).min(36.0 / 4.0);
+        // All 32 dots, then a quarter (every 2nd pixel each way), then 30 (a 7 x 4 grid,
+        // two left over).
+        for (count, gw, gh) in [(32u32, 8u32, 4u32), (8, 4, 2), (30, 7, 4)] {
+            let mut ex = crate::export::load(&text, &Default::default()).unwrap();
+            ex.count = count;
+            ex.sheet = Some(sheet.clone());
+            let mut r = Renderer::new(gpu.clone(), ex, 64, 64).unwrap();
+            let cam = crate::camera::Camera::new(100.0, 0.0, 1.0);
+            let img = r.offscreen(64, 64).unwrap();
+            // Face-on for the first 6 s of each turn.
+            let p = FrameParams { time: 3.0, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+            r.frame_offscreen(&img, &p).unwrap();
+            let (colors, targets) = r.read_outputs();
+            let (sx, sy) = (spacing * pw as f32 / gw as f32, spacing * ph as f32 / gh as f32);
+            for i in 0..count {
+                let t = targets[i as usize];
+                if i >= gw * gh {
+                    assert_eq!(t[3], 0.0, "{}: left-over dot {} is drawn", count, i);
+                    continue;
+                }
+                let (x, y) = (i % gw, i / gw);
+                // Its colour: the average of the pixels a quarter and three quarters across
+                // its cell of the picture, each way (either neighbour when one falls exactly
+                // on the edge between two: the GPU's division isn't exact).
+                let avgs = |n: u32, full: u32, grid: u32, step: u32| -> Vec<f32> {
+                    let at = |q: f32| {
+                        let v = (n as f32 + q) * full as f32 / grid as f32;
+                        let mut c = vec![v.floor() as u32];
+                        if v.fract() == 0.0 && v > 0.0 {
+                            c.push(v as u32 - 1);
+                        }
+                        c
+                    };
+                    let mut out = vec![];
+                    for a in at(0.25) {
+                        for b in at(0.75) {
+                            out.push((lin(a * step) + lin(b * step)) / 2.0);
+                        }
+                    }
+                    out
+                };
+                let c = colors[i as usize];
+                let (wr, wg) = (avgs(x, pw, gw, 30), avgs(y, ph, gh, 60));
+                let ok = wr.iter().any(|v| (c[0] - v).abs() < 2e-3) && wg.iter().any(|v| (c[1] - v).abs() < 2e-3);
+                assert!(ok, "{}: dot {} {:?} want {:?} {:?}", count, i, c, wr, wg);
+                let want_x = (x as f32 - (gw - 1) as f32 / 2.0) * sx;
+                let want_y = ((gh - 1) as f32 / 2.0 - y as f32) * sy;
+                assert!((t[0] - want_x).abs() < 1e-3 && (t[1] - want_y).abs() < 1e-3, "{}: dot {} at {:?}", count, i, t);
+                assert!((t[3] - sx.max(sy) / 0.3).abs() < 1e-3, "{}: dot {} size {}", count, i, t[3]);
+            }
+        }
+    }
+
     #[test]
     fn draws_one_frame_to_other_shapes() {
         let Ok(gpu) = Gpu::new(None) else { return };
@@ -2145,3 +2641,4 @@ mod tests {
         assert!((59..=61).contains(&n), "{}", n);
     }
 }
+

@@ -35,7 +35,57 @@ pub struct Compiled {
     pub effects: Vec<(String, Value)>,
     pub physics: Vec<(String, Value)>,
     pub sets_scale: bool,
+    /// Calls frame() or pixel(), so it needs an image formation's frames.
+    pub uses_frames: bool,
 }
+
+/// An image formation's frames (`// @frames`), read by `frame()` and `pixel()`. The
+/// renderer binds the sheet (see `sheet::gpu_words` for its layout) at binding 3, or a
+/// placeholder with no frames, in which case every pixel is clear.
+pub const FRAMES: &str = r#"
+@group(0) @binding(3) var<storage, read> sheet: array<u32>;
+
+// The frame showing at t seconds, going round the frames' delays.
+fn js_frame_at(t: f32) -> f32 {
+    let n = sheet[2];
+    let total = sheet[4];
+    if (n <= 1u || total == 0u) { return 0.0; }
+    let ms = u32(max(t, 0.0) * 1000.0) % total;
+    let ends = sheet[5];
+    var lo = 0u;
+    var hi = n - 1u;
+    while (lo < hi) {
+        let mid = (lo + hi) / 2u;
+        if (ms < sheet[ends + mid]) { hi = mid; } else { lo = mid + 1u; }
+    }
+    return f32(lo);
+}
+
+// A dot's colour, as the picture has it (0 to 1, not made linear), and alpha. Omasim
+// writes colours to the screen as they are, so these show the picture's own colours;
+// made linear, as three.js's setRGB would want, dark tones came out near black. (x, y)
+// counts from the top left; outside the picture, or with no frames, it's clear.
+fn js_pixel(x: f32, y: f32, f: f32) -> array<f32, 4> {
+    let w = sheet[0];
+    let h = sheet[1];
+    let n = sheet[2];
+    if (n == 0u || !(x >= 0.0) || !(y >= 0.0) || x >= f32(w) || y >= f32(h)) {
+        return array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    }
+    let fi = min(u32(max(f, 0.0)), n - 1u);
+    let dot = fi * w * h + u32(y) * w + u32(x);
+    var c: u32;
+    if (sheet[3] == 1u) {
+        let word = sheet[sheet[8] + dot / 4u];
+        let idx = (word >> ((dot % 4u) * 8u)) & 255u;
+        c = sheet[sheet[7] + sheet[sheet[6] + fi] * 256u + idx];
+    } else {
+        c = sheet[sheet[8] + dot];
+    }
+    let p = unpack4x8unorm(c);
+    return array<f32, 4>(p.r, p.g, p.b, p.a);
+}
+"#;
 
 /// Helpers the generated code calls, and the per-particle inputs and outputs. The host
 /// shader sets the inputs, calls `formation()`, and reads the outputs.
@@ -45,6 +95,7 @@ var<private> js_iu: u32;
 var<private> js_count: f32;
 var<private> js_countu: u32;
 var<private> js_time: f32;
+var<private> js_seed: f32;
 var<private> js_rand: u32;
 // Loop iterations this particle may still run this frame (see LOOP_BUDGET).
 var<private> js_budget: u32;
@@ -485,6 +536,9 @@ impl<'a> Gen<'a> {
             "i" => ("js_i".into(), Ty::Num),
             "count" | "COUNT" => ("js_count".into(), Ty::Num),
             "time" => ("js_time".into(), Ty::Num),
+            // 0 to 1, picked from the date and time the formation began showing (the same
+            // through its settings changing), so a formation can differ each time it's seen.
+            "seed" => ("js_seed".into(), Ty::Num),
             "Infinity" => (lit(f64::INFINITY), Ty::Num),
             "NaN" => (lit(f64::NAN), Ty::Num),
             _ => match self.consts.get(n) {
@@ -730,6 +784,24 @@ impl<'a> Gen<'a> {
                             })?,
                         };
                         Ok(Some((lit(v), Ty::Num)))
+                    }
+                    "frame" => {
+                        // frame(): the image formation's frame now; frame(t): at t seconds.
+                        self.out.uses_frames = true;
+                        let t = match args.first() {
+                            Some(a) => self.num(a)?,
+                            None => "js_time".to_string(),
+                        };
+                        Ok(Some((format!("js_frame_at({})", t), Ty::Num)))
+                    }
+                    "pixel" => {
+                        // pixel(x, y, frame): [r, g, b, a], the picture's own values, for color.setRGB.
+                        if args.len() != 3 {
+                            return e("pixel needs x, y and a frame: pixel(x, y, frame())");
+                        }
+                        self.out.uses_frames = true;
+                        let (x, y, f) = (self.num(&args[0])?, self.num(&args[1])?, self.num(&args[2])?);
+                        Ok(Some((format!("js_pixel({}, {}, {})", x, y, f), Ty::Arr(4))))
                     }
                     "parseFloat" | "Number" => Ok(Some((
                         self.num(args.first().ok_or_else(|| Error(n.clone()))?)?,

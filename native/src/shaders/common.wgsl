@@ -28,12 +28,12 @@ struct Frame {
     crop_x: f32,          // this output shows the middle crop_x × crop_y of the scene, so a
     crop_y: f32,          // mirrored screen of another shape fills without stretching
     m_vv: f32,            // and velocity from velocity
-    pad0: f32,
-    pad1: f32,
-    pad2: f32,
+    jitter_reach: f32,    // how far each particle's target jumps, in world units (0: none)
+    jitter_rate: f32,     // and how many times a second
+    shift: u32,           // 1, 2: move the particles with their targets (see formation.wgsl)
     shade: f32,           // how much of the wallpaper is hidden behind windows
     shade_radius: f32,    // their corner rounding, in output pixels
     shade_count: u32,
-    pad3: f32,
+    formation_seed: f32,  // the formation's `seed` (see wgsl.rs)
     rects: array<vec4f, 16>, // windows on this output, in its pixels: x0, y0, x1, y1
 }

@@ -4,6 +4,7 @@
 
 use crate::config::{self, Config, ExportOptions};
 use crate::export::{self, Export};
+use crate::sheet;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -86,7 +87,10 @@ pub struct State {
     pub config: Config,
     live_global: BTreeMap<String, f64>,
     /// The particle share the current formation was loaded with.
-    loaded_share: f64,
+    /// The formation showing's `seed`, picked from the clock each time one is shown.
+    seed: f64,
+    /// Reloading the same formation (a setting changed): it keeps its seed and clock.
+    reloading: bool,
     /// Hyprland's blur, off while the wallpaper moves.
     blur: crate::blur::Blur,
     live_export: BTreeMap<String, BTreeMap<String, f64>>,
@@ -100,6 +104,8 @@ pub struct State {
     pub saver_started: Option<Instant>,
     /// Bumped whenever the formation itself changes (export or const.* overrides).
     pub export_gen: u64,
+    /// Frames to reuse while formations reload for a constant's change.
+    reuse: export::Decoded,
     loaded: Option<Export>,
     pub backlight: Option<f64>,
     backlight_dev: Option<PathBuf>,
@@ -233,7 +239,8 @@ impl State {
             file_config: Config::default(),
             config: Config::default(),
             live_global: BTreeMap::new(),
-            loaded_share: 0.0,
+            seed: 0.0,
+            reloading: false,
             blur: Default::default(),
             live_export: BTreeMap::new(),
             rotation_start: Instant::now(),
@@ -247,6 +254,7 @@ impl State {
             saver: None,
             saver_started: None,
             export_gen: 0,
+            reuse: export::Decoded::new(),
             loaded: None,
             backlight: None,
             backlight_dev: pick_backlight(),
@@ -457,9 +465,7 @@ impl State {
             let stem = export::stem(&file).to_string();
             let consts: HashMap<String, f64> =
                 self.config.for_export(&stem).consts.into_iter().collect();
-            let loaded = std::fs::read_to_string(self.live_dir().join(&file))
-                .map_err(|e| e.to_string())
-                .and_then(|h| export::load(&h, &consts).map_err(|e| e.0));
+            let loaded = export::load_file_reusing(&self.live_dir().join(&file), &consts, &self.reuse).map_err(|e| e.0);
             match loaded.map(|e| self.thinned(e)) {
                 Ok(e) => {
                     self.next_gen += 1;
@@ -603,14 +609,14 @@ impl State {
         if self.performance_lite() {
             self.config.performance_particles.clamp(0.02, 1.0)
         } else {
-            self.config.particles.clamp(0.5, 1.0)
+            config::PARTICLES
         }
     }
 
     /// How much sparser than usual the particles are (1 normally), for drawing them larger
     /// so a thinned formation still reads.
     pub fn sparseness(&self) -> f64 {
-        (self.config.particles.clamp(0.5, 1.0) / self.particle_share()).max(1.0)
+        (config::PARTICLES / self.particle_share()).max(1.0)
     }
 
     /// How much of the wallpaper is hidden behind windows (none under the screensaver,
@@ -637,14 +643,6 @@ impl State {
         if self.colors_applied.is_some() {
             self.colors_applied = Some(None);
             self.sync_colors();
-        }
-    }
-
-    /// Reloads the formations when the particle share has changed (performance mode on or
-    /// off, its share moved).
-    fn sync_share(&mut self) {
-        if (self.particle_share() - self.loaded_share).abs() > 1e-9 && self.loaded.is_some() {
-            self.reload_formations();
         }
     }
 
@@ -863,9 +861,17 @@ impl State {
         )
     }
 
-    /// A formation with `particle_share` of its particles.
+    /// A formation with room for its density setting (100% at least) at the usual
+    /// particle share. The renderer uses as many as the density and the share in effect
+    /// ask for, live (see `Export::count_for`): performance mode's share and the density
+    /// slider change only what's drawn, never reloading the formation. It grows its room
+    /// when more are asked for, so a formation pays for 200% only once it's drawn at it.
     fn thinned(&self, mut e: export::Export) -> export::Export {
-        e.count = ((e.count as f64 * self.particle_share()).round() as u32).max(1);
+        e.seed = self.seed;
+        e.share = config::PARTICLES;
+        let r = self.config.for_export(&e.stem).density.max(100.0);
+        e.count = e.at_resolution(r);
+        e.count = e.thinned_count(e.share);
         e
     }
 
@@ -877,12 +883,12 @@ impl State {
             return;
         };
         let path = self.live_dir().join(file);
-        let consts: HashMap<String, f64> = self.current_options().consts.into_iter().collect();
-        self.loaded_share = self.particle_share();
-        match std::fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|h| export::load(&h, &consts).map_err(|e| e.0))
-        {
+        if !self.reloading {
+            self.seed = clock_seed();
+        }
+        let opts = self.current_options();
+        let consts: HashMap<String, f64> = opts.consts.clone().into_iter().collect();
+        match export::load_file_reusing(&path, &consts, &self.reuse).map_err(|e| e.0) {
             Ok(e) => self.loaded = Some(self.thinned(e)),
             Err(e) => eprintln!("omasim: {}: {}", file, e),
         }
@@ -976,11 +982,10 @@ impl State {
         self.exports.clear();
         self.unsupported.clear();
         for f in files {
-            let html = std::fs::read_to_string(self.live_dir().join(&f)).unwrap_or_default();
             let name = export::stem(&f);
             let consts: HashMap<String, f64> =
                 self.config.for_export(name).consts.into_iter().collect();
-            match export::load(&html, &consts) {
+            match export::check_file(&self.live_dir().join(&f), &consts) {
                 Ok(_) => self.exports.push(f),
                 Err(e) => {
                     eprintln!("omasim: {} can't be drawn natively: {}", f, e);
@@ -1015,7 +1020,8 @@ impl State {
             }
         );
         // Recompile only when the formation would come out different.
-        if !same || self.current_options().consts != before.0.consts || self.loaded.is_none() {
+        let now = self.current_options();
+        if !same || now.consts != before.0.consts || self.loaded.is_none() {
             self.load_current();
         }
     }
@@ -1026,17 +1032,16 @@ impl State {
             match k.as_str() {
                 "fps" => self.config.fps = *v,
                 "interval" => self.config.interval = *v as u64,
-                "follow_brightness" => self.config.follow_brightness = *v != 0.0,
-                "follow_colors" => self.config.follow_colors = *v != 0.0,
+                "dim_with_brightness" => self.config.follow_brightness = *v != 0.0,
+                "match_window_colors" => self.config.follow_colors = *v != 0.0,
                 "live_colors" => self.config.live_colors = *v != 0.0,
                 "pause_blur" => self.config.pause_blur = *v != 0.0,
-                "window_shade" => self.config.window_shade = *v,
+                "window_opacity" => self.config.window_shade = *v,
                 "particle_shape" => self.config.square = *v != 0.0,
-                "performance_motion" => self.config.performance_motion = *v != 0.0,
+                "performance_keep_moving" => self.config.performance_motion = *v != 0.0,
                 "performance_fps" => self.config.performance_fps = *v,
-                "particles" => self.config.particles = *v,
                 "performance_particles" => self.config.performance_particles = *v,
-                "performance_scale" => self.config.performance_scale = *v,
+                "performance_sharpness" => self.config.performance_scale = *v,
                 "brightness_floor" => self.config.brightness_floor = *v,
                 _ => {}
             }
@@ -1180,10 +1185,22 @@ impl State {
         // Formation code always places its particle through `target`; anything else on
         // the clipboard (a URL, a sentence) would otherwise become an empty formation.
         if !text.contains("target.") {
-            return Err("that isn't formation code: copy a .formation.js file, formation code, or an export".into());
+            return Err(format!("that isn't formation code or a picture: copy formation code, a .formation.js file, or {}", crate::picture::READS));
         }
+        // An image formation's frames come from beside the file it was given (`omasim
+        // image` makes both in a private folder), checked before anything is written.
+        let frames = match native.as_ref().and_then(|h| h.frames.clone()) {
+            Some(name) => {
+                let name = export::frames_name(&name).map_err(|e| e.0)?.to_string();
+                let from = Path::new(path).parent().unwrap_or(Path::new(".")).join(&name);
+                let bytes = std::fs::read(&from).map_err(|e| format!("{}: {}", name, e))?;
+                sheet::read(&bytes).map_err(|e| format!("{}: {}", name, e))?;
+                Some((name, bytes))
+            }
+            None => None,
+        };
         // Kept as it came: export pages as .html, everything else as a formation file.
-        let (body, ext) = if is_export {
+        let (mut body, ext) = if is_export {
             (
                 export::from_module(&text).unwrap_or_else(|| text.clone()),
                 ".html",
@@ -1226,16 +1243,13 @@ impl State {
                     })
                     .unwrap_or_else(|| "Imported formation".into())
             });
-        let slug: String = title
-            .to_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        let slug = slug
-            .split('-')
-            .filter(|p| !p.is_empty())
-            .collect::<Vec<_>>()
-            .join("-");
+        // Short enough for the bar widget's list, and only letters, digits and hyphens in
+        // the file name.
+        let title = export::fit_name(&title);
+        if native.is_some() {
+            body = set_name_line(&body, &title);
+        }
+        let slug = export::slug(&title);
         let slug = if slug.is_empty() {
             "imported".to_string()
         } else {
@@ -1257,6 +1271,17 @@ impl State {
             .map(|n| n + 1)
             .unwrap_or(0);
         let file = format!("{}-{}{}", number, slug, ext);
+        // The frames file is named after the formation, and the formation names it.
+        let frames = frames.map(|(old, bytes)| {
+            let new = format!("{}{}", slug, sheet::EXT);
+            body = body
+                .lines()
+                .map(|l| if l.trim() == format!("// @frames {}", old) { format!("// @frames {}", new) } else { l.to_string() })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            (new, bytes)
+        });
 
         let source = self.themes_dir.join(&self.theme).join("live");
         if !source.is_dir() {
@@ -1265,16 +1290,30 @@ impl State {
                 self.theme
             ));
         }
+        if let Some((name, _)) = &frames
+            && source.join(name).exists()
+        {
+            return Err(format!("the theme already has a frames file called {}", name));
+        }
         for dir in [source, self.live_dir()] {
-            let (tmp, dest) = (dir.join(format!(".{}.omasim-tmp", file)), dir.join(&file));
-            std::fs::write(&tmp, &body)
-                .and_then(|_| std::fs::rename(&tmp, &dest))
-                .map_err(|e| format!("couldn't write {}: {}", dest.display(), e))?;
+            // The frames first, so the formation never appears without them.
+            let mut files: Vec<(&str, &[u8])> = vec![];
+            if let Some((name, bytes)) = &frames {
+                files.push((name, bytes));
+            }
+            files.push((&file, body.as_bytes()));
+            for (f, data) in files {
+                let (tmp, dest) = (dir.join(format!(".{}.omasim-tmp", f)), dir.join(f));
+                std::fs::write(&tmp, data)
+                    .and_then(|_| std::fs::rename(&tmp, &dest))
+                    .map_err(|e| format!("couldn't write {}: {}", dest.display(), e))?;
+            }
         }
         let stem = export::stem(&file).to_string();
-        // A formation file's suggested camera becomes its omasim.toml table.
+        // A formation file's suggested camera (and a picture's starting jitter and
+        // resolution) becomes its omasim.toml table.
         if let Some(h) = &native {
-            let cam: Vec<(&str, f64)> = [("distance", h.distance), ("height", h.height)]
+            let cam: Vec<(&str, f64)> = [("distance", h.distance), ("height", h.height), ("jitter", h.jitter), ("density", h.start_density)]
                 .into_iter()
                 .filter_map(|(k, v)| Some((k, v?)))
                 .collect();
@@ -1443,6 +1482,17 @@ impl State {
         // (they are the same files, and `omarchy theme set` would replace them anyway).
         let mut trash: Vec<PathBuf> = vec![source.join("live").join(&file)];
         trash.extend(still_in(&source.join("backgrounds"), &stem));
+        // An image formation's frames go with it.
+        let frames = std::fs::read_to_string(source.join("live").join(&file))
+            .ok()
+            .and_then(|t| export::native_header(&t).and_then(|(h, _)| h.frames))
+            .filter(|n| export::frames_name(n).is_ok());
+        if let Some(n) = &frames {
+            let f = source.join("live").join(n);
+            if f.exists() {
+                trash.push(f);
+            }
+        }
         let ok = std::process::Command::new("gio")
             .arg("trash")
             .args(&trash)
@@ -1454,6 +1504,9 @@ impl State {
             return Err("couldn't move the formation to the trash (gio trash failed)".into());
         }
         let _ = std::fs::remove_file(self.live_dir().join(&file));
+        if let Some(n) = &frames {
+            let _ = std::fs::remove_file(self.live_dir().join(n));
+        }
         if let Some(p) = still_in(&self.theme_dir.join("backgrounds"), &stem) {
             let _ = std::fs::remove_file(p);
         }
@@ -1462,6 +1515,138 @@ impl State {
         self.reload();
         self.signature = self.compute_signature();
         Ok(())
+    }
+
+    /// Renames a formation: its name (`// @name`), and its files after it, in the installed
+    /// theme and the current copy, with its frames file and still, its settings section,
+    /// and any screen showing it. It keeps its place in the rotation and stays on screen
+    /// if it's showing. Returns its new name (the file's stem).
+    fn rename_formation(&mut self, name: &str, new_name: &str) -> Result<String, String> {
+        let file = self
+            .resolve(name)
+            .ok_or_else(|| format!("no formation called {}", name))?;
+        let title = export::clean_name(new_name);
+        if title.is_empty() {
+            return Err("the new name is empty".into());
+        }
+        if title.chars().count() > export::NAME_MAX {
+            return Err(format!("names can be up to {} characters", export::NAME_MAX));
+        }
+        let slug = export::slug(&title);
+        if slug.is_empty() {
+            return Err("the name needs a letter or a digit (A to Z, 0 to 9)".into());
+        }
+        let source = self.source_dir().ok_or_else(|| {
+            format!(
+                "theme {} isn't in ~/.config/omarchy/themes, so omasim can't change it",
+                self.theme
+            )
+        })?;
+        let stem = export::stem(&file).to_string();
+        let ext = file[stem.len()..].to_string();
+        // The rotation number stays in front, if it has one.
+        let number = stem.split(['-', '_']).next().filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        let new_stem = match number {
+            Some(n) => format!("{}-{}", n, slug),
+            None => slug.clone(),
+        };
+        let new_file = format!("{}{}", new_stem, ext);
+        if new_file != file
+            && let Some(other) = self.resolve(&new_stem).or_else(|| self.resolve(&slug))
+            && other != file
+        {
+            return Err(format!("the theme already has {}", export::stem(&other)));
+        }
+        let text = std::fs::read_to_string(source.join("live").join(&file))
+            .map_err(|e| format!("{}: {}", file, e))?;
+        let native = ext == export::NATIVE_EXT;
+        // An image formation's frames are renamed with it.
+        let frames = native
+            .then(|| export::native_header(&text).and_then(|(h, _)| h.frames))
+            .flatten()
+            .filter(|n| export::frames_name(n).is_ok());
+        let new_frames = frames.as_ref().map(|_| format!("{}{}", slug, sheet::EXT));
+        let mut body = if native { set_name_line(&text, &title) } else { text.clone() };
+        if let (Some(old), Some(new)) = (&frames, &new_frames) {
+            body = body
+                .split('\n')
+                .map(|l| if l.trim() == format!("// @frames {}", old) { format!("// @frames {}", new) } else { l.to_string() })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        let dirs = [source.join("live"), self.live_dir()];
+        if new_file != file {
+            for dir in &dirs {
+                if dir.join(&new_file).exists() {
+                    return Err(format!("{} is already there", new_file));
+                }
+            }
+        }
+        if let (Some(old), Some(new)) = (&frames, &new_frames)
+            && old != new
+            && dirs.iter().any(|d| d.join(new).exists())
+        {
+            return Err(format!("the theme already has a frames file called {}", new));
+        }
+        for dir in &dirs {
+            // Frames first, then the formation that names them, then the old file goes.
+            if let (Some(old), Some(new)) = (&frames, &new_frames)
+                && old != new
+                && dir.join(old).exists()
+            {
+                std::fs::rename(dir.join(old), dir.join(new)).map_err(|e| format!("{}: {}", old, e))?;
+            }
+            if !dir.join(&file).exists() {
+                continue;
+            }
+            let tmp = dir.join(format!(".{}.omasim-tmp", new_file));
+            std::fs::write(&tmp, &body)
+                .and_then(|_| std::fs::rename(&tmp, dir.join(&new_file)))
+                .map_err(|e| format!("{}: {}", new_file, e))?;
+            if new_file != file {
+                let _ = std::fs::remove_file(dir.join(&file));
+            }
+        }
+        if new_stem != stem {
+            for bg in [source.join("backgrounds"), self.theme_dir.join("backgrounds")] {
+                if let Some(p) = still_in(&bg, &stem) {
+                    let e = p.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+                    let _ = std::fs::rename(&p, bg.join(format!("{}.{}", new_stem, e)));
+                }
+            }
+            self.write_toml(|t| Config::rename_section(&t, &stem, &new_stem))?;
+            if self.config.screen_formations.iter().any(|(_, f)| *f == stem) {
+                let list: Vec<(String, String)> = self
+                    .config
+                    .screen_formations
+                    .iter()
+                    .map(|(s, f)| (s.clone(), if *f == stem { new_stem.clone() } else { f.clone() }))
+                    .collect();
+                let value = format!("\"{}\"", config::format_screens(&list));
+                self.write_global(|t| Config::update_text(&t, "", "screen_formations", &value))?;
+            }
+            if let Some(v) = self.sampled.remove(&stem) {
+                self.sampled.insert(new_stem.clone(), v);
+            }
+            if let Some(v) = self.live_export.remove(&stem) {
+                self.live_export.insert(new_stem.clone(), v);
+            }
+            // Under its new name it's the same formation: it stays where it is and, if
+            // it's showing, on screen.
+            for f in self.exports.iter_mut().chain(self.ordered.iter_mut()) {
+                if *f == file {
+                    f.clone_from(&new_file);
+                }
+            }
+            for (f, _) in self.unsupported.iter_mut() {
+                if *f == file {
+                    f.clone_from(&new_file);
+                }
+            }
+        }
+        self.reload();
+        self.signature = self.compute_signature();
+        Ok(new_stem)
     }
 
     /// Adds, removes, switches on or off one of the apps that turn performance mode on.
@@ -1582,6 +1767,7 @@ impl State {
     }
 
     fn set_option(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let key = config::canonical(key);
         if !self.active() {
             return Err("the current theme isn't live".into());
         }
@@ -1590,13 +1776,13 @@ impl State {
             ("particle_shape", "square") => 1.0,
             ("particle_shape", _) => return Err("particle_shape is circle or square".into()),
             (
-                "follow_brightness" | "follow_colors" | "live_colors" | "pause_blur"
-                | "performance_motion",
+                "dim_with_brightness" | "match_window_colors" | "live_colors" | "pause_blur"
+                | "performance_keep_moving",
                 "true",
             ) => 1.0,
             (
-                "follow_brightness" | "follow_colors" | "live_colors" | "pause_blur"
-                | "performance_motion",
+                "dim_with_brightness" | "match_window_colors" | "live_colors" | "pause_blur"
+                | "performance_keep_moving",
                 "false",
             ) => 0.0,
             _ => value
@@ -1614,8 +1800,8 @@ impl State {
             "brightness_floor" => {
                 self.live_global.insert(key.into(), v.clamp(0.0, 1.0));
             }
-            "follow_brightness" | "follow_colors" | "live_colors" | "pause_blur"
-            | "performance_motion" => {
+            "dim_with_brightness" | "match_window_colors" | "live_colors" | "pause_blur"
+            | "performance_keep_moving" => {
                 self.live_global
                     .insert(key.into(), if v != 0.0 { 1.0 } else { 0.0 });
             }
@@ -1626,16 +1812,13 @@ impl State {
             "performance_particles" => {
                 self.live_global.insert(key.into(), v.clamp(0.02, 1.0));
             }
-            "particles" => {
-                self.live_global.insert(key.into(), v.clamp(0.5, 1.0));
-            }
-            "window_shade" => {
+            "window_opacity" => {
                 self.live_global.insert(key.into(), v.clamp(0.0, 1.0));
             }
             "particle_shape" => {
                 self.live_global.insert(key.into(), v);
             }
-            "performance_scale" => {
+            "performance_sharpness" => {
                 self.live_global.insert(key.into(), v.clamp(0.25, 1.0));
             }
             _ => {
@@ -1654,28 +1837,39 @@ impl State {
             self.reload_formations();
         }
         // The particle count sizes its buffers.
-        self.sync_share();
         Ok(())
     }
 
     fn reset(&mut self) {
-        let consts_before = self.current_options().consts;
+        let before = self.current_options();
         self.live_global.clear();
         self.live_export.remove(&self.current_name());
         self.apply_overrides();
-        if self.current_options().consts != consts_before {
+        let now = self.current_options();
+        if now.consts != before.consts {
             self.reload_formations();
         }
-        self.sync_share();
     }
 
     /// Reloads the current formation and any screen's own, keeping the animation's place.
     fn reload_formations(&mut self) {
+        // The frames are the same (only constants changed): keep them rather than decode
+        // them again, many times a second while a slider moves.
+        let mut reuse = export::Decoded::new();
+        for ex in self.loaded.iter().chain(self.pinned.values().map(|(_, e)| e)) {
+            if let (Some(name), Some(s)) = (&ex.frames, &ex.sheet) {
+                reuse.insert(self.live_dir().join(name), s.clone());
+            }
+        }
+        self.reuse = reuse;
         let t = self.anim_ms;
+        self.reloading = true;
         self.load_current();
+        self.reloading = false;
         self.anim_ms = t;
         self.pinned.clear();
         self.prepare_views();
+        self.reuse.clear();
     }
 
     fn source_toml(&self) -> Option<PathBuf> {
@@ -1771,15 +1965,14 @@ impl State {
             "low_battery_level": self.config.low_battery_level,
             "performance_trigger": self.auto_started.clone().unwrap_or_default(),
             "performance_apps": self.config.performance_apps.iter().map(|a| json!({ "name": a.name, "on": a.on, "running": self.running_listed.contains(&a.name) })).collect::<Vec<_>>(),
-            "performance_motion": self.config.performance_motion,
+            "performance_keep_moving": self.config.performance_motion,
             "performance_fps": self.config.performance_fps,
-            "particles": self.config.particles,
             "performance_particles": self.config.performance_particles,
-            "performance_scale": self.config.performance_scale,
-            "follow_colors": self.config.follow_colors,
+            "performance_sharpness": self.config.performance_scale,
+            "match_window_colors": self.config.follow_colors,
             "live_colors": self.config.live_colors,
             "pause_blur": self.config.pause_blur,
-            "window_shade": self.config.window_shade,
+            "window_opacity": self.config.window_shade,
             "particle_shape": if self.config.square { "square" } else { "circle" },
             "screensaver": self.saver.is_some(),
             "elapsed_ms": self.anim_ms,
@@ -1790,17 +1983,20 @@ impl State {
             "next_in_s": self.next_in_s(),
             "fps": self.config.fps,
             "effective_fps": self.fps(),
-            "follow_brightness": self.config.follow_brightness,
+            "dim_with_brightness": self.config.follow_brightness,
             "backlight": self.backlight.unwrap_or(-1.0),
             "gain": self.gain(),
             "brightness_floor": self.config.brightness_floor,
             "unsaved": !self.live_global.is_empty() || !self.live_export.is_empty(),
             "cadence": { "refresh": refresh, "every": every, "effectiveFps": refresh / every as f64 },
             "renderer": "native",
+            // A picture's frames' resolution: the most its resolution reaches.
+            "picture": self.loaded.as_ref().and_then(|e| e.full).map(|f| json!({"full": f})),
             "unsupported": self.unsupported.iter().map(|(f, e)| json!({"file": f, "reason": e})).collect::<Vec<_>>(),
             "options": {
-                "brightness": o.brightness, "highlights": o.highlights, "distance": o.distance,
+                "brightness": o.brightness, "soften_highlights": o.highlights, "distance": o.distance,
                 "height": o.height, "orbit": o.orbit, "speed": o.speed,
+                "density": o.density, "jitter": o.jitter,
             },
         })
     }
@@ -1935,6 +2131,14 @@ impl State {
                 let r = self.delete_formation(name);
                 result(r, self)
             }
+            ["rename", name, new @ ..] if !new.is_empty() => match self.rename_formation(name, &new.join(" ")) {
+                Ok(n) => {
+                    let mut st = self.status();
+                    st["renamed"] = json!(n);
+                    st.to_string()
+                }
+                Err(e) => json!({ "error": e }).to_string(),
+            },
             ["import", path] => match self.import(path) {
                 Ok(name) => {
                     let mut st = self.status();
@@ -2006,7 +2210,6 @@ impl State {
             self.rotation_start = Instant::now();
             self.sync_colors();
         }
-        self.sync_share();
     }
 
     fn start_screensaver(&mut self) -> Result<(), String> {
@@ -2060,7 +2263,6 @@ impl State {
         self.children
             .retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
         self.scan_apps();
-        self.sync_share();
         self.sync_blur();
         self.end_performance_still();
         self.presample();
@@ -2110,6 +2312,11 @@ impl State {
     /// owe already tracks fullscreen windows, the lock screen, display power and battery;
     /// asking it keeps Omasim's pause rules identical to the video wallpaper's.
     fn poll_owe(&mut self) {
+        // Tests don't ask the desktop: a locked screen or a fullscreen window there would
+        // change what they see.
+        if cfg!(test) {
+            return;
+        }
         let Ok(out) = std::process::Command::new("owe").arg("status").output() else {
             return;
         };
@@ -2151,6 +2358,24 @@ fn by_number(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// A formation's still in a backgrounds/ folder: the first file named after it, any
 /// image type (`4-star-tunnel.webp`, `5-hypernova.png`).
+/// A formation's text with its `// @name` line saying `name` (which `export::clean_name`
+/// has made one line). Text with no such line in its header is left as it is.
+fn set_name_line(text: &str, name: &str) -> String {
+    let mut done = false;
+    let out: Vec<String> = text
+        .split('\n')
+        .map(|l| {
+            if !done && l.trim_start().starts_with("// @name") {
+                done = true;
+                format!("// @name {}", name)
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    out.join("\n")
+}
+
 fn still_in(dir: &Path, base: &str) -> Option<PathBuf> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
@@ -2166,6 +2391,19 @@ fn still_in(dir: &Path, base: &str) -> Option<PathBuf> {
         .collect();
     found.sort();
     found.into_iter().next()
+}
+
+/// 0 to 1 from the date and time, to the nanosecond (splitmix64's mix of it).
+fn clock_seed() -> f64 {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut z = n.wrapping_add(0x9e3779b97f4a7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 53) as f64
 }
 
 #[cfg(test)]
@@ -2279,20 +2517,44 @@ mod tests {
         assert_eq!(st["unsaved"], true);
         let st: Value = serde_json::from_str(&s.command("set bogus 1")).unwrap();
         assert!(st["error"].as_str().unwrap().contains("unknown"));
-        // Changing a const recompiles the formation.
+        // Changing a const recompiles the formation; it keeps its seed.
         let loaded_gen = s.export_gen;
+        let seed = s.loaded.as_ref().unwrap().seed;
+        assert!(seed > 0.0 && seed < 1.0);
         s.command("set const.arms 5");
         assert!(s.export_gen > loaded_gen);
-        // The particle share: 75% by default, and changing it reloads the formation.
+        assert_eq!(s.loaded.as_ref().unwrap().seed, seed, "a reload keeps the seed");
+        // Showing a formation again picks a new one.
+        s.command("next");
+        s.command("prev");
+        assert_ne!(s.loaded.as_ref().unwrap().seed, seed);
+        // The particle share is 75%, fixed (outside performance mode), and the formation
+        // has room for its resolution setting, 100% at least.
         let text = std::fs::read_to_string(s.live_dir().join(&s.exports[s.index])).unwrap();
         let full = export::native_header(&text).unwrap().0.count;
-        assert_eq!(s.loaded.as_ref().unwrap().count, full * 3 / 4);
-        let st: Value = serde_json::from_str(&s.command("set particles 0.5")).unwrap();
-        assert_eq!(st["particles"], 0.5);
-        assert_eq!(s.loaded.as_ref().unwrap().count, full / 2);
-        s.command("set particles 0.2");
-        assert_eq!(s.loaded.as_ref().unwrap().count, full / 2, "clamped to 50%");
-        s.command("set particles 0.75");
+        let ex = s.loaded.as_ref().unwrap();
+        assert_eq!((ex.count, ex.count_at(100.0)), (full * 3 / 4, full * 3 / 4));
+        assert!(s.command("set particles 0.5").contains("unknown setting"));
+        // Resolution changes what's drawn, not the formation (the renderer grows its room
+        // as it needs it), and jitter is drawn too.
+        let was = s.export_gen;
+        s.command("set density 50");
+        s.command("set jitter 4");
+        assert_eq!(s.export_gen, was, "resolution and jitter are live, not a reload");
+        assert!(s.loaded.as_ref().unwrap().count_at(50.0).abs_diff(full * 3 / 16) <= 1);
+        let st: Value = serde_json::from_str(&s.command("set density 150")).unwrap();
+        assert_eq!((st["options"]["density"].as_f64(), st["options"]["jitter"].as_f64()), (Some(150.0), Some(4.0)));
+        // `resolution`, its old name, still sets it, saved as density.
+        s.command("set resolution 140");
+        assert_eq!(s.current_options().density, 140.0);
+        assert!(s.live_export[&s.current_name()].contains_key("density") && !s.live_export[&s.current_name()].contains_key("resolution"));
+        s.command("set density 150");
+        assert_eq!(s.export_gen, was);
+        // Loaded again, it's given room for 150%.
+        s.command("set const.arms 6");
+        let ex = s.loaded.as_ref().unwrap();
+        assert!(ex.count.abs_diff(full * 3 / 4 * 9 / 4) <= 1, "{}", ex.count);
+        s.command("reset");
         // Low battery: on at the level while on battery, a manual "off" holds until it
         // recovers, the charger ends it, and --always turns the switch off for good.
         use crate::battery::Reading;
@@ -2339,15 +2601,18 @@ mod tests {
         s.command("performance off");
         s.apply_battery(None);
         // Performance mode's share is a real count too: 50% and 51% differ by 1%, not 2x.
+        // It's drawn live, like density: turning performance mode on and off, or moving
+        // its share, never reloads the formation (its clock, camera and particles carry on).
+        let was = s.export_gen;
         s.command("performance on");
         assert_eq!(
-            s.loaded.as_ref().unwrap().count,
+            s.loaded.as_ref().unwrap().count_for(100.0, s.particle_share()),
             (full as f64 * 0.25).round() as u32
         );
         s.command("set performance_particles 0.5");
-        let half = s.loaded.as_ref().unwrap().count;
+        let half = s.loaded.as_ref().unwrap().count_for(100.0, s.particle_share());
         s.command("set performance_particles 0.51");
-        let more = s.loaded.as_ref().unwrap().count;
+        let more = s.loaded.as_ref().unwrap().count_for(100.0, s.particle_share());
         assert_eq!(
             (half, more),
             (
@@ -2357,7 +2622,8 @@ mod tests {
         );
         assert!(s.sparseness() > 1.0 && s.sparseness() < 2.0);
         s.command("performance off");
-        assert_eq!(s.loaded.as_ref().unwrap().count, full * 3 / 4);
+        assert_eq!(s.export_gen, was, "performance mode changes what's drawn, not the formation");
+        assert_eq!(s.loaded.as_ref().unwrap().count_for(100.0, s.particle_share()), full * 3 / 4);
         assert_eq!(s.sparseness(), 1.0);
         let st: Value = serde_json::from_str(&s.command("set performance_particles 0.5")).unwrap();
         assert_eq!(st["performance_particles"], 0.5);
@@ -2366,7 +2632,7 @@ mod tests {
         assert_eq!(st["performance_particles"], 0.25);
         assert_eq!(st["options"]["speed"], 1.0);
         let st: Value = serde_json::from_str(&s.command("screensaver")).unwrap();
-        assert_eq!(st["screensaver"], true);
+        assert_eq!(st["screensaver"], true, "{}", st);
         s.dismiss_screensaver();
         assert!(matches!(s.saver, Some(Saver::Out { .. })));
     }
@@ -2588,5 +2854,105 @@ mod tests {
             toml
         );
         assert_eq!(s.current_options().distance, 64.0);
+
+        // An image formation, as `omasim image` hands it over: its frames file comes too,
+        // renamed after the formation, which is changed to name it.
+        let dir = tmp.0.join("handover");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sheet = crate::sheet::Sheet {
+            w: 2,
+            h: 1,
+            delays: vec![100, 100],
+            pixels: crate::sheet::Pixels::Rgba(vec![255; 16]),
+        };
+        let frames = crate::sheet::write(&sheet).unwrap();
+        std::fs::write(dir.join(crate::image::FRAMES_FILE), &frames).unwrap();
+        let text = crate::image::template("Tiny Gif", crate::image::FRAMES_FILE, 2, 1, crate::picture::Kind::Gif, 2, &crate::image::Options { layers: 3, ..Default::default() });
+        let f = dir.join("image.formation.js");
+        std::fs::write(&f, &text).unwrap();
+        let st: Value = serde_json::from_str(&s.command(&format!("import {}", f.display()))).unwrap();
+        let tiny = format!("{}-tiny-gif", total + 2);
+        assert_eq!(st["imported"], tiny.as_str(), "{}", st);
+        for d in ["theme/live", "themes/test-theme/live"] {
+            let d = tmp.0.join(d);
+            assert_eq!(std::fs::read(d.join("tiny-gif.frames.png")).unwrap(), frames);
+            let t = std::fs::read_to_string(d.join(format!("{}.formation.js", tiny))).unwrap();
+            assert!(t.contains("\n// @frames tiny-gif.frames.png\n"), "{}", t);
+        }
+        assert_eq!(s.current_name(), tiny);
+        // Its resolution and jitter are settings like any formation's. Jitter needs no
+        // rebuild; resolution rebuilds it with the frames it had (not decoded again).
+        let st: Value = serde_json::from_str(&s.command("status")).unwrap();
+        assert_eq!(st["picture"]["full"], 1.0, "a 2 x 1 picture holds little: {}", st["picture"]);
+        assert_eq!((st["options"]["jitter"].as_f64(), st["options"]["density"].as_f64()), (Some(0.0), Some(100.0)));
+        let (was, frames_before) = (s.export_gen, s.loaded.as_ref().unwrap().sheet.clone().unwrap());
+        let st: Value = serde_json::from_str(&s.command("set jitter 7")).unwrap();
+        assert_eq!(st["options"]["jitter"], 7.0, "{}", st["options"]);
+        assert_eq!(s.export_gen, was, "jitter is drawn, not compiled in");
+        let st: Value = serde_json::from_str(&s.command("set density 50")).unwrap();
+        assert_eq!(st["options"]["density"], 50.0);
+        assert_eq!(s.export_gen, was, "resolution is drawn live too");
+        // A const change rebuilds it with the frames it had (not decoded again).
+        s.command("set const.anything 1");
+        assert!(s.export_gen > was);
+        assert!(std::sync::Arc::ptr_eq(s.loaded.as_ref().unwrap().sheet.as_ref().unwrap(), &frames_before));
+        s.command("reset");
+        // Without its frames file it's refused, and nothing is written.
+        std::fs::remove_file(dir.join(crate::image::FRAMES_FILE)).unwrap();
+        std::fs::write(&f, text.replace("Tiny Gif", "Lost Gif")).unwrap();
+        let st: Value = serde_json::from_str(&s.command(&format!("import {}", f.display()))).unwrap();
+        assert!(st["error"].as_str().unwrap().contains("image.frames.png"), "{}", st);
+        assert!(!tmp.0.join(format!("theme/live/{}-lost-gif.formation.js", total + 3)).exists());
+        // A damaged one too.
+        std::fs::write(dir.join(crate::image::FRAMES_FILE), b"nope").unwrap();
+        let st: Value = serde_json::from_str(&s.command(&format!("import {}", f.display()))).unwrap();
+        assert!(st["error"].is_string(), "{}", st);
+
+        // Renaming: its files, frames, still and settings follow, in both copies, and it
+        // stays on screen in its place.
+        let number = total + 2;
+        let bg = tmp.0.join("themes/test-theme/backgrounds");
+        std::fs::create_dir_all(&bg).unwrap();
+        std::fs::write(bg.join(format!("{}.png", tiny)), b"still").unwrap();
+        s.command("set distance 41");
+        s.command("save");
+        let place = s.exports.iter().position(|f| f.starts_with(&tiny)).unwrap();
+        let st: Value = serde_json::from_str(&s.command(&format!("rename {} My  Picture, 2!", tiny))).unwrap();
+        let new = format!("{}-my-picture-2", number);
+        assert_eq!(st["renamed"], new.as_str(), "{}", st);
+        assert_eq!(s.current_name(), new);
+        assert_eq!(s.exports.iter().position(|f| f.starts_with(&new)), Some(place));
+        for d in ["theme/live", "themes/test-theme/live"] {
+            let d = tmp.0.join(d);
+            assert!(!d.join(format!("{}.formation.js", tiny)).exists());
+            assert!(!d.join("tiny-gif.frames.png").exists());
+            assert_eq!(std::fs::read(d.join("my-picture-2.frames.png")).unwrap(), frames);
+            let t = std::fs::read_to_string(d.join(format!("{}.formation.js", new))).unwrap();
+            assert!(t.starts_with("// @name My Picture, 2!\n"), "{}", t);
+            assert!(t.contains("\n// @frames my-picture-2.frames.png\n"), "{}", t);
+            let toml = std::fs::read_to_string(d.join("omasim.toml")).unwrap();
+            assert!(toml.contains(&format!("[{}]", new)) && !toml.contains(&format!("[{}]", tiny)), "{}", toml);
+        }
+        assert_eq!(std::fs::read(bg.join(format!("{}.png", new))).unwrap(), b"still");
+        assert_eq!(s.current_options().distance, 41.0, "its settings came with it");
+        // What a name can't be.
+        let err = |s: &mut State, cmd: &str| -> String {
+            let st: Value = serde_json::from_str(&s.command(cmd)).unwrap();
+            st["error"].as_str().unwrap_or_else(|| panic!("{} gave {}", cmd, st)).to_string()
+        };
+        assert!(err(&mut s, &format!("rename {} Twenty one characters", new)).contains("up to 20"));
+        assert!(err(&mut s, &format!("rename {} 日本", new)).contains("a letter or a digit"));
+        assert!(err(&mut s, &format!("rename {} hypernova", new)).contains("already has 5-hypernova"));
+        assert!(err(&mut s, "rename nothing-here New").contains("no formation"));
+        assert!(s.rename_formation(&new, "\u{7}\n").unwrap_err().contains("empty"));
+        // A new line can't add a line of code to the file; only letters, digits and
+        // hyphens reach its name.
+        let r = s.rename_formation(&new, "Ok\nx = 1; ../..").unwrap();
+        assert_eq!(r, format!("{}-ok-x-1", number));
+        let t = std::fs::read_to_string(tmp.0.join(format!("theme/live/{}.formation.js", r))).unwrap();
+        assert!(t.starts_with("// @name Ok x = 1; ../..\n"), "{}", t);
+        // The same name in other letters just renames it in place.
+        let r2 = s.rename_formation(&r, "OK X 1").unwrap();
+        assert_eq!(r2, r);
     }
 }

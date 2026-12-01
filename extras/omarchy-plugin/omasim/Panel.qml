@@ -54,6 +54,9 @@ Panel {
 
   // The formation whose delete button has been clicked once (a second click deletes).
   property string armedDelete: ""
+  // The formation whose name is being edited in the formations list.
+  property string renaming: ""
+  readonly property var picture: status.picture || null
   Timer { id: disarmTimer; interval: 3000; onTriggered: root.armedDelete = "" }
 
   // Commands run one at a time, so each one's answer can be read: the daemon replies
@@ -159,7 +162,7 @@ Panel {
     }
     // One word, so it fits beside the hold and the buttons; the auto button's colour says
     // whether an app turned it on.
-    if (root.performance) parts.push(root.status.performance_battery ? strings.t("LOW BATTERY") : root.status.performance_motion ? strings.t("PERFORMANCE") : strings.t("FROZEN"))
+    if (root.performance) parts.push(root.status.performance_battery ? strings.t("LOW BATTERY") : root.status.performance_keep_moving ? strings.t("PERFORMANCE") : strings.t("FROZEN"))
     else if (root.status.paused) parts.push(strings.t("PAUSED · %1").arg(strings.t(String(root.status.pause_reason)).toUpperCase()))
     return parts.join(" · ")
   }
@@ -193,7 +196,7 @@ Panel {
   implicitHeight: button.implicitHeight
 
   Component.onCompleted: refresh()
-  onOpenedChanged: if (opened) { view = "main"; refresh() }
+  onOpenedChanged: if (opened) { view = "main"; renaming = ""; refresh() }
 
   Timer {
     interval: 1000
@@ -205,25 +208,47 @@ Panel {
   Timer { id: refreshSoon; interval: 150; onTriggered: root.refresh() }
 
   // Import from the clipboard: a formation file or formation code (exports from
-  // particles.casberry.in are read too, for the user's own use). Omasim checks it can draw it, adds it to the theme and shows it.
+  // particles.casberry.in are read too, for the user's own use), or a picture or GIF (a
+  // copied image, or a copied image file). Omasim checks it can draw it, adds it to the
+  // theme and shows it. A copied image is taken as the image, not any text offered with it.
   Process {
     id: importProc
-    command: ["sh", "-c", "wl-paste --no-newline 2>/dev/null | omasim import - 2>&1"]
+    command: ["sh", "-c", "t=$(wl-paste --list-types 2>/dev/null | grep -m1 -xE '(image/(png|apng|jpeg|gif|webp|svg\\+xml|bmp|tiff|qoi|x-icon|vnd\\.microsoft\\.icon|x-tga|x-portable-[a-z]+)|video/(mp4|quicktime|webm|x-matroska|x-msvideo))'); if [ -n \"$t\" ]; then wl-paste --type \"$t\"; else wl-paste --no-newline; fi 2>/dev/null | omasim import - 2>&1"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: {
-        var out = String(text || "").trim()
-        try {
-          var r = JSON.parse(out.split("\n").pop())
-          root.importFailed = !!r.error
-          root.importMessage = r.error ? r.error : strings.t("Added %1").arg(root.prettyName(r.imported))
-        } catch (e) {
-          root.importFailed = true
-          root.importMessage = out.replace(/^omasim: /, "") || "Import failed"
-        }
-        root.refresh()
-      }
+      onStreamFinished: root.importFinished(text)
     }
+  }
+
+  // Import a picture or GIF chosen in the desktop's file picker (the XDG portal's, as
+  // Omarchy's apps open it). It lives with the bar widget, not the popup, so it carries
+  // on if the popup closes while the picker has focus; the outcome shows on reopening.
+  Process {
+    id: pickProc
+    command: ["sh", "-c", "omasim pick 2>&1"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.importFinished(text)
+    }
+  }
+
+  // An import's last line is the daemon's answer (or {"cancelled":true} from the picker);
+  // anything before it is a note, or the error when there's no answer.
+  function importFinished(text) {
+    var out = String(text || "").trim()
+    try {
+      var r = JSON.parse(out.split("\n").pop())
+      if (r.cancelled) {
+        root.importMessage = ""
+        return
+      }
+      root.importFailed = !!r.error
+      root.importMessage = r.error ? r.error : strings.t("Added %1").arg(root.prettyName(r.imported))
+    } catch (e) {
+      root.importFailed = true
+      root.importMessage = out.split("\n").pop().replace(/^omasim: /, "") || strings.t("Import failed")
+    }
+    root.refresh()
   }
 
   Process {
@@ -241,6 +266,19 @@ Panel {
       }
     }
     onExited: function(code) { if (code !== 0) root.available = false }
+  }
+
+  // Clicking the icon twice quickly makes a double-click, which the icon doesn't take, so
+  // it would fall through to the bar's strip, where a double-click steps the bar's
+  // background (clear, glassy, opaque). This takes it first, under the icon only. Taken,
+  // a double-click's second click isn't a click any more, so it does what that click
+  // would have.
+  MouseArea {
+    anchors.fill: parent
+    z: -1
+    acceptedButtons: Qt.LeftButton
+    onPressed: function(mouse) { mouse.accepted = false }
+    onDoubleClicked: function(mouse) { mouse.accepted = true; root.toggle() }
   }
 
   BarIconButton {
@@ -846,7 +884,43 @@ Panel {
                   anchors.right: orderButtons.left
                   anchors.rightMargin: Style.space(8)
                   anchors.verticalCenter: parent.verticalCenter
+                  // Renaming: the name becomes a box (Enter renames, Esc or leaving it
+                  // cancels), at most 20 characters so it fits this list.
+                  Rectangle {
+                    visible: root.renaming === modelData.name
+                    width: parent.width
+                    height: renameField.implicitHeight + Style.space(8)
+                    radius: Math.min(4, Style.cornerRadius)
+                    color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.08)
+                    border.width: 1
+                    border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.5)
+                    TextInput {
+                      id: renameField
+                      anchors.fill: parent
+                      anchors.leftMargin: Style.space(6)
+                      anchors.rightMargin: Style.space(6)
+                      verticalAlignment: TextInput.AlignVCenter
+                      color: root.fg
+                      selectionColor: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.3)
+                      font.family: root.bar.fontFamily
+                      font.pixelSize: Style.font.body
+                      maximumLength: 20
+                      clip: true
+                      selectByMouse: true
+                      onVisibleChanged: if (visible) { text = root.prettyName(modelData.name); selectAll(); forceActiveFocus() }
+                      onActiveFocusChanged: if (!activeFocus && root.renaming === modelData.name) root.renaming = ""
+                      onAccepted: {
+                        var n = text.trim()
+                        root.renaming = ""
+                        if (n.length && n !== root.prettyName(modelData.name)) root.run(["rename", modelData.name].concat(n.split(/\s+/)))
+                      }
+                      Keys.onEscapePressed: function(event) { root.renaming = ""; event.accepted = true }
+                      Keys.onLeftPressed: function(event) { cursorPosition = Math.max(0, cursorPosition - 1); event.accepted = true }
+                      Keys.onRightPressed: function(event) { cursorPosition = Math.min(length, cursorPosition + 1); event.accepted = true }
+                    }
+                  }
                   Text {
+                    visible: root.renaming !== modelData.name
                     // With a screen picked, the dot marks what that screen shows.
                     readonly property bool shown: root.screenTarget !== "" ? (root.screenShows(root.screenTarget) || {}).formation === modelData.name : !!modelData.current
                     text: (shown ? "● " : "") + root.prettyName(modelData.name)
@@ -883,6 +957,13 @@ Panel {
                   anchors.rightMargin: Style.space(6)
                   anchors.verticalCenter: parent.verticalCenter
                   spacing: Style.space(2)
+                  PanelActionButton {
+                    iconText: "󰏫"
+                    tooltipText: strings.t("Rename")
+                    foreground: root.renaming === modelData.name ? root.fg : root.dim
+                    hoverColor: root.fg
+                    onClicked: root.renaming = root.renaming === modelData.name ? "" : modelData.name
+                  }
                   PanelActionButton {
                     iconText: "󰁝"
                     tooltipText: strings.t("Earlier in the rotation")
@@ -934,7 +1015,9 @@ Panel {
             Item {
               visible: root.available && !!root.status.theme
               width: parent.width
-              implicitHeight: importButton.implicitHeight + (importNote.visible ? importNote.implicitHeight + Style.space(4) : 0)
+              implicitHeight: importButton.implicitHeight + (importNote.visible ? importNote.implicitHeight + Style.space(6) : 0)
+              readonly property bool busy: importProc.running || pickProc.running
+              // The last import's outcome, under both buttons.
               Text {
                 id: importNote
                 visible: root.importMessage !== ""
@@ -945,9 +1028,20 @@ Panel {
                 font.pixelSize: Style.font.caption
                 wrapMode: Text.Wrap
                 anchors.left: parent.left
-                anchors.right: importButton.left
-                anchors.rightMargin: Style.space(8)
-                anchors.verticalCenter: importButton.verticalCenter
+                anchors.right: parent.right
+                anchors.top: importButton.bottom
+                anchors.topMargin: Style.space(6)
+              }
+              Button {
+                id: pickButton
+                anchors.left: parent.left
+                text: pickProc.running ? strings.t("Choosing…") : strings.t("Open image…")
+                iconText: "󰋩"
+                foreground: root.fg
+                fontFamily: root.bar.fontFamily
+                bordered: true
+                tooltipText: strings.t("Choose a picture or GIF to turn into a formation")
+                onClicked: if (!parent.busy) { root.importMessage = ""; pickProc.running = true }
               }
               Button {
                 id: importButton
@@ -957,10 +1051,11 @@ Panel {
                 foreground: root.fg
                 fontFamily: root.bar.fontFamily
                 bordered: true
-                tooltipText: strings.t("Copy a .formation.js file or formation code, then click here")
-                onClicked: if (!importProc.running) { root.importMessage = ""; importProc.running = true }
+                tooltipText: strings.t("Copy formation code, a .formation.js file, or a picture or GIF, then click here")
+                onClicked: if (!parent.busy) { root.importMessage = ""; importProc.running = true }
               }
             }
+
           }
 
           // ---------- Main view: the settings ----------
@@ -972,7 +1067,7 @@ Panel {
             visible: root.live && root.view === "main"
             width: parent.width
             spacing: Style.space(8)
-            readonly property bool lightened: root.performance && !!root.status.performance_motion
+            readonly property bool lightened: root.performance && !!root.status.performance_keep_moving
   
           // ---------- Performance mode: moving or frozen ----------
           PanelSeparator { visible: root.performance; foreground: root.fg }
@@ -993,16 +1088,45 @@ Panel {
             }
             ToggleSwitch {
               id: motionSwitch
-              checked: !!root.status.performance_motion
+              checked: !!root.status.performance_keep_moving
               foreground: root.fg
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              onToggled: root.run(["set", "performance_motion", checked ? "false" : "true"])
+              onToggled: root.run(["set", "performance_keep_moving", checked ? "false" : "true"])
             }
           }
 
           // ---------- Motion ----------
           PanelSeparator { visible: root.live; foreground: root.fg }
+
+          // The formation showing, drawn with more or fewer particles and shaken, both as
+          // the sliders move (the renderer grows its room for more as it needs it).
+          OmasimSlider {
+            // A picture goes as far as its frames hold; a tiny one is all there already.
+            visible: root.live && !(root.picture && root.picture.full <= 25)
+            bar: root.bar
+            // The formation's density (`density`): its dots each way.
+            label: strings.t("Density")
+            minimum: 25
+            maximum: root.picture ? Math.max(30, Math.min(200, Math.ceil(root.picture.full / 5) * 5)) : 200
+            step: 5
+            value: root.opts.density !== undefined ? root.opts.density : 100
+            format: function(v) { return Math.round(v / 5) * 5 + "%" }
+            // In steps of 5%, as the slider shows them.
+            onMoved: function(v) { root.send("density", Math.round(v / 5) * 5) }
+            onReleased: function(v) { root.send("density", Math.round(v / 5) * 5) }
+          }
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            label: strings.t("Jitter")
+            minimum: 0; maximum: 10; step: 0.5
+            value: root.opts.jitter !== undefined ? root.opts.jitter : 0
+            format: function(v) { return v <= 0.001 ? strings.t("STILL") : Number(v).toFixed(1) }
+            parse: function(t) { return /still|off/i.test(t) ? 0 : root.number(t) }
+            onMoved: function(v) { root.send("jitter", v.toFixed(1)) }
+            onReleased: function(v) { root.send("jitter", v.toFixed(1)) }
+          }
 
           OmasimSlider {
             visible: root.live
@@ -1075,12 +1199,12 @@ Panel {
             bar: root.bar
             label: strings.t("Soften highlights")
             minimum: 0; maximum: 2; step: 0.05
-            value: root.opts.highlights || 0
+            value: root.opts.soften_highlights || 0
             typedMaximum: 4
             format: function(v) { return v <= 0.001 ? strings.t("OFF") : Number(v).toFixed(2) }
             parse: function(t) { return /off/i.test(t) ? 0 : root.number(t) }
-            onMoved: function(v) { root.send("highlights", v.toFixed(2)) }
-            onReleased: function(v) { root.send("highlights", v.toFixed(2)) }
+            onMoved: function(v) { root.send("soften_highlights", v.toFixed(2)) }
+            onReleased: function(v) { root.send("soften_highlights", v.toFixed(2)) }
           }
           // How much of the wallpaper is hidden behind windows, so see-through terminals
           // stay readable over moving particles (0: as the glass leaves them, 100%: solid).
@@ -1089,11 +1213,11 @@ Panel {
             bar: root.bar
             label: strings.t("Window opacity")
             minimum: 0; maximum: 1; step: 0.05
-            value: root.status.window_shade !== undefined ? root.status.window_shade : 0.5
+            value: root.status.window_opacity !== undefined ? root.status.window_opacity : 0.5
             format: function(v) { return v <= 0.001 ? strings.t("GLASS") : v >= 0.999 ? strings.t("SOLID") : "+" + Math.round(v * 100) + "%" }
             parse: function(t) { if (/glass|off/i.test(t)) return 0; if (/solid/i.test(t)) return 1; var n = root.number(t); return /%/.test(t) || n > 1 ? n / 100 : n }
-            onMoved: function(v) { root.send("window_shade", v.toFixed(2)) }
-            onReleased: function(v) { root.send("window_shade", v.toFixed(2)) }
+            onMoved: function(v) { root.send("window_opacity", v.toFixed(2)) }
+            onReleased: function(v) { root.send("window_opacity", v.toFixed(2)) }
           }
 
           // Discs or squares.
@@ -1136,11 +1260,11 @@ Panel {
             }
             ToggleSwitch {
               id: followSwitch
-              checked: !!root.status.follow_brightness
+              checked: !!root.status.dim_with_brightness
               foreground: root.fg
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              onToggled: root.run(["set", "follow_brightness", checked ? "false" : "true"])
+              onToggled: root.run(["set", "dim_with_brightness", checked ? "false" : "true"])
             }
           }
 
@@ -1161,11 +1285,11 @@ Panel {
             }
             ToggleSwitch {
               id: colorsSwitch
-              checked: !!root.status.follow_colors
+              checked: !!root.status.match_window_colors
               foreground: root.fg
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              onToggled: root.run(["set", "follow_colors", checked ? "false" : "true"])
+              onToggled: root.run(["set", "match_window_colors", checked ? "false" : "true"])
             }
           }
 
@@ -1191,24 +1315,15 @@ Panel {
             visible: root.live && settingsColumn.lightened
             highlighted: true
             bar: root.bar
-            label: strings.t("Resolution")
+            // The share of the screen's resolution drawn (performance mode), not the
+            // formation's Density under Motion.
+            label: strings.t("Sharpness")
             minimum: 0.25; maximum: 1; step: 0.05
-            value: root.status.performance_scale || 0.5
+            value: root.status.performance_sharpness || 0.5
             format: function(v) { return Math.round(v * 100) + "%" }
             parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 1 ? n / 100 : n }
-            onMoved: function(v) { root.send("performance_scale", v.toFixed(2)) }
-            onReleased: function(v) { root.send("performance_scale", v.toFixed(2)) }
-          }
-          OmasimSlider {
-            visible: root.live && !settingsColumn.lightened
-            bar: root.bar
-            label: strings.t("Particles")
-            minimum: 0.5; maximum: 1; step: 0.05
-            value: root.status.particles || 0.75
-            format: function(v) { return Math.round(v * 100) + "%" }
-            parse: function(t) { var n = root.number(t); return isNaN(n) ? NaN : (n > 1 ? n / 100 : n) }
-            onMoved: function(v) { root.send("particles", v.toFixed(2)) }
-            onReleased: function(v) { root.send("particles", v.toFixed(2)) }
+            onMoved: function(v) { root.send("performance_sharpness", v.toFixed(2)) }
+            onReleased: function(v) { root.send("performance_sharpness", v.toFixed(2)) }
           }
 
           OmasimSlider {
