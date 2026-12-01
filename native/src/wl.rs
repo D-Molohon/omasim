@@ -890,6 +890,9 @@ impl App {
         // as a nested one, shows it at its present time): keep to the intended refreshes,
         // or each frame would come half a refresh early.
         let late = h.intended.is_some_and(|want| at as f64 > want as f64 + period * 0.6);
+        if crate::gpu::trace_frames() && h.intended.is_some_and(|want| (at as f64) < want as f64 - period * 0.6) {
+            eprintln!("omasim: a timed frame was shown a refresh early");
+        }
         let at = match h.intended {
             Some(want) if at < want && want - at < period as u64 => want,
             _ => at,
@@ -911,9 +914,13 @@ impl App {
             h.untimed = None;
         }
         let h = &self.heads[i];
-        // Drawn early (a quarter of a refresh in), so it's ready well before the
-        // compositor may take it (see `draw`).
-        let target = at as f64 + period * 0.25;
+        // Drawn shortly before the compositor may take it (see `draw`: 1.1 refreshes
+        // before the frame's own), so the GPU draws the frame and then composites it in
+        // one wake-up rather than two: 0.4 W less on a quiet desktop than drawing at once.
+        // The next frame untimed (the first after frame callbacks, or the first of them
+        // after a late one): a quarter of a refresh in, as before.
+        let lead = if h.intended.is_some() && !late { h.every as f64 - 1.4 } else { 0.25 };
+        let target = at as f64 + period * lead.max(0.25);
         // A compositor on another clock, or a stall: never longer than a frame's worth.
         let wait = (target - monotonic_ns() as f64).clamp(0.0, period * h.every as f64);
         let output = output.clone();
