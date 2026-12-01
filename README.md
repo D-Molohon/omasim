@@ -36,13 +36,18 @@ pictures and GIFs into formations (see [Pictures and GIFs](#pictures-and-gifs)),
   exactly, so it stays steady at any frame rate), adds bloom, trails and vignette, and
   draws with Vulkan. Each frame's GPU commands
   are recorded once and replayed, so a frame costs the CPU about 0.1 ms. The formation
-  code never runs as JavaScript, so it can't reach the network or your files, and every
-  loop shares a budget of 4096 steps per particle per frame, so a formation someone shares
-  can't hang the GPU with a loop that never ends.
+  code never runs as JavaScript, so it can't reach the network or your files. Its loops
+  share a budget per particle per frame (4096 steps at most, fewer for code that costs
+  more per step), so a formation someone shares can't hang the GPU, and code too big or
+  too deeply nested to run safely is refused.
   Formations that use something the translator doesn't cover (classes, `switch`, custom
   shaders or post passes) are listed with the reason and left out of the rotation.
 - Frames follow the display: Omasim draws on every Nth refresh (N = refresh / fps) and
-  sleeps between them. Omasim asks `owe status` every 2 s and stops drawing entirely when
+  sleeps between them. Each frame goes to Hyprland with the time it may be shown from
+  (Vulkan present timing), so Hyprland composites the screen once per frame, and it's
+  drawn just before Hyprland takes it, so the GPU and CPU wake once per frame. Without
+  present timing in the driver, and while other windows are busy animating, frame
+  callbacks pace instead. Omasim asks `owe status` every 2 s and stops drawing entirely when
   owe would pause: screen locked, displays off, a fullscreen window, and on battery if
   `pause_on_battery = true`. owe's still shows instead.
 - Formations rotate every `interval` seconds, in the theme's order, skipping any you've
@@ -321,8 +326,9 @@ them to remove every trace.
   layer-shell, but theme following, window colours, the blur pause and the darkening behind
   windows talk to Omarchy and Hyprland.
 - A Vulkan 1.3 GPU and driver (Mesa's Intel or AMD drivers, or NVIDIA's). There is no
-  OpenGL or software fallback. So far it has been tested on Intel Iris Xe only; reports
-  from AMD and NVIDIA machines are welcome.
+  OpenGL or software fallback. Present timing (`VK_EXT_present_timing`, in Mesa's Intel
+  driver) makes it lighter on power, but isn't required. So far it has been tested on
+  Intel Iris Xe only; reports from AMD and NVIDIA machines are welcome.
 - Not X11, and not other desktops' wallpaper systems.
 - Formations are a subset of JavaScript:
   no strings, objects, classes, `switch`, or code that runs once rather than per particle.
@@ -497,9 +503,12 @@ Omasim's own drawing, measured with `omasim bench` on an Intel i7-1185G7 (Iris X
 | 60 | 4.9–5.7% |
 | Performance mode (15 fps, 25% of the particles, half resolution) | 0.4–0.5% |
 
-The daemon itself takes about 2% of one CPU core at 30 fps. Hyprland compositing a moving
-wallpaper adds more GPU time than Omasim's own drawing (see [Blur](#blur)), which is why
-the frame rate is the biggest lever.
+The daemon itself takes about 1.2% of one CPU core at 30 fps. Hyprland compositing a moving
+wallpaper adds a little less GPU time than Omasim's own drawing, and far more with blur (see
+[Blur](#blur)), so the frame rate is the biggest lever. With present timing Hyprland
+composites once per frame rather than twice. On that laptop with a quiet desktop, the
+whole chip draws 1.2 W with a still wallpaper, 3.9 W with Omasim at 30 fps and 2.5 W at
+15 fps, on the performance power profile; the balanced profile takes about a third less.
 
 Memory is about 20 MB resident. While paused (covered by a fullscreen window, locked,
 displays off) Omasim draws nothing and uses no measurable CPU.
@@ -518,7 +527,11 @@ one revolution every two minutes at any fps.
 ```sh
 bin/build && native/target/release/omasim daemon
 native/target/release/omasim shot formations/hypernova.formation.js out.png --time 8
+OMASIM_GPU_PROFILE=1 native/target/release/omasim bench formations/conduits.formation.js   # GPU ms per pass
 ```
+
+`native/fuzz` holds cargo-fuzz targets for the picture decoders (`picture`) and the
+formation compiler (`formation`), with seed files: `cd native/fuzz && cargo +nightly fuzz run picture`.
 
 ## Credits
 
