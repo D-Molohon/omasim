@@ -84,10 +84,15 @@ pub struct State {
     pub unsupported: Vec<(String, String)>,
     /// Every formation file, supported or not, in rotation order (for the selector).
     ordered: Vec<String>,
+    /// Each formation file's `// @name`, where it has one (for the selector).
+    titles: HashMap<String, String>,
     pub index: usize,
     file_config: Config,
     pub config: Config,
     live_global: BTreeMap<String, f64>,
+    /// Every formation and the panel's own settings back at their defaults, not yet
+    /// saved (see `reset_all`): the live settings sit on that rather than the files.
+    defaulted: bool,
     /// The particle share the current formation was loaded with.
     /// The formation showing's `seed`, picked from the clock each time one is shown.
     seed: f64,
@@ -131,6 +136,24 @@ pub struct State {
     /// A change seen once; it applies if the next reading agrees.
     live_candidate: Option<crate::colors::Palette>,
     last_probe: Instant,
+    /// Each window's border coloured by what's behind it (behind.rs): the thread doing
+    /// it, started when first needed, and when each screen was last read for it.
+    behind: Option<crate::behind::Worker>,
+    last_behind: HashMap<String, Instant>,
+    /// The screen is locked (owe says so), and whether Hyprland has been told to draw the
+    /// wallpaper above the lock screen (None: not told either way since it last loaded
+    /// its config).
+    locked: bool,
+    above_lock: Option<bool>,
+    /// The lock screen plugin's field panel is open: a lock is starting or on, with the
+    /// displays on (it opens as a lock is asked for and as the lock screen wakes, and
+    /// closes as the displays blank and on unlocking). Hyprland's layer events bring it
+    /// at once, where owe is asked only every 2 s.
+    lock_panel: bool,
+    /// When the panel last opened (owe takes a moment to see the displays come on), and
+    /// until when owe is asked every half second rather than every 2 s.
+    lock_woke: Option<Instant>,
+    owe_fast_until: Option<Instant>,
     loaded_at: Instant,
     /// After a theme switch, Omarchy is still recolouring Hyprland and the shell itself.
     colors_hold_until: Instant,
@@ -239,10 +262,12 @@ impl State {
             exports: vec![],
             unsupported: vec![],
             ordered: vec![],
+            titles: HashMap::new(),
             index: 0,
             file_config: Config::default(),
             config: Config::default(),
             live_global: BTreeMap::new(),
+            defaulted: false,
             seed: 0.0,
             reloading: false,
             blur: Default::default(),
@@ -274,6 +299,13 @@ impl State {
             live_palette: None,
             live_candidate: None,
             last_probe: Instant::now(),
+            behind: None,
+            last_behind: HashMap::new(),
+            locked: false,
+            above_lock: None,
+            lock_panel: false,
+            lock_woke: None,
+            owe_fast_until: None,
             loaded_at: Instant::now(),
             colors_hold_until: Instant::now(),
             performance_still_path: None,
@@ -334,9 +366,7 @@ impl State {
             std::fs::create_dir_all(dir)
                 .map_err(|e| format!("couldn't make {}: {}", dir.display(), e))?;
         }
-        let tmp = path.with_extension("toml.omasim-tmp");
-        std::fs::write(&tmp, &text)
-            .and_then(|_| std::fs::rename(&tmp, &path))
+        crate::paths::replace(&path, text.as_bytes())
             .map_err(|e| format!("couldn't write {}: {}", path.display(), e))?;
         self.read_config();
         self.signature = self.compute_signature();
@@ -470,7 +500,9 @@ impl State {
             let stem = export::stem(&file).to_string();
             let consts: HashMap<String, f64> =
                 self.config.for_export(&stem).consts.into_iter().collect();
-            let loaded = export::load_file_reusing(&self.live_dir().join(&file), &consts, &self.reuse).map_err(|e| e.0);
+            let loaded =
+                export::load_file_reusing(&self.live_dir().join(&file), &consts, &self.reuse)
+                    .map_err(|e| e.0);
             match loaded.map(|e| self.thinned(e)) {
                 Ok(e) => {
                     self.next_gen += 1;
@@ -558,6 +590,111 @@ impl State {
                 .is_some_and(|p| p.palette().is_some())
     }
 
+    /// Whether windows' borders follow what's behind each of them: with live colours on,
+    /// while the wallpaper draws, unless the formation has colours of its own in
+    /// omasim.toml.
+    fn behind_wanted(&self) -> bool {
+        self.config.follow_colors
+            && self.config.live_colors
+            && self.active()
+            && self.loaded.is_some()
+            && !self
+                .config
+                .palettes
+                .get(&self.current_name())
+                .is_some_and(|p| p.palette().is_some())
+    }
+
+    /// Whether this screen's wallpaper should be read for the borders with this frame:
+    /// every `behind_interval`.
+    pub fn want_behind(&self, head: &str) -> bool {
+        // Locked, only while the wallpaper is drawn over the lock: then the lock screen's
+        // password field takes the colours.
+        let on_lock = self.locked
+            && self.lock_panel
+            && self.config.lock_screen
+            && self.above_lock == Some(true);
+        self.behind_wanted()
+            && !self.paused()
+            && (!self.locked || on_lock)
+            && self.saver.is_none()
+            && self
+                .last_behind
+                .get(head)
+                .is_none_or(|t| t.elapsed() >= behind_interval())
+    }
+
+    /// A screen's wallpaper, read for the borders of the windows on it.
+    pub fn behind(&mut self, head: &str, px: Option<(Vec<u8>, u32, u32)>) {
+        self.last_behind.insert(head.to_string(), Instant::now());
+        let Some((px, w, h)) = px else { return };
+        if cfg!(test) {
+            return;
+        }
+        self.behind
+            .get_or_insert_with(crate::behind::Worker::start)
+            .send(crate::behind::Job::Frame {
+                head: head.to_string(),
+                px,
+                w,
+                h,
+                locked: self.locked,
+            });
+    }
+
+    /// Hyprland draws the wallpaper (and the lock screen plugin's password field, which
+    /// goes above it) over the lock screen while `lock_screen` is on and the theme is
+    /// live, through a named layer rule switched on and off at runtime. Nothing else
+    /// shows through: windows, the bar and notifications stay under the lock, and if
+    /// Omasim stops, the lock screen is there as before.
+    fn sync_lock_screen(&mut self) {
+        let want = self.config.lock_screen && self.active();
+        if self.above_lock == Some(want) || cfg!(test) {
+            return;
+        }
+        if crate::colors::hyprland_eval(&lock_rule(want)) {
+            self.above_lock = Some(want);
+        }
+    }
+
+    /// The lock screen plugin's field panel opened or closed (see `lock_panel`). Opening:
+    /// the screen is locking or the lock screen woke, so the wallpaper draws at once (no
+    /// window shading, no screensaver). Closing: the displays blanked or the screen
+    /// unlocked; owe says which, asked now and every half second for a few seconds.
+    pub fn lock_panel_changed(&mut self, open: bool) {
+        self.lock_panel = open;
+        self.owe_fast_until = Some(Instant::now() + Duration::from_secs(4));
+        if open {
+            self.lock_woke = Some(Instant::now());
+            self.locked = true;
+            if self.saver.is_some() {
+                self.end_screensaver();
+            }
+            if self.config.lock_screen
+                && self.above_lock == Some(true)
+                && matches!(
+                    self.owe_reason.as_str(),
+                    "locked" | "display-off" | "fullscreen"
+                )
+            {
+                self.owe_reason.clear();
+            }
+        }
+        self.poll_owe();
+    }
+
+    /// Borders stop following what's behind them (live colours off, the theme no longer
+    /// live, a formation with its own colours): every window gets Hyprland's own back.
+    fn sync_behind(&mut self) {
+        if !self.behind_wanted()
+            && !self.last_behind.is_empty()
+            && let Some(w) = &self.behind
+        {
+            w.send(crate::behind::Job::Reset);
+            self.last_behind.clear();
+        }
+    }
+
     /// The colours read from the running wallpaper. They apply only when they have moved
     /// well away from the ones on screen (the accent's hue by 24° or more, or the
     /// border's colours changing) in two readings in a row, 3 s apart, so a passing
@@ -627,7 +764,9 @@ impl State {
     /// How much of the wallpaper is hidden behind windows (none under the screensaver,
     /// which covers them).
     pub fn window_shade(&self) -> f64 {
-        if self.saver.is_some() {
+        // Locked, no windows show: shading where they are would draw their layout over
+        // the lock screen.
+        if self.saver.is_some() || self.locked {
             0.0
         } else {
             self.config.window_shade.clamp(0.0, 1.0)
@@ -645,6 +784,16 @@ impl State {
     pub fn hyprland_reloaded(&mut self) {
         self.blur.reloaded();
         self.sync_blur();
+        // Reloading drops rules added at runtime.
+        self.above_lock = None;
+        self.sync_lock_screen();
+        // A theme switch reloads Hyprland after Omasim has seen it: windows whose borders
+        // were put back before the reload get the new theme's colours.
+        if !self.behind_wanted()
+            && let Some(w) = &self.behind
+        {
+            w.send(crate::behind::Job::Reset);
+        }
         if self.colors_applied.is_some() {
             self.colors_applied = Some(None);
             self.sync_colors();
@@ -787,6 +936,14 @@ impl State {
             for (k, v) in [
                 ("--distance", o.distance),
                 ("--height", o.height),
+                ("--move-x", o.shift[0]),
+                ("--move-y", o.shift[1]),
+                ("--camera-x", o.eye[0]),
+                ("--camera-y", o.eye[1]),
+                ("--camera-z", o.eye[2]),
+                ("--tilt", o.tilt.unwrap_or(f64::NAN)),
+                ("--roll", o.roll),
+                ("--zoom", o.zoom),
                 ("--speed", o.speed),
                 ("--brightness", o.brightness),
                 ("--highlights", o.highlights),
@@ -820,6 +977,8 @@ impl State {
     /// Nothing happens while performance, during a theme switch, or while a palette is still
     /// being sampled (the last colours stay until then).
     pub fn sync_colors(&mut self) {
+        self.sync_behind();
+        self.sync_lock_screen();
         // Performance mode recolours too (the still or the lighter wallpaper is still that
         // formation), from palettes already worked out.
         if Instant::now() < self.colors_hold_until {
@@ -983,6 +1142,13 @@ impl State {
             .collect();
         files.sort_by(|a, b| rank[a].total_cmp(&rank[b]).then_with(|| by_number(a, b)));
         self.ordered = files.clone();
+        self.titles = files
+            .iter()
+            .filter_map(|f| {
+                let text = export::read_code(&self.live_dir().join(f)).ok()?;
+                Some((f.clone(), export::native_header(&text)?.0.name?))
+            })
+            .collect();
         // Check each formation translates; ones that don't stay out of the rotation.
         self.exports.clear();
         self.unsupported.clear();
@@ -1032,7 +1198,11 @@ impl State {
     }
 
     fn apply_overrides(&mut self) {
-        self.config = self.file_config.clone();
+        self.config = if self.defaulted {
+            self.default_config()
+        } else {
+            self.file_config.clone()
+        };
         for (k, v) in &self.live_global {
             match k.as_str() {
                 "fps" => self.config.fps = *v,
@@ -1041,6 +1211,7 @@ impl State {
                 "match_window_colors" => self.config.follow_colors = *v != 0.0,
                 "live_colors" => self.config.live_colors = *v != 0.0,
                 "pause_blur" => self.config.pause_blur = *v != 0.0,
+                "lock_screen" => self.config.lock_screen = *v != 0.0,
                 "window_opacity" => self.config.window_shade = *v,
                 "particle_shape" => self.config.square = *v != 0.0,
                 "performance_keep_moving" => self.config.performance_motion = *v != 0.0,
@@ -1117,9 +1288,7 @@ impl State {
         })?;
         let text = edit(std::fs::read_to_string(&source).unwrap_or_default());
         for path in [source, self.live_dir().join("omasim.toml")] {
-            let tmp = path.with_extension("toml.omasim-tmp");
-            std::fs::write(&tmp, &text)
-                .and_then(|_| std::fs::rename(&tmp, &path))
+            crate::paths::replace(&path, text.as_bytes())
                 .map_err(|e| format!("couldn't write {}: {}", path.display(), e))?;
         }
         self.read_config();
@@ -1190,15 +1359,22 @@ impl State {
         // Formation code always places its particle through `target`; anything else on
         // the clipboard (a URL, a sentence) would otherwise become an empty formation.
         if !text.contains("target.") {
-            return Err(format!("that isn't formation code or a picture: copy formation code, a .formation.js file, or {}", crate::picture::READS));
+            return Err(format!(
+                "that isn't formation code or a picture: copy formation code, a .formation.js file, or {}",
+                crate::picture::READS
+            ));
         }
         // An image formation's frames come from beside the file it was given (`omasim
         // image` makes both in a private folder), checked before anything is written.
         let frames = match native.as_ref().and_then(|h| h.frames.clone()) {
             Some(name) => {
                 let name = export::frames_name(&name).map_err(|e| e.0)?.to_string();
-                let from = Path::new(path).parent().unwrap_or(Path::new(".")).join(&name);
-                let bytes = export::read_capped(&from, export::MAX_FRAMES).map_err(|e| format!("{}: {}", name, e))?;
+                let from = Path::new(path)
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join(&name);
+                let bytes = export::read_capped(&from, export::MAX_FRAMES)
+                    .map_err(|e| format!("{}: {}", name, e))?;
                 sheet::read(&bytes).map_err(|e| format!("{}: {}", name, e))?;
                 Some((name, bytes))
             }
@@ -1263,25 +1439,20 @@ impl State {
         if let Some(existing) = self.resolve(&slug) {
             return Err(format!("the theme already has {}", export::stem(&existing)));
         }
-        let all: Vec<String> = self
-            .exports
-            .iter()
-            .chain(self.unsupported.iter().map(|(f, _)| f))
-            .cloned()
-            .collect();
-        let number = all
-            .iter()
-            .filter_map(|f| f.split(['-', '_']).next()?.parse::<u32>().ok())
-            .max()
-            .map(|n| n + 1)
-            .unwrap_or(0);
+        let number = self.next_number();
         let file = format!("{}-{}{}", number, slug, ext);
         // The frames file is named after the formation, and the formation names it.
         let frames = frames.map(|(old, bytes)| {
             let new = format!("{}{}", slug, sheet::EXT);
             body = body
                 .lines()
-                .map(|l| if l.trim() == format!("// @frames {}", old) { format!("// @frames {}", new) } else { l.to_string() })
+                .map(|l| {
+                    if l.trim() == format!("// @frames {}", old) {
+                        format!("// @frames {}", new)
+                    } else {
+                        l.to_string()
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
                 + "\n";
@@ -1298,7 +1469,10 @@ impl State {
         if let Some((name, _)) = &frames
             && source.join(name).exists()
         {
-            return Err(format!("the theme already has a frames file called {}", name));
+            return Err(format!(
+                "the theme already has a frames file called {}",
+                name
+            ));
         }
         for dir in [source, self.live_dir()] {
             // The frames first, so the formation never appears without them.
@@ -1308,9 +1482,8 @@ impl State {
             }
             files.push((&file, body.as_bytes()));
             for (f, data) in files {
-                let (tmp, dest) = (dir.join(format!(".{}.omasim-tmp", f)), dir.join(f));
-                std::fs::write(&tmp, data)
-                    .and_then(|_| std::fs::rename(&tmp, &dest))
+                let dest = dir.join(f);
+                crate::paths::replace(&dest, data)
                     .map_err(|e| format!("couldn't write {}: {}", dest.display(), e))?;
             }
         }
@@ -1318,10 +1491,15 @@ impl State {
         // A formation file's suggested camera (and a picture's starting jitter and
         // resolution) becomes its omasim.toml table.
         if let Some(h) = &native {
-            let cam: Vec<(&str, f64)> = [("distance", h.distance), ("height", h.height), ("jitter", h.jitter), ("density", h.start_density)]
-                .into_iter()
-                .filter_map(|(k, v)| Some((k, v?)))
-                .collect();
+            let cam: Vec<(&str, f64)> = [
+                ("distance", h.distance),
+                ("height", h.height),
+                ("jitter", h.jitter),
+                ("density", h.start_density),
+            ]
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, v?)))
+            .collect();
             if !cam.is_empty() {
                 self.write_toml(|mut t| {
                     for (k, v) in &cam {
@@ -1383,11 +1561,14 @@ impl State {
             .chain(0..self.exports.len())
             .collect();
         // Each folder read once a tick, not once a formation (this runs twice a second).
-        let have: Vec<String> = [self.theme_dir.join("backgrounds"), source.join("backgrounds")]
-            .iter()
-            .flat_map(|d| stills(d))
-            .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
-            .collect();
+        let have: Vec<String> = [
+            self.theme_dir.join("backgrounds"),
+            source.join("backgrounds"),
+        ]
+        .iter()
+        .flat_map(|d| stills(d))
+        .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .collect();
         for i in order {
             let Some(file) = self.exports.get(i).cloned() else {
                 continue;
@@ -1396,11 +1577,8 @@ impl State {
             if self.no_still.contains(&name) || have.contains(&name) {
                 continue;
             }
-            let png = private_dir().join(format!(
-                "omasim-still-{}-{}.png",
-                std::process::id(),
-                name
-            ));
+            let png =
+                private_dir().join(format!("omasim-still-{}-{}.png", std::process::id(), name));
             let o = self.config.for_export(&name);
             let mut args: Vec<String> = vec![
                 "still".into(),
@@ -1414,6 +1592,14 @@ impl State {
             for (k, v) in [
                 ("--distance", o.distance),
                 ("--height", o.height),
+                ("--move-x", o.shift[0]),
+                ("--move-y", o.shift[1]),
+                ("--camera-x", o.eye[0]),
+                ("--camera-y", o.eye[1]),
+                ("--camera-z", o.eye[2]),
+                ("--tilt", o.tilt.unwrap_or(f64::NAN)),
+                ("--roll", o.roll),
+                ("--zoom", o.zoom),
                 ("--speed", o.speed),
                 ("--brightness", o.brightness),
                 ("--highlights", o.highlights),
@@ -1452,12 +1638,9 @@ impl State {
             self.theme_dir.join("backgrounds"),
         ] {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let (tmp, dest) = (
-                dir.join(format!(".{}.png.omasim-tmp", name)),
-                dir.join(format!("{}.png", name)),
-            );
-            std::fs::copy(png, &tmp)
-                .and_then(|_| std::fs::rename(&tmp, &dest))
+            let dest = dir.join(format!("{}.png", name));
+            std::fs::read(png)
+                .and_then(|data| crate::paths::replace(&dest, &data))
                 .map_err(|e| format!("{}: {}", dest.display(), e))?;
         }
         Ok(())
@@ -1525,6 +1708,154 @@ impl State {
         Ok(())
     }
 
+    /// The number in front of a new formation's file name: one past the highest.
+    fn next_number(&self) -> u32 {
+        self.exports
+            .iter()
+            .chain(self.unsupported.iter().map(|(f, _)| f))
+            .filter_map(|f| f.split(['-', '_']).next()?.parse::<u32>().ok())
+            .max()
+            .map(|n| n + 1)
+            .unwrap_or(0)
+    }
+
+    /// Duplicates a formation: a copy under a name of its own (see `export::copy_name`:
+    /// "Star Tunnel" gives "Star Tunnel_1"), with its frames, still and settings (saved
+    /// and not yet saved), placed just after it in the rotation, in the installed theme
+    /// and the current copy. Returns the copy's name (its file's stem).
+    fn duplicate_formation(&mut self, name: &str) -> Result<String, String> {
+        let file = self
+            .resolve(name)
+            .ok_or_else(|| format!("no formation called {}", name))?;
+        let source = self.source_dir().ok_or_else(|| {
+            format!(
+                "theme {} isn't in ~/.config/omarchy/themes, so omasim can't change it",
+                self.theme
+            )
+        })?;
+        let stem = export::stem(&file).to_string();
+        let ext = file[stem.len()..].to_string();
+        // Only a formation that is a file itself: a theme can hold links, and copying one
+        // would copy whatever it points to into the theme.
+        if !std::fs::symlink_metadata(source.join("live").join(&file)).is_ok_and(|m| m.is_file()) {
+            return Err(format!(
+                "{} isn't a plain file in the theme, so it isn't copied",
+                file
+            ));
+        }
+        let text = export::read_code(&source.join("live").join(&file))
+            .map_err(|e| format!("{}: {}", file, e))?;
+        let native = ext == export::NATIVE_EXT;
+        let header = if native {
+            export::native_header(&text).map(|(h, _)| h)
+        } else {
+            None
+        };
+        let title = header
+            .as_ref()
+            .and_then(|h| h.name.as_deref())
+            .map(export::fit_name)
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| export::name_from_stem(&stem));
+        let frames = header
+            .as_ref()
+            .and_then(|h| h.frames.clone())
+            .filter(|n| export::frames_name(n).is_ok());
+        let dirs = [source.join("live"), self.live_dir()];
+        let number = self.next_number();
+        let new_title = export::copy_name(&title, |c| {
+            let slug = export::slug(c);
+            self.resolve(&slug).is_some()
+                || dirs.iter().any(|d| {
+                    d.join(format!("{}-{}{}", number, slug, ext)).exists()
+                        || frames.is_some() && d.join(format!("{}{}", slug, sheet::EXT)).exists()
+                })
+        });
+        let slug = export::slug(&new_title);
+        let new_stem = format!("{}-{}", number, slug);
+        let new_file = format!("{}{}", new_stem, ext);
+        let new_frames = frames.as_ref().map(|_| format!("{}{}", slug, sheet::EXT));
+        let mut body = if !native {
+            text.clone()
+        } else if header.as_ref().is_some_and(|h| h.name.is_some()) {
+            set_name_line(&text, &new_title)
+        } else {
+            format!("// @name {}\n{}", new_title, text)
+        };
+        if let (Some(old), Some(new)) = (&frames, &new_frames) {
+            body = body
+                .split('\n')
+                .map(|l| {
+                    if l.trim() == format!("// @frames {}", old) {
+                        format!("// @frames {}", new)
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        for dir in &dirs {
+            if !dir.join(&file).exists() && dir != &dirs[0] {
+                continue;
+            }
+            // The frames first, so the copy never appears without them.
+            if let (Some(old), Some(new)) = (&frames, &new_frames)
+                && dir.join(old).exists()
+            {
+                read_plain(&dir.join(old))
+                    .and_then(|data| crate::paths::replace(&dir.join(new), &data))
+                    .map_err(|e| format!("{}: {}", new, e))?;
+            }
+            crate::paths::replace(&dir.join(&new_file), body.as_bytes())
+                .map_err(|e| format!("{}: {}", new_file, e))?;
+        }
+        for bg in [
+            source.join("backgrounds"),
+            self.theme_dir.join("backgrounds"),
+        ] {
+            if let Some(p) = still_in(&bg, &stem) {
+                let e = p
+                    .extension()
+                    .map(|e| e.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if let Ok(data) = read_plain(&p) {
+                    let _ = crate::paths::replace(&bg.join(format!("{}.{}", new_stem, e)), &data);
+                }
+            }
+        }
+        self.write_toml(|t| Config::copy_section(&t, &stem, &new_stem, &["order"]))?;
+        if let Some(v) = self.live_export.get(&stem).cloned() {
+            self.live_export.insert(new_stem.clone(), v);
+        }
+        if let Some(v) = self.sampled.get(&stem).cloned() {
+            self.sampled.insert(new_stem.clone(), v);
+        }
+        self.reload();
+        // Just after the original.
+        let mut list: Vec<String> = self
+            .ordered
+            .iter()
+            .filter(|f| **f != new_file)
+            .cloned()
+            .collect();
+        let at = list
+            .iter()
+            .position(|f| *f == file)
+            .map(|i| i + 1)
+            .unwrap_or(list.len());
+        list.insert(at, new_file);
+        self.write_toml(|mut t| {
+            for (n, f) in list.iter().enumerate() {
+                t = Config::update_text(&t, export::stem(f), "order", &n.to_string());
+            }
+            t
+        })?;
+        self.reload();
+        self.signature = self.compute_signature();
+        Ok(new_stem)
+    }
+
     /// Renames a formation: its name (`// @name`), and its files after it, in the installed
     /// theme and the current copy, with its frames file and still, its settings section,
     /// and any screen showing it. It keeps its place in the rotation and stays on screen
@@ -1538,7 +1869,10 @@ impl State {
             return Err("the new name is empty".into());
         }
         if title.chars().count() > export::NAME_MAX {
-            return Err(format!("names can be up to {} characters", export::NAME_MAX));
+            return Err(format!(
+                "names can be up to {} characters",
+                export::NAME_MAX
+            ));
         }
         let slug = export::slug(&title);
         if slug.is_empty() {
@@ -1553,7 +1887,10 @@ impl State {
         let stem = export::stem(&file).to_string();
         let ext = file[stem.len()..].to_string();
         // The rotation number stays in front, if it has one.
-        let number = stem.split(['-', '_']).next().filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        let number = stem
+            .split(['-', '_'])
+            .next()
+            .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
         let new_stem = match number {
             Some(n) => format!("{}-{}", n, slug),
             None => slug.clone(),
@@ -1574,11 +1911,21 @@ impl State {
             .flatten()
             .filter(|n| export::frames_name(n).is_ok());
         let new_frames = frames.as_ref().map(|_| format!("{}{}", slug, sheet::EXT));
-        let mut body = if native { set_name_line(&text, &title) } else { text.clone() };
+        let mut body = if native {
+            set_name_line(&text, &title)
+        } else {
+            text.clone()
+        };
         if let (Some(old), Some(new)) = (&frames, &new_frames) {
             body = body
                 .split('\n')
-                .map(|l| if l.trim() == format!("// @frames {}", old) { format!("// @frames {}", new) } else { l.to_string() })
+                .map(|l| {
+                    if l.trim() == format!("// @frames {}", old) {
+                        format!("// @frames {}", new)
+                    } else {
+                        l.to_string()
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
         }
@@ -1594,7 +1941,10 @@ impl State {
             && old != new
             && dirs.iter().any(|d| d.join(new).exists())
         {
-            return Err(format!("the theme already has a frames file called {}", new));
+            return Err(format!(
+                "the theme already has a frames file called {}",
+                new
+            ));
         }
         for dir in &dirs {
             // Frames first, then the formation that names them, then the old file goes.
@@ -1602,33 +1952,52 @@ impl State {
                 && old != new
                 && dir.join(old).exists()
             {
-                std::fs::rename(dir.join(old), dir.join(new)).map_err(|e| format!("{}: {}", old, e))?;
+                std::fs::rename(dir.join(old), dir.join(new))
+                    .map_err(|e| format!("{}: {}", old, e))?;
             }
             if !dir.join(&file).exists() {
                 continue;
             }
-            let tmp = dir.join(format!(".{}.omasim-tmp", new_file));
-            std::fs::write(&tmp, &body)
-                .and_then(|_| std::fs::rename(&tmp, dir.join(&new_file)))
+            crate::paths::replace(&dir.join(&new_file), body.as_bytes())
                 .map_err(|e| format!("{}: {}", new_file, e))?;
             if new_file != file {
                 let _ = std::fs::remove_file(dir.join(&file));
             }
         }
         if new_stem != stem {
-            for bg in [source.join("backgrounds"), self.theme_dir.join("backgrounds")] {
+            for bg in [
+                source.join("backgrounds"),
+                self.theme_dir.join("backgrounds"),
+            ] {
                 if let Some(p) = still_in(&bg, &stem) {
-                    let e = p.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+                    let e = p
+                        .extension()
+                        .map(|e| e.to_string_lossy().into_owned())
+                        .unwrap_or_default();
                     let _ = std::fs::rename(&p, bg.join(format!("{}.{}", new_stem, e)));
                 }
             }
             self.write_toml(|t| Config::rename_section(&t, &stem, &new_stem))?;
-            if self.config.screen_formations.iter().any(|(_, f)| *f == stem) {
+            if self
+                .config
+                .screen_formations
+                .iter()
+                .any(|(_, f)| *f == stem)
+            {
                 let list: Vec<(String, String)> = self
                     .config
                     .screen_formations
                     .iter()
-                    .map(|(s, f)| (s.clone(), if *f == stem { new_stem.clone() } else { f.clone() }))
+                    .map(|(s, f)| {
+                        (
+                            s.clone(),
+                            if *f == stem {
+                                new_stem.clone()
+                            } else {
+                                f.clone()
+                            },
+                        )
+                    })
                     .collect();
                 let value = format!("\"{}\"", config::format_screens(&list));
                 self.write_global(|t| Config::update_text(&t, "", "screen_formations", &value))?;
@@ -1785,12 +2154,20 @@ impl State {
             ("particle_shape", "square") => 1.0,
             ("particle_shape", _) => return Err("particle_shape is circle or square".into()),
             (
-                "dim_with_brightness" | "match_window_colors" | "live_colors" | "pause_blur"
+                "dim_with_brightness"
+                | "match_window_colors"
+                | "live_colors"
+                | "pause_blur"
+                | "lock_screen"
                 | "performance_keep_moving",
                 "true",
             ) => 1.0,
             (
-                "dim_with_brightness" | "match_window_colors" | "live_colors" | "pause_blur"
+                "dim_with_brightness"
+                | "match_window_colors"
+                | "live_colors"
+                | "pause_blur"
+                | "lock_screen"
                 | "performance_keep_moving",
                 "false",
             ) => 0.0,
@@ -1807,7 +2184,11 @@ impl State {
             "brightness_floor" => {
                 self.live_global.insert(key.into(), v.clamp(0.0, 1.0));
             }
-            "dim_with_brightness" | "match_window_colors" | "live_colors" | "pause_blur"
+            "dim_with_brightness"
+            | "match_window_colors"
+            | "live_colors"
+            | "pause_blur"
+            | "lock_screen"
             | "performance_keep_moving" => {
                 self.live_global
                     .insert(key.into(), if v != 0.0 { 1.0 } else { 0.0 });
@@ -1847,6 +2228,70 @@ impl State {
         Ok(())
     }
 
+    /// The settings with every formation at its own defaults (Omasim's, and what its file
+    /// suggests: camera, and a picture's jitter and density), the theme's `[defaults]`
+    /// dropped, and the panel's own global settings (frame rate, window opacity,
+    /// particle shape, dimming and window colours) at Omasim's. The rotation's order,
+    /// what's on, and colours stay as the theme has them.
+    fn default_config(&self) -> Config {
+        let d = Config::default();
+        let mut c = self.file_config.clone();
+        c.defaults = d.defaults.clone();
+        c.exports = self
+            .ordered
+            .iter()
+            .map(|f| (export::stem(f).to_string(), self.own_defaults(f)))
+            .collect();
+        c.fps = d.fps;
+        c.window_shade = d.window_shade;
+        c.square = d.square;
+        c.follow_brightness = d.follow_brightness;
+        c.follow_colors = d.follow_colors;
+        c
+    }
+
+    /// A formation file's own settings: Omasim's defaults with what its header suggests.
+    fn own_defaults(&self, file: &str) -> ExportOptions {
+        let mut o = Config::default().defaults;
+        for (k, v) in self.suggested(file) {
+            o.set(k, v);
+        }
+        o
+    }
+
+    /// What a formation file's header suggests (written to its table when it's added).
+    fn suggested(&self, file: &str) -> Vec<(&'static str, f64)> {
+        let Some(h) = export::read_code(&self.live_dir().join(file))
+            .ok()
+            .and_then(|t| export::native_header(&t).map(|(h, _)| h))
+        else {
+            return vec![];
+        };
+        [
+            ("distance", h.distance),
+            ("height", h.height),
+            ("jitter", h.jitter),
+            ("density", h.start_density),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
+        .collect()
+    }
+
+    /// Drops every unsaved change, for every formation (`reset all`): the theme as saved.
+    /// With `defaults`, everything goes back to its defaults instead (`default_config`),
+    /// unsaved until it's saved to the theme.
+    fn reset_all(&mut self, defaults: bool) {
+        let before = self.current_options();
+        self.live_global.clear();
+        self.live_export.clear();
+        self.defaulted = defaults;
+        self.apply_overrides();
+        if self.current_options().consts != before.consts {
+            self.reload_formations();
+        }
+    }
+
     fn reset(&mut self) {
         let before = self.current_options();
         self.live_global.clear();
@@ -1863,7 +2308,11 @@ impl State {
         // The frames are the same (only constants changed): keep them rather than decode
         // them again, many times a second while a slider moves.
         let mut reuse = export::Decoded::new();
-        for ex in self.loaded.iter().chain(self.pinned.values().map(|(_, e)| e)) {
+        for ex in self
+            .loaded
+            .iter()
+            .chain(self.pinned.values().map(|(_, e)| e))
+        {
             if let (Some(name), Some(s)) = (&ex.frames, &ex.sheet) {
                 reuse.insert(self.live_dir().join(name), s.clone());
             }
@@ -1887,7 +2336,48 @@ impl State {
     }
 
     fn save(&mut self) -> Result<(), String> {
+        if self.defaulted {
+            // Every formation's table down to its place, whether it's on and its colours,
+            // with what its file suggests; the panel's global settings at Omasim's.
+            let tables: Vec<(String, Vec<(&str, f64)>)> = self
+                .ordered
+                .iter()
+                .map(|f| (export::stem(f).to_string(), self.suggested(f)))
+                .collect();
+            self.write_toml(|mut t| {
+                t = Config::clear_settings(&t, "defaults", &[]);
+                for (name, keys) in &tables {
+                    t = Config::clear_settings(&t, name, &["order", "enabled", "border", "accent"]);
+                    for (k, v) in keys {
+                        t = Config::update_text(&t, name, k, &config::toml_value(k, *v));
+                    }
+                }
+                t
+            })?;
+            let d = Config::default();
+            let globals = [
+                ("fps", d.fps),
+                ("window_opacity", d.window_shade),
+                ("particle_shape", if d.square { 1.0 } else { 0.0 }),
+                (
+                    "dim_with_brightness",
+                    if d.follow_brightness { 1.0 } else { 0.0 },
+                ),
+                (
+                    "match_window_colors",
+                    if d.follow_colors { 1.0 } else { 0.0 },
+                ),
+            ];
+            self.write_global(|mut t| {
+                for (k, v) in globals {
+                    t = Config::update_text(&t, "", k, &config::toml_value(k, v));
+                }
+                t
+            })?;
+            self.defaulted = false;
+        }
         if self.live_global.is_empty() && self.live_export.is_empty() {
+            self.apply_overrides();
             return Ok(());
         }
         let (global, per) = (self.live_global.clone(), self.live_export.clone());
@@ -1929,6 +2419,7 @@ impl State {
                 let stem = export::stem(&f);
                 json!({
                     "name": stem,
+                    "title": self.titles.get(f).cloned().unwrap_or_else(|| export::name_from_stem(stem)),
                     "enabled": self.enabled(f),
                     "supported": reason.is_none(),
                     "reason": reason,
@@ -1951,8 +2442,17 @@ impl State {
             60.0
         };
         let every = self.cadence.every.max(1);
+        // The daemon's own program, for the panel to send its commands through: one that
+        // knows every command this daemon does, where `omasim` on the PATH may be another
+        // version (an older package under a newer build, or the other way round). Not
+        // there once a package upgrade has replaced it ("… (deleted)").
+        let client = std::env::current_exe()
+            .ok()
+            .filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned());
         json!({
             "theme": self.theme,
+            "client": client,
             "active": self.active(),
             "current": self.current_name(),
             "file": file,
@@ -1979,6 +2479,9 @@ impl State {
             "match_window_colors": self.config.follow_colors,
             "live_colors": self.config.live_colors,
             "pause_blur": self.config.pause_blur,
+            "lock_screen": self.config.lock_screen,
+            "experimental": self.config.experimental,
+            "locked": self.locked,
             "window_opacity": self.config.window_shade,
             "particle_shape": if self.config.square { "square" } else { "circle" },
             "screensaver": self.saver.is_some(),
@@ -1994,16 +2497,20 @@ impl State {
             "backlight": self.backlight.unwrap_or(-1.0),
             "gain": self.gain(),
             "brightness_floor": self.config.brightness_floor,
-            "unsaved": !self.live_global.is_empty() || !self.live_export.is_empty(),
+            "unsaved": self.defaulted || !self.live_global.is_empty() || !self.live_export.is_empty(),
             "cadence": { "refresh": refresh, "every": every, "effectiveFps": refresh / every as f64 },
             "renderer": "native",
             // A picture's frames' resolution: the most its resolution reaches.
             "picture": self.loaded.as_ref().and_then(|e| e.full).map(|f| json!({"full": f})),
             "unsupported": self.unsupported.iter().map(|(f, e)| json!({"file": f, "reason": e})).collect::<Vec<_>>(),
             "options": {
-                "brightness": o.brightness, "soften_highlights": o.highlights, "distance": o.distance,
+                "brightness": o.brightness, "soften_highlights": o.highlights, "distance": o.distance, "zoom": o.zoom,
                 "height": o.height, "orbit": o.orbit, "speed": o.speed,
                 "density": o.density, "jitter": o.jitter,
+                "move_x": o.shift[0], "move_y": o.shift[1],
+                "camera_x": o.eye[0], "camera_y": o.eye[1], "camera_z": o.eye[2],
+                "tilt": o.tilt.unwrap_or_else(|| crate::camera::Camera::tilt_of(o.distance, o.height)),
+                "roll": o.roll,
             },
         })
     }
@@ -2056,6 +2563,11 @@ impl State {
             ["reload"] => {
                 self.reload();
                 self.status().to_string()
+            }
+            ["set", "experimental", v @ ("true" | "false")] => {
+                // A mode rather than a setting to try out: kept at once, no Save needed.
+                let r = self.write_global(|t| Config::update_text(&t, "", "experimental", v));
+                result(r, self)
             }
             ["set", "low_battery", v @ ("true" | "false")] => {
                 let r = self.write_global(|t| Config::update_text(&t, "", "low_battery", v));
@@ -2114,6 +2626,14 @@ impl State {
                 self.reset();
                 self.status().to_string()
             }
+            ["reset", "all"] => {
+                self.reset_all(false);
+                self.status().to_string()
+            }
+            ["defaults"] => {
+                self.reset_all(true);
+                self.status().to_string()
+            }
             ["screensaver"] => {
                 let r = self.start_screensaver();
                 result(r, self)
@@ -2138,14 +2658,24 @@ impl State {
                 let r = self.delete_formation(name);
                 result(r, self)
             }
-            ["rename", name, new @ ..] if !new.is_empty() => match self.rename_formation(name, &new.join(" ")) {
+            ["duplicate", name] => match self.duplicate_formation(name) {
                 Ok(n) => {
                     let mut st = self.status();
-                    st["renamed"] = json!(n);
+                    st["duplicated"] = json!(n);
                     st.to_string()
                 }
                 Err(e) => json!({ "error": e }).to_string(),
             },
+            ["rename", name, new @ ..] if !new.is_empty() => {
+                match self.rename_formation(name, &new.join(" ")) {
+                    Ok(n) => {
+                        let mut st = self.status();
+                        st["renamed"] = json!(n);
+                        st.to_string()
+                    }
+                    Err(e) => json!({ "error": e }).to_string(),
+                }
+            }
             ["import", path] => match self.import(path) {
                 Ok(name) => {
                     let mut st = self.status();
@@ -2297,8 +2827,10 @@ impl State {
         {
             self.next(1);
         }
-        // Performance mode spawns nothing: no owe status every 2 s.
-        if n.is_multiple_of(4) && !self.performance_still() {
+        // Performance mode spawns nothing: no owe status every 2 s. Around a lock or a
+        // wake, every half second.
+        let fast = self.owe_fast_until.is_some_and(|t| Instant::now() < t);
+        if (fast || n.is_multiple_of(4)) && !self.performance_still() {
             self.poll_owe();
         }
     }
@@ -2331,10 +2863,31 @@ impl State {
             return;
         };
         let b = |k: &str| s.get(k).and_then(Value::as_bool).unwrap_or(false);
-        self.owe_reason = if b("locked") {
+        // The panel opens half a second before the lock takes hold, and owe sees the
+        // displays come back on a moment after the lock screen wakes them.
+        // Any program may open a layer by the panel's name, so the panel alone counts
+        // only for its first 3 s, until owe confirms the lock.
+        let fresh = self.lock_panel
+            && self
+                .lock_woke
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+        let owe_locked = b("locked");
+        self.locked = owe_locked || fresh;
+        let waking = fresh && owe_locked;
+        let b = |k: &str| b(k) && !(waking && k == "monitors_off");
+        // With the wallpaper drawn above the lock screen, locking doesn't pause it (nor
+        // does a fullscreen window, hidden under the lock); displays going off still do.
+        let drawn_on_lock = self.locked && self.config.lock_screen && self.above_lock == Some(true);
+        self.owe_reason = if self.locked && !drawn_on_lock {
             "locked"
         } else if b("monitors_off") {
             "display-off"
+        } else if drawn_on_lock {
+            if self.config.pause_on_battery && b("on_battery") {
+                "battery"
+            } else {
+                ""
+            }
         } else if b("fullscreen") {
             "fullscreen"
         } else if self.config.pause_on_battery && b("on_battery") {
@@ -2344,7 +2897,8 @@ impl State {
         }
         .into();
         // Locking or turning the displays off ends the screensaver at once.
-        if self.saver.is_some() && (self.owe_reason == "locked" || self.owe_reason == "display-off")
+        if self.saver.is_some()
+            && (self.locked || self.owe_reason == "locked" || self.owe_reason == "display-off")
         {
             self.end_screensaver();
         }
@@ -2383,6 +2937,14 @@ fn set_name_line(text: &str, name: &str) -> String {
     out.join("\n")
 }
 
+/// A file's bytes, if it's a plain file and not a link (see `duplicate_formation`).
+fn read_plain(path: &Path) -> std::io::Result<Vec<u8>> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::other("not a plain file"));
+    }
+    std::fs::read(path)
+}
+
 fn still_in(dir: &Path, base: &str) -> Option<PathBuf> {
     let mut found: Vec<PathBuf> = stills(dir)
         .filter(|p| p.file_stem().is_some_and(|s| s.to_string_lossy() == base))
@@ -2400,7 +2962,8 @@ fn stills(dir: &Path) -> impl Iterator<Item = PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             p.extension().is_some_and(|e| {
-                ["webp", "png", "jpg", "jpeg"].contains(&e.to_string_lossy().to_lowercase().as_str())
+                ["webp", "png", "jpg", "jpeg"]
+                    .contains(&e.to_string_lossy().to_lowercase().as_str())
             })
         })
 }
@@ -2416,6 +2979,30 @@ fn clock_seed() -> f64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
     z ^= z >> 31;
     (z >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// The layer rule that draws the wallpaper, and the lock screen plugin's password field
+/// above it, over the lock screen (`above_lock = 1`: drawn, never given input), or turns
+/// it off. Named, so switching it again replaces it rather than adding another.
+pub fn lock_rule(on: bool) -> String {
+    format!(
+        "hl.layer_rule({{ name = 'omasim-above-lock', enabled = {on}, match = {{ namespace = '^(omasim|omasim-lock-field|omasim-lock-focus)$' }}, above_lock = 1 }})"
+    )
+}
+
+/// How often each screen is read for the border colours: the read rides on a frame and
+/// nothing waits for it. Measured against an orbiting formation (behind.rs's `replay`),
+/// borders follow particles closest at this rate; the send rules there keep Hyprland's
+/// share small. OMASIM_BEHIND_MS overrides it, for measuring.
+fn behind_interval() -> Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("OMASIM_BEHIND_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|ms| (20..=10_000).contains(ms))
+            .unwrap_or(50)
+    }))
 }
 
 #[cfg(test)]
@@ -2525,6 +3112,71 @@ mod tests {
     }
 
     #[test]
+    fn reset_all_and_defaults_cover_the_whole_theme() {
+        let Some((tmp, mut s)) = theme_state() else {
+            return;
+        };
+        let opt = |st: &Value, k: &str| st["options"][k].as_f64().unwrap();
+        let cmd =
+            |s: &mut State, c: &str| -> Value { serde_json::from_str(&s.command(c)).unwrap() };
+        // Unsaved changes on two formations and a global one all go.
+        let fps = cmd(&mut s, "status")["fps"].clone();
+        s.command("set speed 2");
+        s.command("set fps 30");
+        s.command("next");
+        s.command("set roll 40");
+        let st = cmd(&mut s, "reset all");
+        assert_eq!(st["unsaved"], false);
+        assert_eq!((opt(&st, "roll"), &st["fps"]), (0.0, &fps));
+        let st = cmd(&mut s, "prev");
+        assert_eq!(opt(&st, "speed"), 1.0, "the other formation's too");
+        // Defaults: each formation's file's own settings, over what the theme saved.
+        s.command("set distance 41");
+        s.command("set brightness 1.5");
+        s.command("save");
+        let st = cmd(&mut s, "defaults");
+        assert_eq!(st["unsaved"], true);
+        assert_eq!(
+            (opt(&st, "distance"), opt(&st, "brightness")),
+            (30.0, 1.0),
+            "{}",
+            st["options"]
+        );
+        // Changes on top of the defaults, then saved: the theme's tables say just that.
+        s.command("set speed 3");
+        let st = cmd(&mut s, "save");
+        assert_eq!(st["unsaved"], false);
+        let toml =
+            std::fs::read_to_string(tmp.0.join("themes/test-theme/live/omasim.toml")).unwrap();
+        let star = toml
+            .split("[0-star-tunnel]")
+            .nth(1)
+            .unwrap()
+            .split("\n[")
+            .next()
+            .unwrap();
+        assert!(
+            star.contains("distance = 30") && star.contains("speed = 3"),
+            "{}",
+            star
+        );
+        assert!(
+            !star.contains("41") && !star.contains("brightness"),
+            "{}",
+            star
+        );
+        assert_eq!(opt(&cmd(&mut s, "status"), "speed"), 3.0);
+        // And back from defaults to the theme as saved.
+        s.command("set speed 4");
+        cmd(&mut s, "defaults");
+        let st = cmd(&mut s, "reset all");
+        assert_eq!(
+            (opt(&st, "speed"), st["unsaved"].as_bool()),
+            (3.0, Some(false))
+        );
+    }
+
+    #[test]
     fn commands_against_theme() {
         let Some((_tmp, mut s)) = theme_state() else {
             return;
@@ -2539,6 +3191,13 @@ mod tests {
         let st: Value = serde_json::from_str(&s.command("status")).unwrap();
         assert_eq!(st["current"], "0-star-tunnel");
         assert_eq!(st["options"]["distance"], 30.0);
+        assert!(
+            st["client"]
+                .as_str()
+                .is_some_and(|c| std::path::Path::new(c).is_file()),
+            "{}",
+            st["client"]
+        );
         let loaded_gen = s.export_gen;
         let st: Value = serde_json::from_str(&s.command("next")).unwrap();
         assert_eq!(st["index"], 1);
@@ -2549,9 +3208,20 @@ mod tests {
         let st: Value = serde_json::from_str(&s.command("set bogus 1")).unwrap();
         assert!(st["error"].as_str().unwrap().contains("unknown"));
         // NaN and infinity are refused, not stored (NaN passes through clamp).
-        for c in ["set brightness nan", "set orbit NaN", "set speed inf", "set low_battery_level nan", "set fps -infinity"] {
+        for c in [
+            "set brightness nan",
+            "set orbit NaN",
+            "set speed inf",
+            "set low_battery_level nan",
+            "set fps -infinity",
+        ] {
             let st: Value = serde_json::from_str(&s.command(c)).unwrap();
-            assert!(st["error"].as_str().unwrap_or("").contains("not a number"), "{}: {}", c, st);
+            assert!(
+                st["error"].as_str().unwrap_or("").contains("not a number"),
+                "{}: {}",
+                c,
+                st
+            );
         }
         let st: Value = serde_json::from_str(&s.command("set speed 1e308")).unwrap();
         assert_eq!(st["options"]["speed"], 5.0);
@@ -2561,7 +3231,11 @@ mod tests {
         assert!(seed > 0.0 && seed < 1.0);
         s.command("set const.arms 5");
         assert!(s.export_gen > loaded_gen);
-        assert_eq!(s.loaded.as_ref().unwrap().seed, seed, "a reload keeps the seed");
+        assert_eq!(
+            s.loaded.as_ref().unwrap().seed,
+            seed,
+            "a reload keeps the seed"
+        );
         // Showing a formation again picks a new one.
         s.command("next");
         s.command("prev");
@@ -2577,15 +3251,34 @@ mod tests {
         // as it needs it), and jitter is drawn too.
         let was = s.export_gen;
         s.command("set density 50");
-        s.command("set jitter 4");
-        assert_eq!(s.export_gen, was, "resolution and jitter are live, not a reload");
-        assert!(s.loaded.as_ref().unwrap().count_at(50.0).abs_diff(full * 3 / 16) <= 1);
+        s.command("set jitter 0.4");
+        assert_eq!(
+            s.export_gen, was,
+            "resolution and jitter are live, not a reload"
+        );
+        assert!(
+            s.loaded
+                .as_ref()
+                .unwrap()
+                .count_at(50.0)
+                .abs_diff(full * 3 / 16)
+                <= 1
+        );
         let st: Value = serde_json::from_str(&s.command("set density 150")).unwrap();
-        assert_eq!((st["options"]["density"].as_f64(), st["options"]["jitter"].as_f64()), (Some(150.0), Some(4.0)));
+        assert_eq!(
+            (
+                st["options"]["density"].as_f64(),
+                st["options"]["jitter"].as_f64()
+            ),
+            (Some(150.0), Some(0.4))
+        );
         // `resolution`, its old name, still sets it, saved as density.
         s.command("set resolution 140");
         assert_eq!(s.current_options().density, 140.0);
-        assert!(s.live_export[&s.current_name()].contains_key("density") && !s.live_export[&s.current_name()].contains_key("resolution"));
+        assert!(
+            s.live_export[&s.current_name()].contains_key("density")
+                && !s.live_export[&s.current_name()].contains_key("resolution")
+        );
         s.command("set density 150");
         assert_eq!(s.export_gen, was);
         // Loaded again, it's given room for 150%.
@@ -2644,13 +3337,24 @@ mod tests {
         let was = s.export_gen;
         s.command("performance on");
         assert_eq!(
-            s.loaded.as_ref().unwrap().count_for(100.0, s.particle_share()),
+            s.loaded
+                .as_ref()
+                .unwrap()
+                .count_for(100.0, s.particle_share()),
             (full as f64 * 0.25).round() as u32
         );
         s.command("set performance_particles 0.5");
-        let half = s.loaded.as_ref().unwrap().count_for(100.0, s.particle_share());
+        let half = s
+            .loaded
+            .as_ref()
+            .unwrap()
+            .count_for(100.0, s.particle_share());
         s.command("set performance_particles 0.51");
-        let more = s.loaded.as_ref().unwrap().count_for(100.0, s.particle_share());
+        let more = s
+            .loaded
+            .as_ref()
+            .unwrap()
+            .count_for(100.0, s.particle_share());
         assert_eq!(
             (half, more),
             (
@@ -2660,8 +3364,17 @@ mod tests {
         );
         assert!(s.sparseness() > 1.0 && s.sparseness() < 2.0);
         s.command("performance off");
-        assert_eq!(s.export_gen, was, "performance mode changes what's drawn, not the formation");
-        assert_eq!(s.loaded.as_ref().unwrap().count_for(100.0, s.particle_share()), full * 3 / 4);
+        assert_eq!(
+            s.export_gen, was,
+            "performance mode changes what's drawn, not the formation"
+        );
+        assert_eq!(
+            s.loaded
+                .as_ref()
+                .unwrap()
+                .count_for(100.0, s.particle_share()),
+            full * 3 / 4
+        );
         assert_eq!(s.sparseness(), 1.0);
         let st: Value = serde_json::from_str(&s.command("set performance_particles 0.5")).unwrap();
         assert_eq!(st["performance_particles"], 0.5);
@@ -2905,15 +3618,30 @@ mod tests {
         };
         let frames = crate::sheet::write(&sheet).unwrap();
         std::fs::write(dir.join(crate::image::FRAMES_FILE), &frames).unwrap();
-        let text = crate::image::template("Tiny Gif", crate::image::FRAMES_FILE, 2, 1, crate::picture::Kind::Gif, 2, &crate::image::Options { layers: 3, ..Default::default() });
+        let text = crate::image::template(
+            "Tiny Gif",
+            crate::image::FRAMES_FILE,
+            2,
+            1,
+            crate::picture::Kind::Gif,
+            2,
+            &crate::image::Options {
+                layers: 3,
+                ..Default::default()
+            },
+        );
         let f = dir.join("image.formation.js");
         std::fs::write(&f, &text).unwrap();
-        let st: Value = serde_json::from_str(&s.command(&format!("import {}", f.display()))).unwrap();
+        let st: Value =
+            serde_json::from_str(&s.command(&format!("import {}", f.display()))).unwrap();
         let tiny = format!("{}-tiny-gif", total + 2);
         assert_eq!(st["imported"], tiny.as_str(), "{}", st);
         for d in ["theme/live", "themes/test-theme/live"] {
             let d = tmp.0.join(d);
-            assert_eq!(std::fs::read(d.join("tiny-gif.frames.png")).unwrap(), frames);
+            assert_eq!(
+                std::fs::read(d.join("tiny-gif.frames.png")).unwrap(),
+                frames
+            );
             let t = std::fs::read_to_string(d.join(format!("{}.formation.js", tiny))).unwrap();
             assert!(t.contains("\n// @frames tiny-gif.frames.png\n"), "{}", t);
         }
@@ -2921,11 +3649,24 @@ mod tests {
         // Its resolution and jitter are settings like any formation's. Jitter needs no
         // rebuild; resolution rebuilds it with the frames it had (not decoded again).
         let st: Value = serde_json::from_str(&s.command("status")).unwrap();
-        assert_eq!(st["picture"]["full"], 1.0, "a 2 x 1 picture holds little: {}", st["picture"]);
-        assert_eq!((st["options"]["jitter"].as_f64(), st["options"]["density"].as_f64()), (Some(0.0), Some(100.0)));
-        let (was, frames_before) = (s.export_gen, s.loaded.as_ref().unwrap().sheet.clone().unwrap());
-        let st: Value = serde_json::from_str(&s.command("set jitter 7")).unwrap();
-        assert_eq!(st["options"]["jitter"], 7.0, "{}", st["options"]);
+        assert_eq!(
+            st["picture"]["full"], 1.0,
+            "a 2 x 1 picture holds little: {}",
+            st["picture"]
+        );
+        assert_eq!(
+            (
+                st["options"]["jitter"].as_f64(),
+                st["options"]["density"].as_f64()
+            ),
+            (Some(0.0), Some(100.0))
+        );
+        let (was, frames_before) = (
+            s.export_gen,
+            s.loaded.as_ref().unwrap().sheet.clone().unwrap(),
+        );
+        let st: Value = serde_json::from_str(&s.command("set jitter 0.7")).unwrap();
+        assert_eq!(st["options"]["jitter"], 0.7, "{}", st["options"]);
         assert_eq!(s.export_gen, was, "jitter is drawn, not compiled in");
         let st: Value = serde_json::from_str(&s.command("set density 50")).unwrap();
         assert_eq!(st["options"]["density"], 50.0);
@@ -2933,17 +3674,30 @@ mod tests {
         // A const change rebuilds it with the frames it had (not decoded again).
         s.command("set const.anything 1");
         assert!(s.export_gen > was);
-        assert!(std::sync::Arc::ptr_eq(s.loaded.as_ref().unwrap().sheet.as_ref().unwrap(), &frames_before));
+        assert!(std::sync::Arc::ptr_eq(
+            s.loaded.as_ref().unwrap().sheet.as_ref().unwrap(),
+            &frames_before
+        ));
         s.command("reset");
         // Without its frames file it's refused, and nothing is written.
         std::fs::remove_file(dir.join(crate::image::FRAMES_FILE)).unwrap();
         std::fs::write(&f, text.replace("Tiny Gif", "Lost Gif")).unwrap();
-        let st: Value = serde_json::from_str(&s.command(&format!("import {}", f.display()))).unwrap();
-        assert!(st["error"].as_str().unwrap().contains("image.frames.png"), "{}", st);
-        assert!(!tmp.0.join(format!("theme/live/{}-lost-gif.formation.js", total + 3)).exists());
+        let st: Value =
+            serde_json::from_str(&s.command(&format!("import {}", f.display()))).unwrap();
+        assert!(
+            st["error"].as_str().unwrap().contains("image.frames.png"),
+            "{}",
+            st
+        );
+        assert!(
+            !tmp.0
+                .join(format!("theme/live/{}-lost-gif.formation.js", total + 3))
+                .exists()
+        );
         // A damaged one too.
         std::fs::write(dir.join(crate::image::FRAMES_FILE), b"nope").unwrap();
-        let st: Value = serde_json::from_str(&s.command(&format!("import {}", f.display()))).unwrap();
+        let st: Value =
+            serde_json::from_str(&s.command(&format!("import {}", f.display()))).unwrap();
         assert!(st["error"].is_string(), "{}", st);
 
         // Renaming: its files, frames, still and settings follow, in both copies, and it
@@ -2955,43 +3709,149 @@ mod tests {
         s.command("set distance 41");
         s.command("save");
         let place = s.exports.iter().position(|f| f.starts_with(&tiny)).unwrap();
-        let st: Value = serde_json::from_str(&s.command(&format!("rename {} My  Picture, 2!", tiny))).unwrap();
+        let st: Value =
+            serde_json::from_str(&s.command(&format!("rename {} My  Picture, 2!", tiny))).unwrap();
         let new = format!("{}-my-picture-2", number);
         assert_eq!(st["renamed"], new.as_str(), "{}", st);
         assert_eq!(s.current_name(), new);
-        assert_eq!(s.exports.iter().position(|f| f.starts_with(&new)), Some(place));
+        assert_eq!(
+            s.exports.iter().position(|f| f.starts_with(&new)),
+            Some(place)
+        );
         for d in ["theme/live", "themes/test-theme/live"] {
             let d = tmp.0.join(d);
             assert!(!d.join(format!("{}.formation.js", tiny)).exists());
             assert!(!d.join("tiny-gif.frames.png").exists());
-            assert_eq!(std::fs::read(d.join("my-picture-2.frames.png")).unwrap(), frames);
+            assert_eq!(
+                std::fs::read(d.join("my-picture-2.frames.png")).unwrap(),
+                frames
+            );
             let t = std::fs::read_to_string(d.join(format!("{}.formation.js", new))).unwrap();
             assert!(t.starts_with("// @name My Picture, 2!\n"), "{}", t);
-            assert!(t.contains("\n// @frames my-picture-2.frames.png\n"), "{}", t);
+            assert!(
+                t.contains("\n// @frames my-picture-2.frames.png\n"),
+                "{}",
+                t
+            );
             let toml = std::fs::read_to_string(d.join("omasim.toml")).unwrap();
-            assert!(toml.contains(&format!("[{}]", new)) && !toml.contains(&format!("[{}]", tiny)), "{}", toml);
+            assert!(
+                toml.contains(&format!("[{}]", new)) && !toml.contains(&format!("[{}]", tiny)),
+                "{}",
+                toml
+            );
         }
-        assert_eq!(std::fs::read(bg.join(format!("{}.png", new))).unwrap(), b"still");
-        assert_eq!(s.current_options().distance, 41.0, "its settings came with it");
+        assert_eq!(
+            std::fs::read(bg.join(format!("{}.png", new))).unwrap(),
+            b"still"
+        );
+        assert_eq!(
+            s.current_options().distance,
+            41.0,
+            "its settings came with it"
+        );
         // What a name can't be.
         let err = |s: &mut State, cmd: &str| -> String {
             let st: Value = serde_json::from_str(&s.command(cmd)).unwrap();
-            st["error"].as_str().unwrap_or_else(|| panic!("{} gave {}", cmd, st)).to_string()
+            st["error"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{} gave {}", cmd, st))
+                .to_string()
         };
         assert!(err(&mut s, &format!("rename {} Twenty one characters", new)).contains("up to 20"));
         assert!(err(&mut s, &format!("rename {} 日本", new)).contains("a letter or a digit"));
-        assert!(err(&mut s, &format!("rename {} hypernova", new)).contains("already has 5-hypernova"));
+        assert!(
+            err(&mut s, &format!("rename {} hypernova", new)).contains("already has 5-hypernova")
+        );
         assert!(err(&mut s, "rename nothing-here New").contains("no formation"));
-        assert!(s.rename_formation(&new, "\u{7}\n").unwrap_err().contains("empty"));
+        assert!(
+            s.rename_formation(&new, "\u{7}\n")
+                .unwrap_err()
+                .contains("empty")
+        );
         // A new line can't add a line of code to the file; only letters, digits and
         // hyphens reach its name.
         let r = s.rename_formation(&new, "Ok\nx = 1; ../..").unwrap();
         assert_eq!(r, format!("{}-ok-x-1", number));
-        let t = std::fs::read_to_string(tmp.0.join(format!("theme/live/{}.formation.js", r))).unwrap();
+        let t =
+            std::fs::read_to_string(tmp.0.join(format!("theme/live/{}.formation.js", r))).unwrap();
         assert!(t.starts_with("// @name Ok x = 1; ../..\n"), "{}", t);
         // The same name in other letters just renames it in place.
         let r2 = s.rename_formation(&r, "OK X 1").unwrap();
         assert_eq!(r2, r);
+
+        // Duplicating: a copy named after it, with its frames, still and settings, just
+        // after it; a copy of the copy counts on rather than adding another "_1".
+        s.rename_formation(&r, "Picture").unwrap();
+        let pic = format!("{}-picture", number);
+        std::fs::write(bg.join(format!("{}.png", pic)), b"still").unwrap();
+        let st: Value = serde_json::from_str(&s.command(&format!("duplicate {}", pic))).unwrap();
+        let copy = st["duplicated"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{}", st))
+            .to_string();
+        let n = number + 1;
+        assert_eq!(copy, format!("{}-picture-1", n));
+        let titles: Vec<(String, String)> = st["formations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["name"].as_str().unwrap().to_string(),
+                    f["title"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let at = titles.iter().position(|(f, _)| *f == pic).unwrap();
+        assert_eq!(
+            titles[at + 1],
+            (copy.clone(), "Picture_1".to_string()),
+            "just after it: {titles:?}"
+        );
+        for d in ["theme/live", "themes/test-theme/live"] {
+            let d = tmp.0.join(d);
+            assert_eq!(
+                std::fs::read(d.join("picture-1.frames.png")).unwrap(),
+                frames
+            );
+            assert!(
+                d.join("picture.frames.png").exists(),
+                "the original keeps its own"
+            );
+            let t = std::fs::read_to_string(d.join(format!("{}.formation.js", copy))).unwrap();
+            assert!(t.starts_with("// @name Picture_1\n"), "{}", t);
+            assert!(t.contains("\n// @frames picture-1.frames.png\n"), "{}", t);
+            let toml = std::fs::read_to_string(d.join("omasim.toml")).unwrap();
+            assert!(
+                toml.contains(&format!("[{}]\ndistance = 41", copy)),
+                "{}",
+                toml
+            );
+        }
+        assert_eq!(
+            std::fs::read(bg.join(format!("{}.png", copy))).unwrap(),
+            b"still"
+        );
+        s.command(&format!("goto {}", copy));
+        assert_eq!(
+            s.current_options().distance,
+            41.0,
+            "its settings came with it"
+        );
+        let st: Value = serde_json::from_str(&s.command(&format!("duplicate {}", copy))).unwrap();
+        assert_eq!(
+            st["duplicated"],
+            format!("{}-picture-2", n + 1).as_str(),
+            "{}",
+            st
+        );
+        let st: Value = serde_json::from_str(&s.command(&format!("duplicate {}", pic))).unwrap();
+        assert_eq!(
+            st["duplicated"],
+            format!("{}-picture-3", n + 2).as_str(),
+            "Picture_1 and _2 are taken: {}",
+            st
+        );
+        assert!(err(&mut s, "duplicate nothing-here").contains("no formation"));
     }
 }
-

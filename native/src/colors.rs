@@ -36,7 +36,7 @@ fn hex(c: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
 }
 
-fn hsl(h: f64, s: f64, l: f64) -> [u8; 3] {
+pub(crate) fn hsl(h: f64, s: f64, l: f64) -> [u8; 3] {
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let hp = (h.rem_euclid(1.0)) * 6.0;
     let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
@@ -155,7 +155,10 @@ fn split_gradient(g: &str) -> Option<(Vec<String>, u32)> {
     for t in g.split_whitespace() {
         if let Some(a) = t.strip_suffix("deg") {
             angle = a.parse().ok()?;
-        } else if t.chars().all(|c| c.is_ascii_alphanumeric() || "(),.#".contains(c)) {
+        } else if t
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "(),.#".contains(c))
+        {
             stops.push(t.to_string());
         } else {
             return None;
@@ -322,7 +325,7 @@ fn shell_socket() -> Option<PathBuf> {
 
 /// A shell IPC call: fields split by unit separators, ended by a record separator. True
 /// when the shell ran it ("OK"); false sends the caller to `omarchy-shell`.
-fn shell_call(fields: &[&str]) -> bool {
+pub(crate) fn shell_call(fields: &[&str]) -> bool {
     if fields.iter().any(|f| f.contains(['\x1e', '\x1f'])) {
         return false;
     }
@@ -446,9 +449,18 @@ mod tests {
             split_gradient("rgba(33ccffee) rgba(00ff99ee) 45deg"),
             Some((vec!["rgba(33ccffee)".into(), "rgba(00ff99ee)".into()], 45))
         );
-        assert_eq!(split_gradient("#89b4fa 0xff112233"), Some((vec!["#89b4fa".into(), "0xff112233".into()], 0)));
+        assert_eq!(
+            split_gradient("#89b4fa 0xff112233"),
+            Some((vec!["#89b4fa".into(), "0xff112233".into()], 0))
+        );
         // A quote (or anything else Lua could act on) refuses the whole gradient.
-        for bad in [r#"rgba(1)"..os.execute("id").."#, "a\"}", "x;y", "a--b", "a[[b"] {
+        for bad in [
+            r#"rgba(1)"..os.execute("id").."#,
+            "a\"}",
+            "x;y",
+            "a--b",
+            "a[[b",
+        ] {
             assert_eq!(split_gradient(bad), None, "{}", bad);
         }
     }

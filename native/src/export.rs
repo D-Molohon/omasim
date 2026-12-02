@@ -54,7 +54,6 @@ pub struct Export {
     pub full: Option<f64>,
 }
 
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bloom {
     pub strength: f64,
@@ -300,9 +299,11 @@ pub fn native_header(text: &str) -> Option<(Header, usize)> {
             .split_once(char::is_whitespace)
             .map(|(k, v)| (k, v.trim()))
             .unwrap_or((kv, ""));
+        // Finite only: Rust reads "nan" and "inf" as numbers, and NaN passes `clamp`.
         let nums: Vec<f64> = value
             .split_whitespace()
-            .filter_map(|n| n.parse().ok())
+            .filter_map(|n| n.parse::<f64>().ok())
+            .filter(|n| n.is_finite())
             .collect();
         let off = value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("none");
         seen = true;
@@ -359,11 +360,15 @@ pub fn native_header(text: &str) -> Option<(Header, usize)> {
             "background" => h.background = value.to_string(),
             "distance" => h.distance = nums.first().copied(),
             "jitter" => h.jitter = nums.first().copied().filter(|v| v.is_finite()),
-            "start-density" | "start-resolution" => h.start_density = nums.first().copied().filter(|v| v.is_finite()),
+            "start-density" | "start-resolution" => {
+                h.start_density = nums.first().copied().filter(|v| v.is_finite())
+            }
             "height" => h.height = nums.first().copied(),
             "compat" => h.compat = value.eq_ignore_ascii_case("casberry"),
             "frames" => h.frames = Some(value.trim().to_string()),
-            "resolution" => h.resolution = nums.first().copied().filter(|v| v.is_finite() && *v > 0.0),
+            "resolution" => {
+                h.resolution = nums.first().copied().filter(|v| v.is_finite() && *v > 0.0)
+            }
             "param" => {
                 let mut it = value.split_whitespace();
                 if let (Some(id), Some(v)) = (it.next(), it.next().and_then(|v| v.parse().ok())) {
@@ -461,8 +466,7 @@ fn load_native(
     consts: &HashMap<String, f64>,
 ) -> Result<Export, Unsupported> {
     let code = with_consts(code, consts);
-    let stmts = js::parse(&code)
-        .map_err(|e| Unsupported(format!("formation code: {}", e)))?;
+    let stmts = js::parse(&code).map_err(|e| Unsupported(format!("formation code: {}", e)))?;
     let params: HashMap<String, f64> = h.params.iter().cloned().collect();
     let names = HashMap::from([("COUNT".to_string(), h.count as f64)]);
     let compiled = wgsl::compile(&stmts, &params, &names, h.compat)
@@ -686,7 +690,11 @@ impl Export {
     /// 100%, or for a picture its frames' resolution; never more than 4 times the count, or
     /// what a picture's frames hold.
     pub fn at_resolution(&self, r: f64) -> u32 {
-        let r = if r.is_finite() { r.clamp(25.0, 200.0) / 100.0 } else { 1.0 };
+        let r = if r.is_finite() {
+            r.clamp(25.0, 200.0) / 100.0
+        } else {
+            1.0
+        };
         let file = self.file_count as f64;
         let (usual, most) = match self.full {
             Some(f) if f > 0.0 => (file * (100.0 / f).powi(2), file),
@@ -751,6 +759,55 @@ pub fn fit_name(name: &str) -> String {
     }
 }
 
+/// The name for a copy of a formation called `name`: "_1" on the end, or the next number
+/// if it ends in one already ("Halo" → "Halo_1", "Halo_1" → "Halo_2", never "Halo_1_1"),
+/// the name cut short to keep the number within `NAME_MAX` (twenty characters keep their
+/// first eighteen and end "_1"), and the number counted up while `taken` says a name is.
+pub fn copy_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let name = clean_name(name);
+    let (base, mut n) = match name.rsplit_once('_') {
+        Some((b, d))
+            if !b.is_empty()
+                && (1..=4).contains(&d.len())
+                && d.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            (b.to_string(), d.parse::<u32>().unwrap_or(0) + 1)
+        }
+        _ => (name.clone(), 1),
+    };
+    loop {
+        let tail = format!("_{}", n);
+        let keep = NAME_MAX.saturating_sub(tail.chars().count());
+        let cut: String = base.chars().take(keep).collect();
+        let candidate = format!("{}{}", cut.trim_end(), tail);
+        if !taken(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// A formation's name from its file name, as the panel shows one with no `// @name`
+/// ("0-ocean-grid" → "Ocean Grid").
+pub fn name_from_stem(stem: &str) -> String {
+    let bare = stem.trim_start_matches(|c: char| c.is_ascii_digit());
+    let bare = if bare.len() < stem.len() {
+        bare.trim_start_matches(['-', '_'])
+    } else {
+        stem
+    };
+    bare.split(['-', '_'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect::<String>())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The part of a formation's file name made from its name: lowercase ASCII letters and
 /// digits, with single hyphens between words ("Sunset, 2!" → "sunset-2"). Nothing else
 /// gets into a file name, so a name can't add a folder, a dot file or a quote. Empty when
@@ -792,13 +849,21 @@ pub fn load_file(path: &Path, consts: &HashMap<String, f64>) -> Result<Export, U
 pub type Decoded = HashMap<PathBuf, Arc<Sheet>>;
 
 /// `load_file`, taking the frames from `reuse` when they're there.
-pub fn load_file_reusing(path: &Path, consts: &HashMap<String, f64>, reuse: &Decoded) -> Result<Export, Unsupported> {
+pub fn load_file_reusing(
+    path: &Path,
+    consts: &HashMap<String, f64>,
+    reuse: &Decoded,
+) -> Result<Export, Unsupported> {
     if !reuse.is_empty() {
-        let text = read_code(path).map_err(|e| Unsupported(format!("{}: {}", path.display(), e)))?;
+        let text =
+            read_code(path).map_err(|e| Unsupported(format!("{}: {}", path.display(), e)))?;
         if let Some(sheet) = frames_path(path, &text)?.and_then(|f| reuse.get(&f)) {
             let mut ex = load(&text, consts)?;
             ex.sheet = Some(sheet.clone());
-            ex.stem = path.file_name().map(|f| stem(&*f.to_string_lossy()).to_string()).unwrap_or_default();
+            ex.stem = path
+                .file_name()
+                .map(|f| stem(&*f.to_string_lossy()).to_string())
+                .unwrap_or_default();
             return Ok(ex);
         }
     }
@@ -807,7 +872,10 @@ pub fn load_file_reusing(path: &Path, consts: &HashMap<String, f64>, reuse: &Dec
         let s = sheet::read(&bytes).map_err(|e| Unsupported(format!("{}: {}", name, e)))?;
         ex.sheet = Some(Arc::new(s));
     }
-    ex.stem = path.file_name().map(|f| stem(&*f.to_string_lossy()).to_string()).unwrap_or_default();
+    ex.stem = path
+        .file_name()
+        .map(|f| stem(&*f.to_string_lossy()).to_string())
+        .unwrap_or_default();
     Ok(ex)
 }
 
@@ -835,32 +903,49 @@ pub fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     use std::os::unix::fs::OpenOptionsExt;
     // Opening a pipe without O_NONBLOCK waits for a writer; on a file it changes nothing.
     const O_NONBLOCK: i32 = 0o4000;
-    let f = std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)?;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)?;
     let meta = f.metadata()?;
     if !meta.is_file() {
         return Err(Error::new(ErrorKind::InvalidInput, "isn't a file"));
     }
     if meta.len() > max {
-        return Err(Error::new(ErrorKind::InvalidData, format!("over {} MB", max >> 20)));
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("over {} MB", max >> 20),
+        ));
     }
     let mut out = Vec::with_capacity(meta.len() as usize);
     f.take(max + 1).read_to_end(&mut out)?;
     if out.len() as u64 > max {
-        return Err(Error::new(ErrorKind::InvalidData, format!("over {} MB", max >> 20)));
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("over {} MB", max >> 20),
+        ));
     }
     Ok(out)
 }
 
 /// `read_capped` for formation code, as text.
 pub fn read_code(path: &Path) -> std::io::Result<String> {
-    String::from_utf8(read_capped(path, MAX_CODE)?)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))
+    String::from_utf8(read_capped(path, MAX_CODE)?).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
 }
 
 /// The path of a formation's frames file, if it has one.
 pub fn frames_path(path: &Path, text: &str) -> Result<Option<PathBuf>, Unsupported> {
-    let Some((h, _)) = native_header(text) else { return Ok(None) };
-    let Some(name) = h.frames else { return Ok(None) };
+    let Some((h, _)) = native_header(text) else {
+        return Ok(None);
+    };
+    let Some(name) = h.frames else {
+        return Ok(None);
+    };
     let name = frames_name(&name)?;
     Ok(Some(path.parent().unwrap_or(Path::new(".")).join(name)))
 }
@@ -869,15 +954,15 @@ fn read_file(
     path: &Path,
     consts: &HashMap<String, f64>,
 ) -> Result<(Export, Option<Vec<u8>>), Unsupported> {
-    let text = read_code(path)
-        .map_err(|e| Unsupported(format!("{}: {}", path.display(), e)))?;
+    let text = read_code(path).map_err(|e| Unsupported(format!("{}: {}", path.display(), e)))?;
     let ex = load(&text, consts)?;
     let Some(name) = &ex.frames else {
         return Ok((ex, None));
     };
     let name = frames_name(name)?;
     let file = path.parent().unwrap_or(Path::new(".")).join(name);
-    let bytes = read_capped(&file, MAX_FRAMES).map_err(|e| Unsupported(format!("{}: {}", name, e)))?;
+    let bytes =
+        read_capped(&file, MAX_FRAMES).map_err(|e| Unsupported(format!("{}: {}", name, e)))?;
     Ok((ex, Some(bytes)))
 }
 
@@ -909,7 +994,8 @@ mod tests {
     struct TempDir(std::path::PathBuf);
     impl TempDir {
         fn new(tag: &str) -> TempDir {
-            let d = std::env::temp_dir().join(format!("omasim-test-{}-{}", tag, std::process::id()));
+            let d =
+                std::env::temp_dir().join(format!("omasim-test-{}-{}", tag, std::process::id()));
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
             TempDir(d)
@@ -937,10 +1023,26 @@ mod tests {
         assert!(ex.compiled.uses_frames);
         assert!(ex.sheet.is_none(), "load reads no files");
         let bare = IMAGE.replace("// @frames pic.frames.png\n", "");
-        assert!(load(&bare, &HashMap::new()).unwrap_err().0.contains("@frames"));
-        for bad in ["../pic.frames.png", "/etc/pic.frames.png", "pic.png", ".frames.png", "a\\b.frames.png", ".hidden.frames.png"] {
+        assert!(
+            load(&bare, &HashMap::new())
+                .unwrap_err()
+                .0
+                .contains("@frames")
+        );
+        for bad in [
+            "../pic.frames.png",
+            "/etc/pic.frames.png",
+            "pic.png",
+            ".frames.png",
+            "a\\b.frames.png",
+            ".hidden.frames.png",
+        ] {
             let text = IMAGE.replace("pic.frames.png", bad);
-            assert!(load(&text, &HashMap::new()).is_err(), "{} was accepted", bad);
+            assert!(
+                load(&text, &HashMap::new()).is_err(),
+                "{} was accepted",
+                bad
+            );
         }
         // Ordinary formations are untouched.
         let plain = "// @count 4\ntarget.set(i, 0, 0);\n";
@@ -954,7 +1056,10 @@ mod tests {
             let (_, at) = native_header(&text).unwrap();
             let c = wgsl::work::cost(&crate::js::parse(&text[at..]).unwrap());
             let ex = load(&text, &HashMap::new()).unwrap();
-            eprintln!("{}: once {} per iteration {} budget {}", name, c.once, c.per_iteration, ex.compiled.loop_budget);
+            eprintln!(
+                "{}: once {} per iteration {} budget {}",
+                name, c.once, c.per_iteration, ex.compiled.loop_budget
+            );
             assert_eq!(ex.compiled.loop_budget, wgsl::LOOP_BUDGET, "{}", name);
         }
     }
@@ -964,32 +1069,60 @@ mod tests {
         // A long loop body gets fewer iterations a particle, so one group of particles
         // can't hold the GPU for seconds (a reset, and a frozen desktop meanwhile).
         let looped = |stmts: usize| {
-            let body: String = (0..stmts).map(|k| format!("  s = s + Math.sin(s * 1.5 + {}) * 0.5;\n", k)).collect();
-            format!("// @count 64\nlet s = 0;\nfor (let k = 0; k < 100000; k++) {{\n{}}}\ntarget.set(s, 0, 0);\n", body)
+            let body: String = (0..stmts)
+                .map(|k| format!("  s = s + Math.sin(s * 1.5 + {}) * 0.5;\n", k))
+                .collect();
+            format!(
+                "// @count 64\nlet s = 0;\nfor (let k = 0; k < 100000; k++) {{\n{}}}\ntarget.set(s, 0, 0);\n",
+                body
+            )
         };
         let budget = |stmts| load(&looped(stmts), &HashMap::new()).map(|e| e.compiled.loop_budget);
         assert_eq!(budget(10).unwrap(), wgsl::LOOP_BUDGET);
         let (b400, b1600) = (budget(400).unwrap(), budget(1600).unwrap());
-        assert!(b400 < wgsl::LOOP_BUDGET && b1600 < b400 / 3, "{} {}", b400, b1600);
+        assert!(
+            b400 < wgsl::LOOP_BUDGET && b1600 < b400 / 3,
+            "{} {}",
+            b400,
+            b1600
+        );
         let cost = |stmts| wgsl::work::cost(&crate::js::parse(&looped(stmts)).unwrap());
         for n in [10, 400, 1600] {
             let c = cost(n);
             let b = budget(n).unwrap() as u64;
-            assert!(c.once + b * c.per_iteration <= wgsl::work::MAX_WORK, "{}: {:?} x {}", n, c, b);
+            assert!(
+                c.once + b * c.per_iteration <= wgsl::work::MAX_WORK,
+                "{}: {:?} x {}",
+                n,
+                c,
+                b
+            );
         }
         // A body too long for even a few turns is refused.
         assert!(budget(40_000).unwrap_err().0.contains("too long"));
         // Functions calling each other twice over: 2^30 calls without a single loop.
         let mut chain = String::from("// @count 64\nfunction f0(x) { return Math.sin(x); }\n");
         for k in 1..=30 {
-            chain += &format!("function f{k}(x) {{ return f{j}(x) + f{j}(x + 1); }}\n", k = k, j = k - 1);
+            chain += &format!(
+                "function f{k}(x) {{ return f{j}(x) + f{j}(x + 1); }}\n",
+                k = k,
+                j = k - 1
+            );
         }
         chain += "target.set(f30(i), 0, 0);\n";
-        assert!(load(&chain, &HashMap::new()).unwrap_err().0.contains("too much work"));
+        assert!(
+            load(&chain, &HashMap::new())
+                .unwrap_err()
+                .0
+                .contains("too much work")
+        );
         // Loops inside functions called from loops count too.
         let nested = "// @count 64\nfunction g(x) { let s = 0; for (let k = 0; k < 9; k++) { s += Math.sin(x + k); } return s; }\nlet t = 0;\nfor (let j = 0; j < 9; j++) { t += g(j); }\ntarget.set(t, 0, 0);\n";
         let c = wgsl::work::cost(&crate::js::parse(nested).unwrap());
-        assert!(c.per_iteration > 0 && load(nested, &HashMap::new()).unwrap().compiled.loop_budget == wgsl::LOOP_BUDGET);
+        assert!(
+            c.per_iteration > 0
+                && load(nested, &HashMap::new()).unwrap().compiled.loop_budget == wgsl::LOOP_BUDGET
+        );
     }
 
     #[test]
@@ -998,29 +1131,85 @@ mod tests {
         // start for a formation in the theme). Within the limit, the parser, translator
         // and naga all cope, on a test thread's small stack.
         let ok_depth = crate::js::MAX_DEPTH / 3 - 10;
-        let deep = format!("// @count 4\nconst s = {}i{};\ntarget.set(s, 0, 0);\n", "(i + ".repeat(ok_depth), ")".repeat(ok_depth));
+        let deep = format!(
+            "// @count 4\nconst s = {}i{};\ntarget.set(s, 0, 0);\n",
+            "(i + ".repeat(ok_depth),
+            ")".repeat(ok_depth)
+        );
         load(&deep, &HashMap::new()).unwrap();
-        let blocks = format!("// @count 4\n{}target.set(i, 0, 0);{}\n", "if (i > 0) { ".repeat(ok_depth / 2), " }".repeat(ok_depth / 2));
+        let blocks = format!(
+            "// @count 4\n{}target.set(i, 0, 0);{}\n",
+            "if (i > 0) { ".repeat(ok_depth / 2),
+            " }".repeat(ok_depth / 2)
+        );
         load(&blocks, &HashMap::new()).unwrap();
         // A long chain of plain operators within the limit is fine too.
-        let chain = format!("// @count 4\nconst s = i{};\ntarget.set(s, 0, 0);\n", " + i".repeat(crate::js::MAX_DEPTH - 20));
+        let chain = format!(
+            "// @count 4\nconst s = i{};\ntarget.set(s, 0, 0);\n",
+            " + i".repeat(crate::js::MAX_DEPTH - 20)
+        );
         load(&chain, &HashMap::new()).unwrap();
         for bad in [
-            format!("// @count 4\nconst s = {}1{};\ntarget.set(s, 0, 0);\n", "(".repeat(20_000), ")".repeat(20_000)),
-            format!("// @count 4\nconst s = {}i;\ntarget.set(s, 0, 0);\n", "-".repeat(20_000)),
-            format!("// @count 4\nconst s = {}i;\ntarget.set(s, 0, 0);\n", "!".repeat(20_000)),
-            format!("// @count 4\n{}{}\ntarget.set(i, 0, 0);\n", "{".repeat(20_000), "}".repeat(20_000)),
-            format!("// @count 4\nconst s = {}0{};\ntarget.set(s, 0, 0);\n", "i ? 1 : ".repeat(20_000), ""),
-            format!("// @count 4\nconst s = {}1{};\ntarget.set(s, 0, 0);\n", "Math.sin(".repeat(20_000), ")".repeat(20_000)),
-            format!("// @count 4\nconst s = {}1{};\ntarget.set(s, 0, 0);\n", "[".repeat(20_000), "]".repeat(20_000)),
+            format!(
+                "// @count 4\nconst s = {}1{};\ntarget.set(s, 0, 0);\n",
+                "(".repeat(20_000),
+                ")".repeat(20_000)
+            ),
+            format!(
+                "// @count 4\nconst s = {}i;\ntarget.set(s, 0, 0);\n",
+                "-".repeat(20_000)
+            ),
+            format!(
+                "// @count 4\nconst s = {}i;\ntarget.set(s, 0, 0);\n",
+                "!".repeat(20_000)
+            ),
+            format!(
+                "// @count 4\n{}{}\ntarget.set(i, 0, 0);\n",
+                "{".repeat(20_000),
+                "}".repeat(20_000)
+            ),
+            format!(
+                "// @count 4\nconst s = {}0{};\ntarget.set(s, 0, 0);\n",
+                "i ? 1 : ".repeat(20_000),
+                ""
+            ),
+            format!(
+                "// @count 4\nconst s = {}1{};\ntarget.set(s, 0, 0);\n",
+                "Math.sin(".repeat(20_000),
+                ")".repeat(20_000)
+            ),
+            format!(
+                "// @count 4\nconst s = {}1{};\ntarget.set(s, 0, 0);\n",
+                "[".repeat(20_000),
+                "]".repeat(20_000)
+            ),
             // Long chains build trees as deep as they are long.
-            format!("// @count 4\nconst s = i{};\ntarget.set(s, 0, 0);\n", " + i".repeat(20_000)),
-            format!("// @count 4\nconst s = 2{};\ntarget.set(s, 0, 0);\n", " ** 1".repeat(20_000)),
-            format!("// @count 4\nconst a = [1];\nconst s = a{};\ntarget.set(s, 0, 0);\n", "[0]".repeat(20_000)),
-            format!("// @count 4\nconst s = Math{};\ntarget.set(0, 0, 0);\n", ".x".repeat(20_000)),
-            format!("// @count 4\nconst f = () => 1;\nconst s = f{};\ntarget.set(0, 0, 0);\n", "()".repeat(20_000)),
+            format!(
+                "// @count 4\nconst s = i{};\ntarget.set(s, 0, 0);\n",
+                " + i".repeat(20_000)
+            ),
+            format!(
+                "// @count 4\nconst s = 2{};\ntarget.set(s, 0, 0);\n",
+                " ** 1".repeat(20_000)
+            ),
+            format!(
+                "// @count 4\nconst a = [1];\nconst s = a{};\ntarget.set(s, 0, 0);\n",
+                "[0]".repeat(20_000)
+            ),
+            format!(
+                "// @count 4\nconst s = Math{};\ntarget.set(0, 0, 0);\n",
+                ".x".repeat(20_000)
+            ),
+            format!(
+                "// @count 4\nconst f = () => 1;\nconst s = f{};\ntarget.set(0, 0, 0);\n",
+                "()".repeat(20_000)
+            ),
         ] {
-            assert!(load(&bad, &HashMap::new()).unwrap_err().0.contains("deep"), "{}", &bad[..60]);
+            assert!(
+                load(&bad, &HashMap::new()).unwrap_err().0.contains("deep"),
+                "{}",
+                &bad[..60]
+            );
         }
     }
 
@@ -1032,17 +1221,43 @@ mod tests {
         let f = dir.0.join("7-pic.formation.js");
         std::fs::write(&f, IMAGE).unwrap();
         let fifo = dir.0.join("pic.frames.png");
-        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-        assert!(check_file(&f, &HashMap::new()).unwrap_err().0.contains("isn't a file"));
-        assert!(load_file(&f, &HashMap::new()).unwrap_err().0.contains("isn't a file"));
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            check_file(&f, &HashMap::new())
+                .unwrap_err()
+                .0
+                .contains("isn't a file")
+        );
+        assert!(
+            load_file(&f, &HashMap::new())
+                .unwrap_err()
+                .0
+                .contains("isn't a file")
+        );
         let dev = dir.0.join("8-zero.formation.js");
         std::os::unix::fs::symlink("/dev/zero", &dev).unwrap();
-        assert!(check_file(&dev, &HashMap::new()).unwrap_err().0.contains("isn't a file"));
+        assert!(
+            check_file(&dev, &HashMap::new())
+                .unwrap_err()
+                .0
+                .contains("isn't a file")
+        );
         // Too big is refused after reading at most one byte past the limit.
         let big = dir.0.join("big");
         std::fs::write(&big, vec![b'a'; 11]).unwrap();
         assert_eq!(read_capped(&big, 11).unwrap().len(), 11);
-        assert!(read_capped(&big, 10).unwrap_err().to_string().contains("over"));
+        assert!(
+            read_capped(&big, 10)
+                .unwrap_err()
+                .to_string()
+                .contains("over")
+        );
     }
 
     #[test]
@@ -1051,7 +1266,12 @@ mod tests {
         let f = dir.0.join("7-pic.formation.js");
         std::fs::write(&f, IMAGE).unwrap();
         // No frames file yet: it can't be drawn, and says why.
-        assert!(load_file(&f, &HashMap::new()).unwrap_err().0.contains("pic.frames.png"));
+        assert!(
+            load_file(&f, &HashMap::new())
+                .unwrap_err()
+                .0
+                .contains("pic.frames.png")
+        );
         assert!(check_file(&f, &HashMap::new()).is_err());
         let s = small_sheet();
         std::fs::write(dir.0.join("pic.frames.png"), sheet::write(&s).unwrap()).unwrap();
@@ -1072,10 +1292,19 @@ mod tests {
     /// machines without a GPU to run the renderer's test).
     #[test]
     fn names_are_cleaned_fitted_and_slugged() {
-        assert_eq!(clean_name("  Sun\nconst x = 1;\t\u{7}set  "), "Sun const x = 1; set");
+        assert_eq!(
+            clean_name("  Sun\nconst x = 1;\t\u{7}set  "),
+            "Sun const x = 1; set"
+        );
         assert_eq!(clean_name("\n\r\t"), "");
-        assert_eq!(fit_name("Screenshot 2026 11 30 04 18 56 Firefox"), "Screenshot 2026 11");
-        assert_eq!(fit_name("Abcdefghijklmnopqrstuvwxyz"), "Abcdefghijklmnopqrst");
+        assert_eq!(
+            fit_name("Screenshot 2026 11 30 04 18 56 Firefox"),
+            "Screenshot 2026 11"
+        );
+        assert_eq!(
+            fit_name("Abcdefghijklmnopqrstuvwxyz"),
+            "Abcdefghijklmnopqrst"
+        );
         assert_eq!(fit_name("Breathing Lattice"), "Breathing Lattice");
         assert!(fit_name(&"é".repeat(30)).chars().count() == NAME_MAX);
         assert_eq!(slug("Sunset, 2!"), "sunset-2");
@@ -1086,12 +1315,76 @@ mod tests {
     }
 
     #[test]
+    fn header_numbers_are_finite() {
+        let text = "// @name N\n// @distance nan\n// @height inf\n// @vignette -inf 1\n// @bloom NaN 2\n// @count 4\ntarget.set(i, 0, 0);\n";
+        let (h, _) = native_header(text).unwrap();
+        assert_eq!((h.distance, h.height), (None, None));
+        assert!(
+            h.vignette
+                .is_none_or(|(a, b)| a.is_finite() && b.is_finite()),
+            "{:?}",
+            h.vignette
+        );
+        assert!(h.bloom.is_none_or(|b| b.strength.is_finite()
+            && b.radius.is_finite()
+            && b.threshold.is_finite()));
+    }
+
+    #[test]
+    fn a_copy_is_named_after_its_original() {
+        let free = |_: &str| false;
+        assert_eq!(copy_name("Star Tunnel", free), "Star Tunnel_1");
+        assert_eq!(
+            copy_name("Star Tunnel_1", free),
+            "Star Tunnel_2",
+            "not Star Tunnel_1_1"
+        );
+        assert_eq!(copy_name("Star Tunnel_9", free), "Star Tunnel_10");
+        // Twenty characters: the first eighteen, then the number.
+        let twenty = "Abcdefghijklmnopqrst";
+        assert_eq!(copy_name(twenty, free), "Abcdefghijklmnopqr_1");
+        // Eighteen and "_1" already: the next number in the same place.
+        assert_eq!(
+            copy_name("Abcdefghijklmnopqr_1", free),
+            "Abcdefghijklmnopqr_2"
+        );
+        // Nineteen: still cut to fit.
+        assert_eq!(
+            copy_name("Abcdefghijklmnopqrs", free),
+            "Abcdefghijklmnopqr_1"
+        );
+        // Ten and on take a character more.
+        assert_eq!(
+            copy_name("Abcdefghijklmnopqr_9", free),
+            "Abcdefghijklmnopq_10"
+        );
+        // No space left dangling before the number.
+        assert_eq!(
+            copy_name("Abcdefghijklmnopq rst", free),
+            "Abcdefghijklmnopq_1"
+        );
+        // Counts on past names in use.
+        let taken = |n: &str| n == "Halo_1" || n == "Halo_2";
+        assert_eq!(copy_name("Halo", taken), "Halo_3");
+        assert_eq!(copy_name("Halo_1", taken), "Halo_3");
+        for n in ["Star Tunnel", twenty, "Abcdefghijklmnopq_99"] {
+            assert!(copy_name(n, free).chars().count() <= NAME_MAX, "{n}");
+        }
+        assert_eq!(name_from_stem("0-ocean-grid"), "Ocean Grid");
+        assert_eq!(name_from_stem("star_tunnel"), "Star Tunnel");
+    }
+
+    #[test]
     fn small_image_formations_stay_whole() {
         let mut ex = load(IMAGE, &HashMap::new()).unwrap();
         ex.count = 32 * 32;
         assert_eq!(ex.thinned_count(0.25), 1024);
         ex.count = 64 * 64 * 4;
-        assert_eq!(ex.thinned_count(0.25), 64 * 64 * 4, "a 64 x 64 picture in four layers");
+        assert_eq!(
+            ex.thinned_count(0.25),
+            64 * 64 * 4,
+            "a 64 x 64 picture in four layers"
+        );
         ex.count = 160 * 90 * 3;
         assert_eq!(ex.thinned_count(0.25), 10800);
         let mut plain = load("// @count 1000\ntarget.set(i, 0, 0);\n", &HashMap::new()).unwrap();
@@ -1111,9 +1404,12 @@ mod tests {
         );
         let module = naga::front::wgsl::parse_str(&src)
             .unwrap_or_else(|e| panic!("{}\n{}", e.emit_to_string(&src), ex.compiled.wgsl));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-            .validate(&module)
-            .unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
     }
 
     /// Every one of Omasim's formations translates, and the result is valid WGSL.
@@ -1324,4 +1620,3 @@ export class ParticlesSwarm {
         assert!(from_module("<html>// USER CODE INJECTION START</html>").is_none());
     }
 }
-

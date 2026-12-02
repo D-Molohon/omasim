@@ -12,7 +12,13 @@ use std::collections::BTreeMap;
 pub struct ExportOptions {
     pub brightness: f64,
     pub highlights: f64,
-    pub distance: f64, // <= 0: the export's own (100)
+    /// How far the camera is: the formation's own framing (from its file, kept in the
+    /// theme's omasim.toml).
+    pub distance: f64,
+    /// Zoom from there: 0 as the formation is framed, up to 100 in (each 50 halves the
+    /// distance), down to -100 out (each 50 doubles it); in experimental mode, 255 each
+    /// way. See `zoomed`.
+    pub zoom: f64,
     pub height: f64,
     pub orbit: f64, // < 0: the export's own
     pub speed: f64,
@@ -21,6 +27,16 @@ pub struct ExportOptions {
     pub density: f64,
     /// How much the particles shake, 0 (still) to 10.
     pub jitter: f64,
+    /// The formation slid across the screen (`move_x`, `move_y`: right, up), and the
+    /// camera moved from where it orbits (`camera_x`, `camera_y`, `camera_z`: right, up,
+    /// back; see `Camera::eye`). Each -100 to 100 (in experimental mode, -255 to 255), in
+    /// the formation's own units, along the camera's own directions.
+    pub shift: [f64; 2],
+    pub eye: [f64; 3],
+    /// The camera's tilt and roll in degrees, -180 to 180 (see `Camera`); no tilt set
+    /// takes the one distance and height make.
+    pub tilt: Option<f64>,
+    pub roll: f64,
     pub consts: BTreeMap<String, f64>,
 }
 
@@ -29,29 +45,68 @@ impl Default for ExportOptions {
         ExportOptions {
             brightness: 1.0,
             highlights: 0.0,
-            distance: -1.0,
+            distance: 100.0,
+            zoom: 0.0,
             height: 0.0,
             orbit: -1.0,
             speed: 1.0,
             density: 100.0,
             jitter: 0.0,
+            shift: [0.0; 2],
+            eye: [0.0; 3],
+            tilt: None,
+            roll: 0.0,
             consts: BTreeMap::new(),
         }
     }
 }
 
+/// How far `move_*` and `camera_*` go each way: in experimental mode, and otherwise.
+pub const MOVE: f64 = 255.0;
+pub const MOVE_USUAL: f64 = 100.0;
+/// How a zoom scales the camera's distance: halved for each 50 in, doubled for each 50 out.
+pub fn zoom_factor(zoom: f64) -> f64 {
+    (-zoom / 50.0).exp2()
+}
+
+/// Jitter's reach outside experimental mode (in it, 10).
+pub const JITTER_USUAL: f64 = 1.0;
+
 impl ExportOptions {
+    /// The camera's distance and height with the zoom applied: both scaled alike, so the
+    /// tilt they make stays.
+    pub fn zoomed(&self) -> (f64, f64) {
+        let f = zoom_factor(self.zoom);
+        (self.distance * f, self.height * f)
+    }
+
+    /// How far the camera is before the zoom: what jitter is scaled to, so it stays
+    /// the same against the formation however far it zooms (scaled to the zoomed
+    /// distance it would grow out of all proportion zoomed out, and swell and settle
+    /// as the zoom moved).
+    pub fn framing(&self) -> f64 {
+        self.distance.hypot(self.height).max(0.5)
+    }
+
     /// Sets one option, clamped to its range. False for an unknown key.
     pub fn set(&mut self, key: &str, v: f64) -> bool {
         match canonical(key) {
             "brightness" => self.brightness = v.clamp(0.05, 2.0),
             "soften_highlights" => self.highlights = v.clamp(0.0, 4.0),
-            "distance" => self.distance = v.clamp(5.0, 2000.0),
+            "distance" => self.distance = v.clamp(0.5, 2000.0),
+            "zoom" => self.zoom = v.clamp(-MOVE, MOVE),
             "height" => self.height = v.clamp(-2000.0, 2000.0),
             "orbit" => self.orbit = if v < 0.0 { -1.0 } else { v.clamp(0.0, 30.0) },
             "speed" => self.speed = v.clamp(0.0, 5.0),
             "density" => self.density = v.clamp(25.0, 200.0),
             "jitter" => self.jitter = v.clamp(0.0, 10.0),
+            "move_x" => self.shift[0] = v.clamp(-MOVE, MOVE),
+            "move_y" => self.shift[1] = v.clamp(-MOVE, MOVE),
+            "camera_x" => self.eye[0] = v.clamp(-MOVE, MOVE),
+            "camera_y" => self.eye[1] = v.clamp(-MOVE, MOVE),
+            "camera_z" => self.eye[2] = v.clamp(-MOVE, MOVE),
+            "tilt" => self.tilt = Some(v.clamp(-180.0, 180.0)),
+            "roll" => self.roll = v.clamp(-180.0, 180.0),
             _ => match key.strip_prefix("const.") {
                 Some(name) if !name.is_empty() => {
                     self.consts.insert(name.to_string(), v);
@@ -104,6 +159,9 @@ pub struct Config {
     pub live_colors: bool,
     /// Hyprland's blur is turned off while the wallpaper moves (see blur.rs).
     pub pause_blur: bool,
+    /// The wallpaper keeps moving on the lock screen, drawn above it (with Omasim's lock
+    /// screen plugin, which shows the password field above the wallpaper).
+    pub lock_screen: bool,
     /// Performance mode comes on by itself when the battery runs low (at or below
     /// `low_battery_level` percent, on battery), and goes off again on the charger.
     pub low_battery: bool,
@@ -112,6 +170,9 @@ pub struct Config {
     pub window_shade: f64,
     /// Particles drawn as squares (`particle_shape = "square"`) rather than discs.
     pub square: bool,
+    /// Experimental mode (`experimental = true`, turned on and off by six quick clicks on
+    /// the panel): the camera's moves reach `MOVE` each way instead of `MOVE_USUAL`.
+    pub experimental: bool,
     /// Several monitors show one simulation (false: each runs its own, `screens =
     /// "independent"`), and in that case, the formations given to particular screens
     /// (`screen_formations = "HDMI-A-1=2-aurora-curtains, DP-1=4-fourfold"`). A screen not
@@ -201,10 +262,12 @@ impl Default for Config {
             hold_left: -1.0,
             live_colors: true,
             pause_blur: true,
+            lock_screen: false,
             low_battery: true,
             low_battery_level: 20.0,
             window_shade: 0.5,
             square: false,
+            experimental: false,
             mirror: true,
             screen_formations: vec![],
         }
@@ -245,7 +308,20 @@ fn valid_key(k: &str) -> bool {
 
 impl Config {
     pub fn for_export(&self, name: &str) -> ExportOptions {
-        self.exports.get(name).cloned().unwrap_or_else(|| self.defaults.clone())
+        let mut o = self
+            .exports
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| self.defaults.clone());
+        // Past the usual reach only in experimental mode (kept as set, for when it's on).
+        if !self.experimental {
+            for v in o.shift.iter_mut().chain(o.eye.iter_mut()) {
+                *v = v.clamp(-MOVE_USUAL, MOVE_USUAL);
+            }
+            o.jitter = o.jitter.min(JITTER_USUAL);
+            o.zoom = o.zoom.clamp(-MOVE_USUAL, MOVE_USUAL);
+        }
+        o
     }
 
     /// Gain from the backlight level (0..1): the floor at 0%, 1 at 100%.
@@ -314,9 +390,10 @@ impl Config {
                         c.performance_apps = crate::apps::parse(value.trim_matches('"'))
                     }
                     ("performance_fps", Some(v)) => c.performance_fps = v.clamp(1.0, 240.0).trunc(),
-                    // Settings from earlier versions, now fixed: the particle share
-                    // (PARTICLES) and 1.1's experimental mode.
-                    ("particles" | "experimental", _) => {}
+                    // A setting from earlier versions, now fixed: the particle share
+                    // (PARTICLES).
+                    ("particles", _) => {}
+                    ("experimental", _) => c.experimental = value == "true",
                     ("performance_particles", Some(v)) => {
                         c.performance_particles = v.clamp(0.02, 1.0)
                     }
@@ -325,6 +402,7 @@ impl Config {
                     ("hold", _) => c.hold = value == "true",
                     ("live_colors", _) => c.live_colors = value == "true",
                     ("pause_blur", _) => c.pause_blur = value == "true",
+                    ("lock_screen", _) => c.lock_screen = value == "true",
                     ("low_battery", _) => c.low_battery = value == "true",
                     ("low_battery_level", Some(v)) => c.low_battery_level = v.clamp(1.0, 99.0),
                     ("window_opacity", Some(v)) => c.window_shade = v.clamp(0.0, 1.0),
@@ -414,6 +492,58 @@ impl Config {
         s
     }
 
+    /// A section with its settings taken out, but for `keep` keys (comments and blank
+    /// lines stay). Text without the section is left as it is.
+    pub fn clear_settings(text: &str, section: &str, keep: &[&str]) -> String {
+        let mut inside = false;
+        text.split('\n')
+            .filter(|l| {
+                if let Some(h) = section_name(strip_comment(l).trim()) {
+                    inside = h == section;
+                    return true;
+                }
+                let body = strip_comment(l);
+                !(inside
+                    && body.contains('=')
+                    && !keep.contains(&body.split('=').next().unwrap_or("").trim()))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Copies a section's settings to a new section `to` at the end (a duplicated
+    /// formation's), leaving out `skip` keys. Text without the section is left as it is.
+    pub fn copy_section(text: &str, from: &str, to: &str, skip: &[&str]) -> String {
+        let mut body: Vec<&str> = vec![];
+        let mut inside = false;
+        for l in text.split('\n') {
+            if let Some(h) = section_name(strip_comment(l).trim()) {
+                inside = h == from;
+                continue;
+            }
+            let key = strip_comment(l).split('=').next().unwrap_or("").trim();
+            if inside && !skip.contains(&key) {
+                body.push(l);
+            }
+        }
+        while body.last().is_some_and(|l| l.trim().is_empty()) {
+            body.pop();
+        }
+        if !text
+            .split('\n')
+            .any(|l| section_name(strip_comment(l).trim()) == Some(from))
+        {
+            return text.to_string();
+        }
+        let mut out = text.trim_end().to_string();
+        out.push_str(&format!("\n\n[{}]\n", to));
+        for l in body {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out
+    }
+
     /// Renames a section (a formation's settings, when the formation is renamed). Its
     /// header is rewritten in place, so its settings and comments stay as they were.
     pub fn rename_section(text: &str, from: &str, to: &str) -> String {
@@ -462,7 +592,8 @@ impl Config {
             let Some((k, v)) = rest.split_once('=') else {
                 continue;
             };
-            if k.trim() != key {
+            // A setting under the name it had before counts, and takes the new name.
+            if canonical(k.trim()) != canonical(key) {
                 continue;
             }
             // Keep a trailing comment and the whitespace before it.
@@ -507,10 +638,16 @@ pub const PARTICLES: f64 = 0.75;
 
 pub fn toml_value(key: &str, v: f64) -> String {
     match key {
-        "dim_with_brightness" | "match_window_colors" | "performance_keep_moving" | "enabled" | "hold"
-        | "auto_performance" | "live_colors" | "pause_blur" => {
-            (if v != 0.0 { "true" } else { "false" }).into()
-        }
+        "dim_with_brightness"
+        | "match_window_colors"
+        | "performance_keep_moving"
+        | "enabled"
+        | "hold"
+        | "auto_performance"
+        | "live_colors"
+        | "pause_blur"
+        | "lock_screen"
+        | "experimental" => (if v != 0.0 { "true" } else { "false" }).into(),
         "fps" | "performance_fps" | "interval" | "order" | "hold_left" => format!("{}", v as i64),
         "particle_shape" => (if v != 0.0 { "\"square\"" } else { "\"circle\"" }).into(),
         _ => {
@@ -589,7 +726,16 @@ mod tests {
         let mut w = vec![];
         let c = Config::default().with_global("window_shade = 0.2\nfollow_brightness = false\nfollow_colors = false\nperformance_scale = 0.75\nperformance_motion = false\n", &mut w);
         assert!(w.is_empty(), "{:?}", w);
-        assert_eq!((c.window_shade, c.follow_brightness, c.follow_colors, c.performance_scale, c.performance_motion), (0.2, false, false, 0.75, false));
+        assert_eq!(
+            (
+                c.window_shade,
+                c.follow_brightness,
+                c.follow_colors,
+                c.performance_scale,
+                c.performance_motion
+            ),
+            (0.2, false, false, 0.75, false)
+        );
         let mut o = ExportOptions::default();
         assert!(o.set("highlights", 0.5) && o.set("resolution", 150.0));
         assert_eq!((o.highlights, o.density), (0.5, 150.0));
@@ -634,12 +780,18 @@ mod tests {
         assert_eq!(w.len(), 3);
         // NaN and infinity aren't numbers here (NaN would slip through clamp).
         let mut w = vec![];
-        let c = Config::parse("fps = nan\nlow_battery_level = NaN\n[a]\nbrightness = inf\norbit = nan\n", &mut w);
+        let c = Config::parse(
+            "fps = nan\nlow_battery_level = NaN\n[a]\nbrightness = inf\norbit = nan\n",
+            &mut w,
+        );
         let d = Config::parse("", &mut vec![]);
         assert_eq!((c.fps, c.low_battery_level), (d.fps, d.low_battery_level));
         assert!(c.for_export("a").brightness.is_finite() && c.for_export("a").orbit.is_finite());
         assert_eq!(number("1e308"), Some(1e308));
-        assert_eq!((number("nan"), number("-inf"), number("infinity")), (None, None, None));
+        assert_eq!(
+            (number("nan"), number("-inf"), number("infinity")),
+            (None, None, None)
+        );
     }
 
     #[test]
@@ -700,5 +852,49 @@ mod tests {
         assert_eq!(p.border, vec![[0x3e, 0xe8, 0xb0], [0x2f, 0xb4, 0xf5]]);
         assert_eq!(p.accent, [0x2f, 0xb4, 0xf5]);
         assert_eq!(c.palettes["1-b"].palette().unwrap().border.len(), 2);
+    }
+
+    #[test]
+    fn camera_moves_reach_further_only_in_experimental_mode() {
+        let mut w = vec![];
+        let mut c = Config::parse(
+            "[0-a]\nmove_x = 200\ncamera_y = -255\nmove_y = 50\n",
+            &mut w,
+        );
+        let o = c.for_export("0-a");
+        assert_eq!((o.shift, o.eye[1]), ([100.0, 50.0], -100.0));
+        let mut z = c.clone();
+        z.exports.get_mut("0-a").unwrap().zoom = -200.0;
+        assert_eq!(z.for_export("0-a").zoom, -100.0);
+        let mut j = c.clone();
+        j.exports.get_mut("0-a").unwrap().jitter = 6.0;
+        assert_eq!(j.for_export("0-a").jitter, 1.0);
+        j.experimental = true;
+        assert_eq!(j.for_export("0-a").jitter, 6.0);
+        c = c.with_global("experimental = true\n", &mut w);
+        let o = c.for_export("0-a");
+        assert_eq!((o.shift, o.eye[1]), ([200.0, 50.0], -255.0));
+        assert!(w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn zoom_is_from_the_formations_own_framing() {
+        let mut o = ExportOptions {
+            distance: 40.0,
+            height: 10.0,
+            ..Default::default()
+        };
+        assert_eq!(o.zoomed(), (40.0, 10.0));
+        o.set("zoom", 50.0);
+        assert_eq!(o.zoomed(), (20.0, 5.0), "in: closer, at the same tilt");
+        o.set("zoom", -100.0);
+        assert_eq!(o.zoomed(), (160.0, 40.0), "out: further");
+        o.set("zoom", 900.0);
+        assert_eq!(o.zoom, MOVE);
+        assert_eq!(
+            o.framing(),
+            40f64.hypot(10.0),
+            "jitter's scale doesn't zoom"
+        );
     }
 }

@@ -56,6 +56,136 @@ Panel {
   property string armedDelete: ""
   // The formation whose name is being edited in the formations list.
   property string renaming: ""
+  // Experimental mode, turned on and off by clicking the bar icon or the panel's
+  // background six times quickly (six, so the icon's clicks, which open and close the
+  // panel, leave it as it was). Kept by the daemon in config.toml. It lets the camera's
+  // moves reach 255 each way instead of 100.
+  readonly property bool experimental: status.experimental === true
+  readonly property int moveReach: experimental ? 255 : 100
+  // Every slider row showing under `from` (or with `all` false, only the Move and
+  // Camera rows), each passed to `act`.
+  // Every setting of the whole theme back (`reset all`: as saved; `defaults`), dropping
+  // what any slider was just stepped to so it shows the change at once. `from` is the
+  // settings column (its id isn't seen from here).
+  function wholeTheme(from, args) {
+    root.eachSlider(from, true, function(s) { s.stepped = NaN })
+    root.run(args)
+  }
+
+  function eachSlider(from, all, act) {
+    function walk(item) {
+      var kids = item.children || []
+      for (var i = 0; i < kids.length; i++) {
+        var k = kids[i]
+        if (k.randomize !== undefined && k.setTo !== undefined) {
+          if (k.visible && (all || k.group === "camera")) act(k)
+        } else {
+          walk(k)
+        }
+      }
+    }
+    walk(from)
+  }
+  // A switch as tall as a line of its row's label (a section header: caption size, bold),
+  // so a row with one is no taller than its text; the shell's own is sized for a row of
+  // controls. It takes up just its track, and its hover ring spills a little past it.
+  FontMetrics {
+    id: labelMetrics
+    font.family: root.bar ? root.bar.fontFamily : Style.font.family
+    font.pixelSize: Style.font.caption
+    font.bold: true
+  }
+  component RowSwitch: Item {
+    id: slimSwitch
+    property alias checked: knob.checked
+    property alias foreground: knob.foreground
+    property alias interactive: knob.interactive
+    signal toggled()
+    implicitWidth: knob.trackWidth
+    implicitHeight: knob.trackHeight
+    ToggleSwitch {
+      id: knob
+      anchors.centerIn: parent
+      trackHeight: Math.max(10, Math.round(labelMetrics.height))
+      cursorPad: Style.space(3)
+      onToggled: slimSwitch.toggled()
+    }
+  }
+
+  // Which groups of settings are open; kept while the shell runs. Camera starts shut.
+  property bool openSimulation: true
+  property bool openCamera: false
+  property bool openSystem: true
+
+  // A titled group of settings that opens and shuts when its title is clicked. Shut, it
+  // folds to nothing (its rows stay, so Shift+Randomize still reaches them).
+  component SettingsGroup: Column {
+    id: grp
+    property string title: ""
+    property bool open: true
+    signal toggled()
+    default property alias content: body.data
+    visible: root.live
+    width: parent ? parent.width : 0
+    // The gap below the title is the body's own (top padding), so it folds away too.
+    spacing: 0
+
+    PanelSeparator { foreground: root.fg }
+    Item { width: 1; height: Style.space(8) }
+    Item {
+      width: parent.width
+      implicitHeight: groupTitle.implicitHeight + Style.space(4)
+      Text {
+        id: chevron
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        text: grp.open ? "󰅀" : "󰅂"
+        color: Qt.darker(root.fg, 1.4)
+        font.family: root.bar ? root.bar.fontFamily : Style.font.family
+        font.pixelSize: Style.font.caption
+      }
+      PanelSectionHeader {
+        id: groupTitle
+        anchors.left: chevron.right
+        anchors.leftMargin: Style.space(6)
+        anchors.verticalCenter: parent.verticalCenter
+        text: grp.title
+        foreground: titleHover.hovered ? Qt.lighter(root.fg, 1.4) : root.fg
+        fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+      }
+      HoverHandler { id: titleHover; cursorShape: Qt.PointingHandCursor }
+      MouseArea { anchors.fill: parent; onClicked: grp.toggled() }
+    }
+    Item {
+      width: parent.width
+      height: grp.open ? body.implicitHeight : 0
+      clip: true
+      // Folded rows don't take clicks or keyboard focus (Shift+Randomize still sets them).
+      enabled: grp.open
+      Behavior on height { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+      Column {
+        id: body
+        width: parent.width
+        topPadding: Style.space(8)
+        spacing: Style.space(8)
+      }
+    }
+  }
+
+  property int taps: 0
+  Timer { id: tapTimer; interval: 600; onTriggered: root.taps = 0 }
+  function tap() {
+    root.taps += 1
+    tapTimer.restart()
+    if (root.taps < 6) return
+    root.taps = 0
+    var on = !root.experimental
+    root.run(["set", "experimental", on ? "true" : "false"])
+    if (!root.opened) root.open()
+    root.view = "main"
+    root.showError(on ? strings.t("Experimental mode on: zoom and camera moves reach 255 each way, jitter 10")
+                      : strings.t("Experimental mode off: zoom and camera moves reach 100 each way, jitter 1"))
+  }
   readonly property var picture: status.picture || null
   Timer { id: disarmTimer; interval: 3000; onTriggered: root.armedDelete = "" }
 
@@ -86,6 +216,11 @@ Panel {
     errorTimer.restart()
   }
 
+  // Commands go through the running daemon's own program (it knows every command that
+  // daemon does; `omasim` on the PATH may be another version). Status, which every
+  // version answers, finds it.
+  readonly property string client: root.status.client || "omasim"
+
   function run(args) {
     var q = root.runQueue.filter(function(a) { return !(args[0] === "set" && a[0] === "set" && a[1] === args[1]) })
     root.runQueue = q.concat([args])
@@ -94,7 +229,7 @@ Panel {
 
   function runNext() {
     if (!root.runQueue.length) { refreshSoon.restart(); return }
-    runProc.command = ["omasim"].concat(root.runQueue[0])
+    runProc.command = [root.client].concat(root.runQueue[0])
     root.runQueue = root.runQueue.slice(1)
     runProc.answered = false
     runProc.running = true
@@ -142,6 +277,14 @@ Panel {
 
   function refresh() {
     if (!statusProc.running) statusProc.running = true
+  }
+
+  // A formation's name as written in its file (`// @name`: "Star Tunnel_1"), else made
+  // from its file name.
+  function titleFor(name) {
+    var list = root.status.formations || []
+    for (var i = 0; i < list.length; i++) if (list[i].name === name && list[i].title) return list[i].title
+    return root.prettyName(name)
   }
 
   function prettyName(name) {
@@ -243,7 +386,7 @@ Panel {
         return
       }
       root.importFailed = !!r.error
-      root.importMessage = r.error ? r.error : strings.t("Added %1").arg(root.prettyName(r.imported))
+      root.importMessage = r.error ? r.error : strings.t("Added %1").arg(root.titleFor(r.imported))
     } catch (e) {
       root.importFailed = true
       root.importMessage = out.split("\n").pop().replace(/^omasim: /, "") || strings.t("Import failed")
@@ -278,7 +421,7 @@ Panel {
     z: -1
     acceptedButtons: Qt.LeftButton
     onPressed: function(mouse) { mouse.accepted = false }
-    onDoubleClicked: function(mouse) { mouse.accepted = true; root.toggle() }
+    onDoubleClicked: function(mouse) { mouse.accepted = true; root.toggle(); root.tap() }
   }
 
   BarIconButton {
@@ -287,7 +430,7 @@ Panel {
     bar: root.bar
     // A speedometer while performance mode is on.
     text: root.performance ? "󰓅" : "󰙴"
-    onPressed: function(b) { root.toggle() }
+    onPressed: function(b) { root.toggle(); root.tap() }
     onWheelMoved: function(delta) {
       var wheel = Util.wheelSteps(root.wheelAccumulator, delta)
       root.wheelAccumulator = wheel.remainder
@@ -324,6 +467,14 @@ Panel {
         flickableDirection: Flickable.VerticalFlick
         interactive: contentHeight > height
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+        // Clicks on the panel's background count towards experimental mode's six.
+        MouseArea {
+          width: panelFlick.width
+          height: Math.max(column.implicitHeight, panelFlick.height)
+          z: -1
+          onClicked: root.tap()
+        }
 
         Column {
           id: column
@@ -375,7 +526,7 @@ Panel {
                 spacing: Style.space(6)
                 Text {
                   id: heroName
-                  text: root.view === "apps" ? strings.t("Auto performance") : root.live ? root.prettyName(root.status.current) : "Omasim"
+                  text: root.view === "apps" ? strings.t("Auto performance") : root.live ? root.titleFor(root.status.current) : "Omasim"
                   textFormat: Text.PlainText
                   color: root.fg
                   font.family: root.bar.fontFamily
@@ -602,7 +753,7 @@ Panel {
                   font.pixelSize: Style.font.caption
                 }
               }
-              ToggleSwitch {
+              RowSwitch {
                 id: autoSwitch
                 checked: !!root.status.auto_performance
                 foreground: root.fg
@@ -640,7 +791,7 @@ Panel {
                   font.pixelSize: Style.font.caption
                 }
               }
-              ToggleSwitch {
+              RowSwitch {
                 id: batterySwitch
                 checked: !!root.status.low_battery
                 foreground: root.fg
@@ -716,7 +867,7 @@ Panel {
                     }
                   }
                 }
-                ToggleSwitch {
+                RowSwitch {
                   id: appSwitch
                   checked: !!modelData.on
                   foreground: root.fg
@@ -822,7 +973,7 @@ Panel {
                   font.pixelSize: Style.font.caption
                 }
               }
-              ToggleSwitch {
+              RowSwitch {
                 id: screensSwitch
                 checked: !root.independent
                 foreground: root.fg
@@ -907,12 +1058,12 @@ Panel {
                       maximumLength: 20
                       clip: true
                       selectByMouse: true
-                      onVisibleChanged: if (visible) { text = root.prettyName(modelData.name); selectAll(); forceActiveFocus() }
+                      onVisibleChanged: if (visible) { text = root.titleFor(modelData.name); selectAll(); forceActiveFocus() }
                       onActiveFocusChanged: if (!activeFocus && root.renaming === modelData.name) root.renaming = ""
                       onAccepted: {
                         var n = text.trim()
                         root.renaming = ""
-                        if (n.length && n !== root.prettyName(modelData.name)) root.run(["rename", modelData.name].concat(n.split(/\s+/)))
+                        if (n.length && n !== root.titleFor(modelData.name)) root.run(["rename", modelData.name].concat(n.split(/\s+/)))
                       }
                       Keys.onEscapePressed: function(event) { root.renaming = ""; event.accepted = true }
                       Keys.onLeftPressed: function(event) { cursorPosition = Math.max(0, cursorPosition - 1); event.accepted = true }
@@ -923,7 +1074,7 @@ Panel {
                     visible: root.renaming !== modelData.name
                     // With a screen picked, the dot marks what that screen shows.
                     readonly property bool shown: root.screenTarget !== "" ? (root.screenShows(root.screenTarget) || {}).formation === modelData.name : !!modelData.current
-                    text: (shown ? "● " : "") + root.prettyName(modelData.name)
+                    text: (shown ? "● " : "") + root.titleFor(modelData.name)
                     textFormat: Text.PlainText
                     color: modelData.enabled && modelData.supported ? root.fg : root.dim
                     font.family: root.bar.fontFamily
@@ -965,6 +1116,13 @@ Panel {
                     onClicked: root.renaming = root.renaming === modelData.name ? "" : modelData.name
                   }
                   PanelActionButton {
+                    iconText: "󰆏"
+                    tooltipText: strings.t("Duplicate")
+                    foreground: root.dim
+                    hoverColor: root.fg
+                    onClicked: root.run(["duplicate", modelData.name])
+                  }
+                  PanelActionButton {
                     iconText: "󰁝"
                     tooltipText: strings.t("Earlier in the rotation")
                     foreground: root.fg
@@ -983,7 +1141,7 @@ Panel {
                   PanelActionButton {
                     readonly property bool armed: root.armedDelete === modelData.name
                     iconText: armed ? "󰗨" : "󰆴"
-                    tooltipText: armed ? strings.t("Click again to delete %1 (it goes to the trash)").arg(root.prettyName(modelData.name)) : strings.t("Delete this formation")
+                    tooltipText: armed ? strings.t("Click again to delete %1 (it goes to the trash)").arg(root.titleFor(modelData.name)) : strings.t("Delete this formation")
                     foreground: armed ? Commons.Color.urgent : root.dim
                     hoverColor: armed ? Commons.Color.urgent : root.fg
                     opacity: (root.status.formations || []).length > 1 ? 1 : 0.3
@@ -999,7 +1157,7 @@ Panel {
                     }
                   }
                 }
-                ToggleSwitch {
+                RowSwitch {
                   id: rowSwitch
                   interactive: !!modelData.supported
                   opacity: modelData.supported ? 1 : 0.3
@@ -1086,7 +1244,7 @@ Panel {
                 fontFamily: root.bar.fontFamily
               }
             }
-            ToggleSwitch {
+            RowSwitch {
               id: motionSwitch
               checked: !!root.status.performance_keep_moving
               foreground: root.fg
@@ -1096,8 +1254,11 @@ Panel {
             }
           }
 
-          // ---------- Motion ----------
-          PanelSeparator { visible: root.live; foreground: root.fg }
+          // ---------- Simulation ----------
+          SettingsGroup {
+            title: strings.t("Simulation")
+            open: root.openSimulation
+            onToggled: root.openSimulation = !root.openSimulation
 
           // The formation showing, drawn with more or fewer particles and shaken, both as
           // the sliders move (the renderer grows its room for more as it needs it).
@@ -1120,12 +1281,13 @@ Panel {
             visible: root.live
             bar: root.bar
             label: strings.t("Jitter")
-            minimum: 0; maximum: 10; step: 0.5
+            // 0 to 1, or in experimental mode, 0 to 10.
+            minimum: 0; maximum: root.experimental ? 10 : 1; step: root.experimental ? 0.1 : 0.05
             value: root.opts.jitter !== undefined ? root.opts.jitter : 0
-            format: function(v) { return v <= 0.001 ? strings.t("STILL") : Number(v).toFixed(1) }
+            format: function(v) { return v <= 0.001 ? strings.t("STILL") : Number(v).toFixed(2) }
             parse: function(t) { return /still|off/i.test(t) ? 0 : root.number(t) }
-            onMoved: function(v) { root.send("jitter", v.toFixed(1)) }
-            onReleased: function(v) { root.send("jitter", v.toFixed(1)) }
+            onMoved: function(v) { root.send("jitter", v.toFixed(2)) }
+            onReleased: function(v) { root.send("jitter", v.toFixed(2)) }
           }
 
           OmasimSlider {
@@ -1153,34 +1315,160 @@ Panel {
             onReleased: function(v) { root.send("orbit", v.toFixed(1)) }
           }
 
-          // ---------- Framing ----------
-          PanelSeparator { visible: root.live; foreground: root.fg }
+          }
+
+          // ---------- Camera ----------
+          SettingsGroup {
+            title: strings.t("Camera")
+            open: root.openCamera
+            onToggled: root.openCamera = !root.openCamera
 
           OmasimSlider {
             visible: root.live
             bar: root.bar
-            label: strings.t("Distance")
-            minimum: 20; maximum: 400; step: 5
-            typedMinimum: 5; typedMaximum: 2000
-            value: root.opts.distance > 0 ? root.opts.distance : 100
+            // From the formation's own framing (0): in to 100 (a quarter of the distance),
+            // out to -100 (four times it); in experimental mode, 255 each way.
+            label: strings.t("Zoom")
+            minimum: -root.moveReach; maximum: root.moveReach; step: 1
+            stepButtons: true
+            group: "camera"
+            value: root.opts.zoom || 0
             format: function(v) { return Math.round(v) }
-            onMoved: function(v) { root.send("distance", Math.round(v)) }
-            onReleased: function(v) { root.send("distance", Math.round(v)) }
+            onMoved: function(v) { root.send("zoom", Math.round(v)) }
+            onReleased: function(v) { root.send("zoom", Math.round(v)) }
           }
           OmasimSlider {
             visible: root.live
             bar: root.bar
-            label: strings.t("Height")
-            minimum: -150; maximum: 150; step: 5
-            typedMinimum: -2000; typedMaximum: 2000
-            value: root.opts.height || 0
+            // Degrees round the formation: 0 level, 90 from straight above, on over the top
+            // to 180 (or -180) from the far side, upside down.
+            label: strings.t("Tilt")
+            minimum: -180; maximum: 180; step: 1
+            stepButtons: true
+            group: "camera"
+            value: root.opts.tilt || 0
+            format: function(v) { return Math.round(v) + "°" }
+            onMoved: function(v) { root.send("tilt", Math.round(v)) }
+            onReleased: function(v) { root.send("tilt", Math.round(v)) }
+          }
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            // Degrees the picture turns about the line of sight.
+            label: strings.t("Roll")
+            minimum: -180; maximum: 180; step: 1
+            stepButtons: true
+            group: "camera"
+            value: root.opts.roll || 0
+            format: function(v) { return Math.round(v) + "°" }
+            onMoved: function(v) { root.send("roll", Math.round(v)) }
+            onReleased: function(v) { root.send("roll", Math.round(v)) }
+          }
+          // The formation slid across the screen (right, up), and the camera moved round it
+          // (right, up, back: below 0 it flies on forward), along the camera's own directions.
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            label: strings.t("Move X")
+            minimum: -root.moveReach; maximum: root.moveReach; step: 1
+            stepButtons: true
+            group: "camera"
+            value: root.opts.move_x || 0
             format: function(v) { return Math.round(v) }
-            onMoved: function(v) { root.send("height", Math.round(v)) }
-            onReleased: function(v) { root.send("height", Math.round(v)) }
+            onMoved: function(v) { root.send("move_x", Math.round(v)) }
+            onReleased: function(v) { root.send("move_x", Math.round(v)) }
+          }
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            label: strings.t("Move Y")
+            minimum: -root.moveReach; maximum: root.moveReach; step: 1
+            stepButtons: true
+            group: "camera"
+            value: root.opts.move_y || 0
+            format: function(v) { return Math.round(v) }
+            onMoved: function(v) { root.send("move_y", Math.round(v)) }
+            onReleased: function(v) { root.send("move_y", Math.round(v)) }
+          }
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            label: strings.t("Camera X")
+            minimum: -root.moveReach; maximum: root.moveReach; step: 1
+            stepButtons: true
+            group: "camera"
+            value: root.opts.camera_x || 0
+            format: function(v) { return Math.round(v) }
+            onMoved: function(v) { root.send("camera_x", Math.round(v)) }
+            onReleased: function(v) { root.send("camera_x", Math.round(v)) }
+          }
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            label: strings.t("Camera Y")
+            minimum: -root.moveReach; maximum: root.moveReach; step: 1
+            stepButtons: true
+            group: "camera"
+            value: root.opts.camera_y || 0
+            format: function(v) { return Math.round(v) }
+            onMoved: function(v) { root.send("camera_y", Math.round(v)) }
+            onReleased: function(v) { root.send("camera_y", Math.round(v)) }
+          }
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            label: strings.t("Camera Z")
+            minimum: -root.moveReach; maximum: root.moveReach; step: 1
+            stepButtons: true
+            group: "camera"
+            value: root.opts.camera_z || 0
+            format: function(v) { return Math.round(v) }
+            onMoved: function(v) { root.send("camera_z", Math.round(v)) }
+            onReleased: function(v) { root.send("camera_z", Math.round(v)) }
+          }
+          // Randomize sets each camera row to a random
+          // place. (With Shift held, either Shift, Randomize does every slider in the panel:
+          // left unsaid, like experimental mode.)
+          Item {
+            visible: root.live
+            width: parent.width
+            implicitHeight: randomButton.implicitHeight
+            Row {
+              anchors.left: parent.left
+              spacing: Style.space(8)
+              Item {
+                width: randomButton.implicitWidth
+                height: randomButton.implicitHeight
+                Button {
+                  id: randomButton
+                  anchors.fill: parent
+                  text: strings.t("Randomize")
+                  iconText: "󰒝"
+                  foreground: root.fg
+                  fontFamily: root.bar.fontFamily
+                  bordered: true
+                  onClicked: root.eachSlider(column, randomShift.held, function(s) { s.randomize() })
+                }
+                // Over the button: notes whether Shift is held as a click starts (the
+                // modifier is the same for both Shift keys), then lets the press through.
+                MouseArea {
+                  id: randomShift
+                  property bool held: false
+                  anchors.fill: parent
+                  acceptedButtons: Qt.LeftButton
+                  onPressed: function(mouse) { held = (mouse.modifiers & Qt.ShiftModifier) !== 0; mouse.accepted = false }
+                }
+              }
+            }
           }
 
-          // ---------- Light ----------
-          PanelSeparator { visible: root.live; foreground: root.fg }
+          }
+
+          // ---------- System: light, the window colours, frame rate ----------
+          SettingsGroup {
+            title: strings.t("System")
+            open: root.openSystem
+            onToggled: root.openSystem = !root.openSystem
 
           OmasimSlider {
             visible: root.live
@@ -1233,7 +1521,7 @@ Panel {
               anchors.left: parent.left
               anchors.verticalCenter: parent.verticalCenter
             }
-            ToggleSwitch {
+            RowSwitch {
               id: shapeSwitch
               checked: root.status.particle_shape === "square"
               foreground: root.fg
@@ -1258,7 +1546,7 @@ Panel {
                 fontFamily: root.bar.fontFamily
               }
             }
-            ToggleSwitch {
+            RowSwitch {
               id: followSwitch
               checked: !!root.status.dim_with_brightness
               foreground: root.fg
@@ -1283,7 +1571,7 @@ Panel {
                 fontFamily: root.bar.fontFamily
               }
             }
-            ToggleSwitch {
+            RowSwitch {
               id: colorsSwitch
               checked: !!root.status.match_window_colors
               foreground: root.fg
@@ -1294,7 +1582,6 @@ Panel {
           }
 
           // ---------- Performance ----------
-          PanelSeparator { visible: root.live; foreground: root.fg }
 
           // How much of each formation is drawn: fewer particles, less GPU work. In
           // performance mode, its own (smaller) share instead.
@@ -1366,31 +1653,18 @@ Panel {
             onReleased: function(v) { root.send("fps", rates[Math.round(v)]) }
           }
 
+          }
+
           // ---------- Save / reset ----------
-          Row {
+          PanelSeparator { visible: root.live; foreground: root.fg }
+          // Right-aligned, wrapping onto a second line when the buttons don't fit (four,
+          // in performance mode, are wider than the panel).
+          Flow {
             visible: root.live
-            anchors.right: parent.right
+            width: parent.width
+            layoutDirection: Qt.RightToLeft
+            // Right to left: Save first, at the right edge.
             spacing: Style.space(8)
-            Button {
-              visible: root.performance
-              text: strings.t("Leave")
-              iconText: "󰐊"
-              foreground: Commons.Color.accent
-              fontFamily: root.bar.fontFamily
-              bordered: true
-              tooltipText: strings.t("Leave performance mode: back to the full wallpaper")
-              onClicked: root.run(["performance", "off"])
-            }
-            Button {
-              text: strings.t("Reset")
-              iconText: "󰑓"
-              foreground: root.fg
-              fontFamily: root.bar.fontFamily
-              bordered: true
-              opacity: root.status.unsaved ? 1 : 0.4
-              tooltipText: strings.t("Drop this formation's unsaved changes")
-              onClicked: if (root.status.unsaved) root.run(["reset"])
-            }
             Button {
               text: strings.t("Save to theme")
               iconText: "󰆓"
@@ -1401,6 +1675,37 @@ Panel {
               opacity: root.status.unsaved ? 1 : 0.4
               tooltipText: strings.t("Write these settings into the theme's live/omasim.toml")
               onClicked: if (root.status.unsaved) root.run(["save"])
+            }
+            Button {
+              text: strings.t("Default")
+              iconText: "󰋜"
+              foreground: root.fg
+              fontFamily: root.bar.fontFamily
+              bordered: true
+              tooltipText: strings.t("Every formation and setting at its defaults (until you save)")
+              onClicked: root.wholeTheme(column, ["defaults"])
+            }
+            // The whole theme, every formation and setting: back as saved, or at defaults
+            // (until saved).
+            Button {
+              text: strings.t("Reset")
+              iconText: "󰑓"
+              foreground: root.fg
+              fontFamily: root.bar.fontFamily
+              bordered: true
+              opacity: root.status.unsaved ? 1 : 0.4
+              tooltipText: strings.t("Drop every unsaved change: the whole theme as saved")
+              onClicked: if (root.status.unsaved) root.wholeTheme(column, ["reset", "all"])
+            }
+            Button {
+              visible: root.performance
+              text: strings.t("Leave")
+              iconText: "󰐊"
+              foreground: Commons.Color.accent
+              fontFamily: root.bar.fontFamily
+              bordered: true
+              tooltipText: strings.t("Leave performance mode: back to the full wallpaper")
+              onClicked: root.run(["performance", "off"])
             }
           }
           }

@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 mod apps;
 mod battery;
+mod behind;
 mod blur;
 mod camera;
 mod colors;
@@ -8,8 +9,8 @@ mod config;
 mod daemon;
 mod export;
 mod gpu;
-mod js;
 mod image;
+mod js;
 mod paths;
 mod picture;
 mod portal;
@@ -26,7 +27,7 @@ use std::io::{BufRead, BufReader, Write};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim set KEY VALUE\n       omasim enable|disable|goto|delete FORMATION\n       omasim rename FORMATION NEW NAME   (up to 20 characters)\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation)\n       omasim init [THEME]   (make a theme live with Omasim's own formations)\n       omasim restore-colors\n       omasim import FILE|- [picture flags]   (a .formation.js file, formation code, or a picture or video)\n       omasim image FILE|- [--name NAME] [picture flags]   (a picture or GIF as a turning formation of dots)\n       omasim pick [picture flags]   (choose a picture or GIF in the file picker, and import it)\n         picture flags: --dots N, --layers 1-4, --force (an animation past 7200 frames, at your peril), --density 25-200 (percent) and --jitter 0-10 to start at (both live later, for any formation: omasim set density|jitter N)\n       omasim shot <formation> <out.png> [--time S] [--size WxH] [--fps N] [--distance D] [--height H] [--shape circle|square]\n       omasim still <formation> <out.png> [--size WxH] [--distance D] [--height H]   (a theme background)\n       omasim clip <formation> <outdir> [--from S] [flags as still]   (frames ending on the still, for an intro video)"
+        "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim reset all   (every unsaved change, every formation: the theme as saved)\n       omasim defaults   (every formation and the panel's settings at their defaults, until saved)\n       omasim set KEY VALUE\n       omasim enable|disable|goto|delete|duplicate FORMATION   (duplicate: a copy named Name_1)\n       omasim rename FORMATION NEW NAME   (up to 20 characters)\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation)\n       omasim init [THEME]   (make a theme live with Omasim's own formations)\n       omasim restore-colors\n       omasim import FILE|- [picture flags]   (a .formation.js file, formation code, or a picture or video)\n       omasim image FILE|- [--name NAME] [picture flags]   (a picture or GIF as a turning formation of dots)\n       omasim pick [picture flags]   (choose a picture or GIF in the file picker, and import it)\n         picture flags: --dots N, --layers 1-4, --force (an animation past 7200 frames, at your peril), --density 25-200 (percent) and --jitter 0-1 to start at (both live later, for any formation: omasim set density|jitter N)\n       omasim shot <formation> <out.png> [--time S] [--size WxH] [--fps N] [--distance D] [--height H] [--shape circle|square]\n       omasim still <formation> <out.png> [--size WxH] [--distance D] [--height H] [--move-x|y N] [--camera-x|y|z N] [--tilt|--roll DEG] [--zoom N]   (a theme background)\n       omasim clip <formation> <outdir> [--from S] [flags as still]   (frames ending on the still, for an intro video)"
     );
     std::process::exit(2);
 }
@@ -42,7 +43,10 @@ fn client(cmd: &str) -> i32 {
     }
     let path = daemon::socket_path();
     if !path.parent().is_some_and(daemon::is_private) {
-        eprintln!("omasim: {} isn't a private folder of yours, so the daemon isn't asked", path.parent().unwrap_or(&path).display());
+        eprintln!(
+            "omasim: {} isn't a private folder of yours, so the daemon isn't asked",
+            path.parent().unwrap_or(&path).display()
+        );
         return 1;
     }
     let Ok(mut s) = std::os::unix::net::UnixStream::connect(&path) else {
@@ -78,7 +82,11 @@ fn import(src: &str, opts: &image::Options) -> i32 {
         return 1;
     }
     if picture::kind(&bytes).is_some() {
-        let name = if src == "-" { "Pasted image".to_string() } else { image::name_from_file(src) };
+        let name = if src == "-" {
+            "Pasted image".to_string()
+        } else {
+            image::name_from_file(src)
+        };
         return import_image(&bytes, &name, opts);
     }
     let Ok(text) = String::from_utf8(bytes) else {
@@ -101,7 +109,10 @@ fn import(src: &str, opts: &image::Options) -> i32 {
     // An image formation file brings its frames file from beside it.
     if let Some(name) = export::native_header(&text).and_then(|(h, _)| h.frames) {
         if src == "-" {
-            eprintln!("omasim: an image formation needs its {} too: import the .formation.js file", name);
+            eprintln!(
+                "omasim: an image formation needs its {} too: import the .formation.js file",
+                name
+            );
             return 1;
         }
         let name = match export::frames_name(&name) {
@@ -111,7 +122,10 @@ fn import(src: &str, opts: &image::Options) -> i32 {
                 return 1;
             }
         };
-        let from = std::path::Path::new(src).parent().unwrap_or(std::path::Path::new(".")).join(&name);
+        let from = std::path::Path::new(src)
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join(&name);
         return match export::read_capped(&from, export::MAX_FRAMES) {
             Ok(frames) => hand_over(&text, &name, &frames),
             Err(e) => {
@@ -135,7 +149,10 @@ use daemon::private_dir;
 
 /// A single path or file:// URI on the clipboard naming a picture or GIF.
 fn image_path(text: &str) -> Option<String> {
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let mut lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
     let line = lines.next()?;
     if lines.next().is_some() {
         return None;
@@ -154,7 +171,9 @@ fn image_path(text: &str) -> Option<String> {
     }
     use std::io::Read;
     let mut head = vec![];
-    std::fs::File::open(&path).and_then(|f| f.take(picture::SNIFF as u64).read_to_end(&mut head)).ok()?;
+    std::fs::File::open(&path)
+        .and_then(|f| f.take(picture::SNIFF as u64).read_to_end(&mut head))
+        .ok()?;
     if picture::kind(&head).is_none() {
         head = export::read_capped(std::path::Path::new(&path), 64 << 20).ok()?;
     }
@@ -182,7 +201,8 @@ fn percent_decode(s: &str) -> Option<String> {
 /// `omasim image` would. Cancelling prints {"cancelled":true}.
 fn pick(opts: &image::Options) -> i32 {
     match portal::pick_image("Choose a picture or GIF for Omasim") {
-        Ok(Some(path)) => match export::read_capped(std::path::Path::new(&path), picture::MAX_FILE) {
+        Ok(Some(path)) => match export::read_capped(std::path::Path::new(&path), picture::MAX_FILE)
+        {
             Ok(b) => import_image(&b, &image::name_from_file(&path), opts),
             Err(e) => {
                 eprintln!("omasim: {}: {}", path, e);
@@ -203,8 +223,11 @@ fn pick(opts: &image::Options) -> i32 {
 /// The flags that say how a picture becomes a formation, for `image`, `import` and
 /// `pick`: `--name NAME` (`image` only), `--dots N`, `--layers 1-4`, `--force` (an
 /// animation past the usual length), `--density 25-200`
-/// (percent) and `--jitter 0-10`.
-fn picture_flags(rest: &[&str], name_allowed: bool) -> Result<(image::Options, Option<String>), String> {
+/// (percent) and `--jitter 0-1`.
+fn picture_flags(
+    rest: &[&str],
+    name_allowed: bool,
+) -> Result<(image::Options, Option<String>), String> {
     let mut o = image::Options::default();
     let mut name = None;
     let mut it = rest.iter();
@@ -226,7 +249,8 @@ fn picture_flags(rest: &[&str], name_allowed: bool) -> Result<(image::Options, O
             "--layers" => o.layers = num(1.0, image::MAX_LAYERS as f64)?.round() as u32,
             // `--resolution` was its name in 1.1's first builds.
             "--density" | "--resolution" => {
-                o.density = num(image::MIN_RESOLUTION as f64, image::MAX_RESOLUTION as f64)?.round() as u32
+                o.density =
+                    num(image::MIN_RESOLUTION as f64, image::MAX_RESOLUTION as f64)?.round() as u32
             }
             "--jitter" => o.jitter = num(0.0, image::MAX_JITTER)?,
             _ => return Err(format!("unknown option {}", a)),
@@ -256,7 +280,11 @@ fn image_cmd(src: &str, rest: &[&str]) -> i32 {
         return 1;
     }
     let name = name.unwrap_or_else(|| {
-        if src == "-" { "Pasted image".into() } else { image::name_from_file(src) }
+        if src == "-" {
+            "Pasted image".into()
+        } else {
+            image::name_from_file(src)
+        }
     });
     import_image(&bytes, &name, &opts)
 }
@@ -304,7 +332,7 @@ fn shot(file: &str, out: &str, args: &[String]) -> Result<(), String> {
         10.0f64,
         (1920u32, 1200u32),
         30.0f64,
-        -1.0f64,
+        100.0f64,
         0.0f64,
         1u32,
         1.0f64,
@@ -322,7 +350,10 @@ fn shot(file: &str, out: &str, args: &[String]) -> Result<(), String> {
             "--shape" => square = v == "square",
             // A share of the particles, as performance mode draws them (0.25 = every 4th).
             "--particles" => {
-                share = v.parse::<f64>().unwrap_or_else(|_| usage()).clamp(0.02, 1.0);
+                share = v
+                    .parse::<f64>()
+                    .unwrap_or_else(|_| usage())
+                    .clamp(0.02, 1.0);
                 stride = (1.0 / share).round() as u32
             }
             // Renders at this share of --size, as performance mode does (the PNG is that size).
@@ -337,7 +368,8 @@ fn shot(file: &str, out: &str, args: &[String]) -> Result<(), String> {
             _ => usage(),
         }
     }
-    let mut ex = export::load_file(std::path::Path::new(file), &HashMap::new()).map_err(|e| e.to_string())?;
+    let mut ex = export::load_file(std::path::Path::new(file), &HashMap::new())
+        .map_err(|e| e.to_string())?;
     // An image formation is thinned as the daemon thins it, by giving it fewer particles
     // (it samples the picture more coarsely), not by drawing every stride-th.
     if ex.frames.is_some() {
@@ -409,8 +441,10 @@ fn render_formation(
     dump: Option<(&std::path::Path, f64)>,
 ) -> Result<(Vec<u8>, u32, u32), String> {
     let (mut distance, mut height, mut speed, mut gain, mut k) =
-        (-1.0f64, 0.0f64, 1.0f64, 1.0f32, 0.0f32);
+        (100.0f64, 0.0f64, 1.0f64, 1.0f32, 0.0f32);
     let (mut size, mut secs) = (default_size, default_secs);
+    let (mut shift, mut eye, mut tilt, mut roll, mut zoom) =
+        ([0.0f64; 2], [0.0f64; 3], None, 0.0f64, 0.0f64);
     let mut consts = HashMap::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -419,6 +453,19 @@ fn render_formation(
         match a.as_str() {
             "--distance" => distance = num(),
             "--height" => height = num(),
+            "--move-x" => shift[0] = num().clamp(-config::MOVE, config::MOVE),
+            "--move-y" => shift[1] = num().clamp(-config::MOVE, config::MOVE),
+            "--camera-x" => eye[0] = num().clamp(-config::MOVE, config::MOVE),
+            "--camera-y" => eye[1] = num().clamp(-config::MOVE, config::MOVE),
+            "--camera-z" => eye[2] = num().clamp(-config::MOVE, config::MOVE),
+            // Not a number: the tilt distance and height make.
+            "--tilt" => {
+                tilt = Some(num())
+                    .filter(|t| t.is_finite())
+                    .map(|t| t.clamp(-180.0, 180.0))
+            }
+            "--roll" => roll = num().clamp(-180.0, 180.0),
+            "--zoom" => zoom = num().clamp(-config::MOVE, config::MOVE),
             "--speed" => speed = num(),
             "--brightness" => gain = num() as f32,
             "--highlights" => k = num() as f32,
@@ -443,6 +490,10 @@ fn render_formation(
     let gpu = vk::Gpu::new(None)?;
     let (w, h) = size;
     let mut cam = camera::Camera::new(distance, height, w as f64 / h as f64);
+    (cam.shift, cam.eye) = (shift, eye);
+    let f = config::zoom_factor(zoom);
+    cam.set_view(distance * f, height * f, tilt);
+    cam.roll = roll.to_radians();
     let mut r = gpu::Renderer::new(gpu, ex, w, h)?;
     let target = r.offscreen(w, h)?;
     let frames = (secs / dt as f64).round() as u32;
@@ -470,8 +521,8 @@ fn render_formation(
             write_png(&dir.join(format!("frame-{:05}.png", n)), &px, w, h)?;
         }
     }
-    if probe && let Some(px) = r.probe() {
-        return Ok((px, w, h));
+    if probe && let Some(found) = r.probe() {
+        return Ok(found);
     }
     let px = r.snapshot(&gpu::FrameParams { dt: 0.0, ..params })?;
     Ok((px, w, h))
@@ -481,7 +532,7 @@ fn render_formation(
 /// ({"border": [...], "accent": "..."} or null), from a small render four seconds in.
 /// The daemon runs it in its own process so the work never stalls a frame.
 fn palette(file: &str, args: &[String]) -> Result<(), String> {
-    // At screen size, as the wallpaper draws it, since the probe samples the scene.
+    // At screen size, as the wallpaper draws it: the probe is the picture as shown.
     let (px, _, _) = render_formation(file, args, (1920, 1200), 4.0, 0.1, true, None)?;
     let hex = |c: [u8; 3]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
     let out = match colors::from_pixels(&px) {
@@ -498,13 +549,24 @@ fn palette(file: &str, args: &[String]) -> Result<(), String> {
 /// it has settled face-on at the start of its second turn.
 fn still_time(file: &str) -> f64 {
     let text = std::fs::read_to_string(file).unwrap_or_default();
-    if export::native_header(&text).and_then(|(h, _)| h.frames).is_none() {
+    if export::native_header(&text)
+        .and_then(|(h, _)| h.frames)
+        .is_none()
+    {
         return 10.0;
     }
     // An image formation rests face-on as each turn starts: after one turn, `hold`
     // seconds in (15 in ones made before 1.1's slower turn).
     text.lines()
-        .find_map(|l| l.trim().strip_prefix("const hold = ")?.split(';').next()?.trim().parse::<f64>().ok())
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("const hold = ")?
+                .split(';')
+                .next()?
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
         .filter(|h| h.is_finite() && (1.0..=600.0).contains(h))
         .unwrap_or(15.0)
 }
@@ -512,7 +574,15 @@ fn still_time(file: &str) -> f64 {
 /// `omasim still FILE OUT.png [flags]`: the formation's still image, ten seconds in (see
 /// `still_time`), for the theme's backgrounds/ (what shows whenever Omasim isn't drawing).
 fn still(file: &str, out: &str, args: &[String]) -> Result<(), String> {
-    let (px, w, h) = render_formation(file, args, (1920, 1200), still_time(file), 1.0 / 30.0, false, None)?;
+    let (px, w, h) = render_formation(
+        file,
+        args,
+        (1920, 1200),
+        still_time(file),
+        1.0 / 30.0,
+        false,
+        None,
+    )?;
     write_png(std::path::Path::new(out), &px, w, h)
 }
 
@@ -638,8 +708,11 @@ fn lay_out(src: &std::path::Path, live: &std::path::Path) -> Result<Vec<String>,
         }
         export::load(&text, &HashMap::new()).map_err(|e| format!("{}: {}", f.display(), e))?;
         let name = format!("{}-{}", k, stem(f));
-        std::fs::write(live.join(format!("{}{}", name, export::NATIVE_EXT)), &text)
-            .map_err(|e| e.to_string())?;
+        paths::replace(
+            &live.join(format!("{}{}", name, export::NATIVE_EXT)),
+            text.as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
         if let Some((h, _)) = export::native_header(&text) {
             for (key, v) in [("distance", h.distance), ("height", h.height)] {
                 if let Some(v) = v {
@@ -652,7 +725,7 @@ fn lay_out(src: &std::path::Path, live: &std::path::Path) -> Result<Vec<String>,
     }
     let toml_path = live.join("omasim.toml");
     if !toml_path.exists() {
-        std::fs::write(&toml_path, &toml).map_err(|e| e.to_string())?;
+        paths::replace(&toml_path, toml.as_bytes()).map_err(|e| e.to_string())?;
     }
     Ok(names)
 }
@@ -741,8 +814,13 @@ fn init(theme: Option<&str>) -> Result<String, String> {
         for e in std::fs::read_dir(&live)
             .map_err(|e| e.to_string())?
             .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         {
-            std::fs::copy(e.path(), copy.join(e.file_name())).map_err(|e| e.to_string())?;
+            // Plain files only (a link in the theme isn't followed), and never written
+            // through a link in the copy.
+            std::fs::read(e.path())
+                .and_then(|data| paths::replace(&copy.join(e.file_name()), &data))
+                .map_err(|e| e.to_string())?;
         }
     }
     let mut out = format!(
@@ -890,10 +968,7 @@ fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
             }
             Some(t) if t.contains(stock) => {
                 let p = service.unwrap();
-                let tmp = p.with_extension("qml.omasim-tmp");
-                let written = std::fs::write(&tmp, t.replacen(stock, ours, 1))
-                    .and_then(|_| std::fs::rename(&tmp, &p))
-                    .is_ok();
+                let written = paths::replace(&p, t.replacen(stock, ours, 1).as_bytes()).is_ok();
                 // The shell loads a clone as soon as it appears, usually before this edit
                 // lands, and doesn't reload it for a changed file; restarting the shell
                 // makes it pick up the new command now rather than at the next login.
@@ -967,7 +1042,11 @@ fn bench(file: &str, args: &[String]) -> Result<(), String> {
             "--scale" => scale = v.parse::<f64>().unwrap_or_else(|_| usage()).clamp(0.1, 1.0),
             "--shape" => square = v == "square",
             // The Density setting, 25 to 200 (percent).
-            "--density" => density = config::number(v).unwrap_or_else(|| usage()).clamp(25.0, 200.0),
+            "--density" => {
+                density = config::number(v)
+                    .unwrap_or_else(|| usage())
+                    .clamp(25.0, 200.0)
+            }
             "--size" => {
                 let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
                 size = (
@@ -978,7 +1057,8 @@ fn bench(file: &str, args: &[String]) -> Result<(), String> {
             _ => usage(),
         }
     }
-    let mut ex = export::load_file(std::path::Path::new(file), &HashMap::new()).map_err(|e| e.to_string())?;
+    let mut ex = export::load_file(std::path::Path::new(file), &HashMap::new())
+        .map_err(|e| e.to_string())?;
     let sparse = 1.0 / share;
     ex.count = ex.count_for(density, share);
     let gpu = vk::Gpu::new(None)?;
@@ -1047,7 +1127,11 @@ fn main() {
         [c @ ("enable" | "disable" | "goto"), name] => client(&format!("{} {}", c, name)),
         ["move", name, dir] => client(&format!("move {} {}", name, dir)),
         [c @ ("import" | "pick"), rest @ ..] if *c == "pick" || !rest.is_empty() => {
-            let (src, flags) = if *c == "pick" { ("", rest) } else { (rest[0], &rest[1..]) };
+            let (src, flags) = if *c == "pick" {
+                ("", rest)
+            } else {
+                (rest[0], &rest[1..])
+            };
             match picture_flags(flags, false) {
                 Ok((o, _)) if *c == "pick" => pick(&o),
                 Ok((o, _)) => import(src, &o),
@@ -1081,6 +1165,9 @@ fn main() {
             }
         },
         ["delete", name] => client(&format!("delete {}", name)),
+        ["duplicate", name] => client(&format!("duplicate {}", name)),
+        ["reset", "all"] => client("reset all"),
+        ["defaults"] => client("defaults"),
         ["rename", name, new @ ..] if !new.is_empty() => {
             let new = new.join(" ");
             if new.chars().count() > export::NAME_MAX {
@@ -1136,6 +1223,11 @@ fn main() {
             ) {
                 Some(t) => {
                     t.apply_now(None);
+                    // Each window's own border colours, back to the theme's, and the
+                    // wallpaper no longer drawn over the lock screen.
+                    behind::restore_all();
+                    behind::clear_lock_border();
+                    colors::hyprland_eval(&daemon::lock_rule(false));
                     0
                 }
                 None => 1,
@@ -1181,8 +1273,17 @@ mod tests {
         std::fs::write(&txt, b"not a gif at all").unwrap();
         let g = gif.display().to_string();
         assert_eq!(image_path(&g), Some(g.clone()));
-        assert_eq!(image_path(&format!("file://{}\n", g.replace(' ', "%20"))), Some(g.clone()));
-        assert_eq!(image_path(&format!("# a comment\r\nfile://localhost{}", g.replace(' ', "%20"))), Some(g.clone()));
+        assert_eq!(
+            image_path(&format!("file://{}\n", g.replace(' ', "%20"))),
+            Some(g.clone())
+        );
+        assert_eq!(
+            image_path(&format!(
+                "# a comment\r\nfile://localhost{}",
+                g.replace(' ', "%20")
+            )),
+            Some(g.clone())
+        );
         // Not a picture, two files, a relative path, or code: not an image.
         assert_eq!(image_path(&txt.display().to_string()), None);
         assert_eq!(image_path(&format!("{}\n{}", g, g)), None);
@@ -1193,7 +1294,13 @@ mod tests {
         assert_eq!(image_path("/dev/zero"), None);
         assert_eq!(image_path("file:///dev/zero"), None);
         let fifo = dir.join("pipe.gif");
-        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
         assert_eq!(image_path(&fifo.display().to_string()), None);
         let _ = std::fs::remove_dir_all(&dir);
     }

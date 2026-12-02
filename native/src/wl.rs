@@ -130,12 +130,14 @@ struct Head {
     wall: Option<Surf>,
     over: Option<Surf>,
     renderer: Option<Renderer>,
+    /// What the probe on its way was asked for: the bar's palette, the window borders.
+    probe_for: (bool, bool),
     loaded_gen: u64,
     /// The formation showing (its name), so reloading it (a setting changed) keeps the
     /// camera where it had turned to and the formation's clock.
     loaded_name: Option<String>,
     camera: Camera,
-    cam_opts: (f64, f64),
+    cam_opts: (f64, f64, Option<f64>, f64),
     last: Option<Instant>,
     anim: f64,
     every: u32,
@@ -230,36 +232,43 @@ fn control_client(handle: &LoopHandle<'static, App>, stream: std::os::unix::net:
         return;
     }
     let mut line: Vec<u8> = Vec::new();
-    let token = handle.insert_source(Generic::new(stream, Interest::READ, Mode::Level), move |_, stream, app: &mut App| {
-        let mut buf = [0u8; 4096];
-        loop {
-            match std::io::Read::read(&mut &**stream, &mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    line.extend_from_slice(&buf[..n]);
-                    if line.contains(&b'\n') {
-                        break;
+    let token = handle.insert_source(
+        Generic::new(stream, Interest::READ, Mode::Level),
+        move |_, stream, app: &mut App| {
+            let mut buf = [0u8; 4096];
+            loop {
+                match std::io::Read::read(&mut &**stream, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        line.extend_from_slice(&buf[..n]);
+                        if line.contains(&b'\n') {
+                            break;
+                        }
+                        if line.len() > CONTROL_LINE_MAX {
+                            return Ok(PostAction::Remove);
+                        }
                     }
-                    if line.len() > CONTROL_LINE_MAX {
-                        return Ok(PostAction::Remove);
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        return Ok(PostAction::Continue);
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return Ok(PostAction::Remove),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(PostAction::Continue),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return Ok(PostAction::Remove),
             }
-        }
-        // The whole line (or the client closed its end): run it and answer.
-        let end = line.iter().position(|&b| b == b'\n').unwrap_or(line.len());
-        let cmd = String::from_utf8_lossy(&line[..end.min(CONTROL_LINE_MAX)]).trim().to_string();
-        if !cmd.is_empty() {
-            let reply = app.state.command(&cmd);
-            let _ = stream.set_nonblocking(false);
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-            let _ = (&**stream).write_all((reply + "\n").as_bytes());
-        }
-        Ok(PostAction::Remove)
-    });
+            // The whole line (or the client closed its end): run it and answer.
+            let end = line.iter().position(|&b| b == b'\n').unwrap_or(line.len());
+            let cmd = String::from_utf8_lossy(&line[..end.min(CONTROL_LINE_MAX)])
+                .trim()
+                .to_string();
+            if !cmd.is_empty() {
+                let reply = app.state.command(&cmd);
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+                let _ = (&**stream).write_all((reply + "\n").as_bytes());
+            }
+            Ok(PostAction::Remove)
+        },
+    );
     if let Ok(token) = token {
         let h = handle.clone();
         // Removing a source that already finished does nothing (tokens are versioned).
@@ -287,7 +296,10 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
     let path = daemon::socket_path();
     let dir = path.parent().unwrap_or(std::path::Path::new("/"));
     if !daemon::is_private(dir) {
-        return Err(format!("{} isn't a private folder of yours (mode 0700), so the control socket can't go there", dir.display()));
+        return Err(format!(
+            "{} isn't a private folder of yours (mode 0700), so the control socket can't go there",
+            dir.display()
+        ));
     }
     if std::os::unix::net::UnixStream::connect(&path).is_ok() {
         return Err("another omasim daemon is already running".into());
@@ -296,7 +308,8 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
     let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("{}: {}", path.display(), e))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("{}: {}", path.display(), e))?;
     }
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let handle = event_loop.handle();
@@ -319,6 +332,7 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
     {
         let _ = stream.set_nonblocking(true);
         let mut pending = String::new();
+        let events_qh = qh.clone();
         event_loop
             .handle()
             .insert_source(
@@ -334,8 +348,16 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
                         }
                     }
                     let mut reloaded = false;
+                    let mut lock_panel = None;
                     while let Some(end) = pending.find('\n') {
-                        let event = pending[..end].split(">>").next().unwrap_or("");
+                        let line = &pending[..end];
+                        // The lock screen plugin's field panel (see daemon.rs).
+                        match line {
+                            "openlayer>>omasim-lock-field" => lock_panel = Some(true),
+                            "closelayer>>omasim-lock-field" => lock_panel = Some(false),
+                            _ => {}
+                        }
+                        let event = line.split(">>").next().unwrap_or("");
                         reloaded |= event == "configreloaded";
                         // Windows opening, closing, moving or changing workspace.
                         if event.contains("window")
@@ -346,12 +368,19 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
                             )
                         {
                             app.windows_stale = true;
+                            crate::behind::layout_changed();
                         }
                         pending.drain(..=end);
                     }
                     if reloaded {
                         crate::windows::forget_rounding();
                         app.state.hyprland_reloaded();
+                    }
+                    if let Some(open) = lock_panel {
+                        app.state.lock_panel_changed(open);
+                        app.windows_stale = true;
+                        app.sync(&events_qh);
+                        let _ = app.conn.flush();
                     }
                     Ok(PostAction::Continue)
                 },
@@ -548,8 +577,8 @@ impl App {
                     renderer: None,
                     loaded_gen: 0,
                     loaded_name: None,
-                    camera: Camera::new(-1.0, 0.0, 1.6),
-                    cam_opts: (f64::NAN, f64::NAN),
+                    camera: Camera::new(100.0, 0.0, 1.6),
+                    cam_opts: (f64::NAN, f64::NAN, None, 0.0),
                     last: None,
                     anim: 0.0,
                     every: 2,
@@ -559,6 +588,7 @@ impl App {
                     mode: (0, 0),
                     logical: (0, 0),
                     cb_pending: false,
+                    probe_for: (false, false),
                     shown_at: None,
                     intended: None,
                     timer: None,
@@ -723,7 +753,8 @@ impl App {
                 };
                 let h = &mut self.heads[i];
                 if h.loaded_gen != generation {
-                    let same = !ex.stem.is_empty() && h.loaded_name.as_deref() == Some(ex.stem.as_str());
+                    let same =
+                        !ex.stem.is_empty() && h.loaded_name.as_deref() == Some(ex.stem.as_str());
                     h.loaded_name = Some(ex.stem.clone());
                     if let Some(r) = h.renderer.as_mut() {
                         // The particles stay where they are and fly into the new formation.
@@ -736,7 +767,7 @@ impl App {
                     h.loaded_gen = generation;
                     if !same {
                         h.anim = self.state.anim_ms / 1000.0;
-                        h.cam_opts = (f64::NAN, f64::NAN);
+                        h.cam_opts = (f64::NAN, f64::NAN, None, 0.0);
                     }
                 }
                 if h.renderer.is_none()
@@ -753,14 +784,16 @@ impl App {
                     h.renderer = r;
                 }
                 let h = &mut self.heads[i];
-                if (opts.distance, opts.height) != h.cam_opts {
+                if (opts.distance, opts.height, opts.tilt, opts.zoom) != h.cam_opts {
                     if h.cam_opts.0.is_nan() {
                         h.camera = Camera::new(opts.distance, opts.height, h.camera.aspect);
-                    } else {
-                        h.camera.set_distance(opts.distance, opts.height);
                     }
-                    h.cam_opts = (opts.distance, opts.height);
+                    let (d, ht) = opts.zoomed();
+                    h.camera.set_view(d, ht, opts.tilt);
+                    h.cam_opts = (opts.distance, opts.height, opts.tilt, opts.zoom);
                 }
+                (h.camera.shift, h.camera.eye) = (opts.shift, opts.eye);
+                h.camera.roll = opts.roll.to_radians();
             }
             let h = &mut self.heads[i];
             if saver && h.over.is_none() {
@@ -865,7 +898,13 @@ impl App {
     /// A frame was shown at `at` (CLOCK_MONOTONIC ns), with refreshes `refresh_ns` apart, or
     /// not shown at all (None: hidden, or replaced). Draws the next one soon after (see
     /// the module notes); `draw` gives it the time it may be shown from.
-    fn presented(&mut self, qh: &QueueHandle<Self>, output: &wl_output::WlOutput, surface: &wl_surface::WlSurface, shown: Option<(u64, u64)>) {
+    fn presented(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        output: &wl_output::WlOutput,
+        surface: &wl_surface::WlSurface,
+        shown: Option<(u64, u64)>,
+    ) {
         let Some(i) = self.heads.iter().position(|h| &h.output == output) else {
             return;
         };
@@ -885,12 +924,21 @@ impl App {
             return;
         };
         let nominal = 1e9 / h.refresh_mhz.max(1000) as f64 * 1000.0;
-        let period = if refresh_ns > 0 { refresh_ns as f64 } else { nominal };
+        let period = if refresh_ns > 0 {
+            refresh_ns as f64
+        } else {
+            nominal
+        };
         // Shown before the refresh it was for (a compositor without real refreshes, such
         // as a nested one, shows it at its present time): keep to the intended refreshes,
         // or each frame would come half a refresh early.
-        let late = h.intended.is_some_and(|want| at as f64 > want as f64 + period * 0.6);
-        if crate::gpu::trace_frames() && h.intended.is_some_and(|want| (at as f64) < want as f64 - period * 0.6) {
+        let late = h
+            .intended
+            .is_some_and(|want| at as f64 > want as f64 + period * 0.6);
+        if crate::gpu::trace_frames()
+            && h.intended
+                .is_some_and(|want| (at as f64) < want as f64 - period * 0.6)
+        {
             eprintln!("omasim: a timed frame was shown a refresh early");
         }
         let at = match h.intended {
@@ -906,11 +954,17 @@ impl App {
                 None => 5,
             };
             if crate::gpu::trace_frames() {
-                eprintln!("omasim: a timed frame came a refresh late; frame callbacks for {} s", wait);
+                eprintln!(
+                    "omasim: a timed frame came a refresh late; frame callbacks for {} s",
+                    wait
+                );
             }
             h.untimed = Some((now + Duration::from_secs(wait), wait));
             h.timed_since = None;
-        } else if h.timed_since.is_some_and(|t| now - t > Duration::from_secs(60)) {
+        } else if h
+            .timed_since
+            .is_some_and(|t| now - t > Duration::from_secs(60))
+        {
             h.untimed = None;
         }
         let h = &self.heads[i];
@@ -919,7 +973,11 @@ impl App {
         // one wake-up rather than two: 0.4 W less on a quiet desktop than drawing at once.
         // The next frame untimed (the first after frame callbacks, or the first of them
         // after a late one): a quarter of a refresh in, as before.
-        let lead = if h.intended.is_some() && !late { h.every as f64 - 1.4 } else { 0.25 };
+        let lead = if h.intended.is_some() && !late {
+            h.every as f64 - 1.4
+        } else {
+            0.25
+        };
         let target = at as f64 + period * lead.max(0.25);
         // A compositor on another clock, or a stall: never longer than a frame's worth.
         let wait = (target - monotonic_ns() as f64).clamp(0.0, period * h.every as f64);
@@ -999,9 +1057,8 @@ impl App {
             0.0
         };
         h.camera.rotate(Camera::orbit_rate(orbit) * dt);
-        let distance = h.camera.pos.iter().map(|v| v * v).sum::<f64>().sqrt();
         if let Some(r) = h.renderer.as_mut() {
-            r.set_jitter(opts.jitter, distance);
+            r.set_jitter(opts.jitter, opts.framing());
             // Density and the particle share (performance mode's) are live too: the
             // renderer draws that many, growing its room when it needs more.
             let n = r.export.count_for(opts.density, share);
@@ -1029,7 +1086,10 @@ impl App {
         let timed = h.driver().is_some_and(|d| d.swap.timing_domain.is_some());
         let now = Instant::now();
         let held = h.untimed.is_some_and(|(until, _)| now < until);
-        let presentation = self.presentation.clone().filter(|_| h.every > 1 && !fading && timed && !held);
+        let presentation = self
+            .presentation
+            .clone()
+            .filter(|_| h.every > 1 && !fading && timed && !held);
         if presentation.is_none() {
             // Frame callbacks don't say when frames were shown: back to timed frames, the
             // first is untimed, or it would be measured against a refresh long past.
@@ -1056,6 +1116,23 @@ impl App {
         let Some(mut r) = h.renderer.take() else {
             return;
         };
+        // The window colours follow what's on screen: each window's border what's behind
+        // it, and the bar's accent the formation, every few seconds. The picture is read
+        // with this frame and handed over after a later one, so nothing waits for it.
+        let (mut asked, mut no_probe) = (None, (false, false));
+        if !r.probe_busy() {
+            let ask = (
+                self.state.want_probe(),
+                self.state.want_behind(&self.heads[i].name),
+            );
+            if ask.0 || ask.1 {
+                if r.probe_next() {
+                    asked = Some(ask);
+                } else {
+                    no_probe = ask;
+                }
+            }
+        }
         // This monitor's surfaces first (the scene is its size, and the first output also
         // writes the trails frame), then, mirroring, every other monitor's.
         // Windows on screen, looked up again after a Hyprland event or every tick.
@@ -1133,7 +1210,14 @@ impl App {
         let drawn = r.frame(&mut outs, &p, not_before, || {
             if let Some(s) = &surface {
                 if let Some(pr) = &presentation {
-                    pr.feedback(s, qh, Shown { output, surface: s.clone() });
+                    pr.feedback(
+                        s,
+                        qh,
+                        Shown {
+                            output,
+                            surface: s.clone(),
+                        },
+                    );
                     requested = true;
                 } else if every_refresh {
                     s.frame(qh, FrameCallbackData(s.clone()));
@@ -1141,11 +1225,21 @@ impl App {
                 }
             }
         });
+        let px = r.take_probe();
         self.heads[i].renderer = Some(r);
-        // Every few seconds, the window colours follow what's on screen.
-        if drawn && self.state.want_probe() {
-            let px = self.heads[i].renderer.as_mut().and_then(|r| r.probe());
-            self.state.probed(px);
+        if let Some(ask) = asked {
+            self.heads[i].probe_for = ask;
+        }
+        let (palette, behind) = match px {
+            Some(_) => std::mem::take(&mut self.heads[i].probe_for),
+            None => no_probe,
+        };
+        if palette {
+            self.state.probed(px.as_ref().map(|(p, _, _)| p.clone()));
+        }
+        if behind {
+            let name = self.heads[i].name.clone();
+            self.state.behind(&name, px);
         }
         let h = &mut self.heads[i];
         h.cb_pending |= requested;
@@ -1516,7 +1610,13 @@ impl smithay_client_toolkit::dispatch2::Dispatch2<WpPresentationFeedback, App> f
     ) {
         use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::Event;
         match event {
-            Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, refresh, .. } => {
+            Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                refresh,
+                ..
+            } => {
                 let secs = ((tv_sec_hi as u64) << 32) | tv_sec_lo as u64;
                 let at = secs * 1_000_000_000 + tv_nsec as u64;
                 app.presented(qh, &self.output, &self.surface, Some((at, refresh as u64)));
@@ -1526,7 +1626,6 @@ impl smithay_client_toolkit::dispatch2::Dispatch2<WpPresentationFeedback, App> f
         }
     }
 }
-
 
 /// CLOCK_MONOTONIC in nanoseconds (the presentation clock).
 fn monotonic_ns() -> u64 {

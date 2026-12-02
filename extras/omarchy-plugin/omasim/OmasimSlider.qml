@@ -28,12 +28,44 @@ Item {
   }
   // Drawn in the accent colour: the setting performance mode is using right now.
   property bool highlighted: false
+  // A − button left of the slider and a + right of it, each moving it one step (held,
+  // they repeat).
+  property bool stepButtons: false
+  // The value the buttons last set, until the setting comes back with it, so quick
+  // clicks add up instead of each starting from the value before.
+  property real stepped: NaN
+  function stepBy(n) {
+    var from = isNaN(row.stepped) ? row.value : row.stepped
+    var v = Math.round((from + n * row.step) / row.step) * row.step
+    v = Math.max(row.minimum, Math.min(row.maximum, v))
+    row.stepped = v
+    steppedTimer.restart()
+    row.released(v)
+  }
+  Timer { id: steppedTimer; interval: 1500; onTriggered: row.stepped = NaN }
+  // Which of the panel's groups the row is in ("camera" for the Move and Camera rows),
+  // for the Reset and Randomize buttons.
+  property string group: ""
+  // Sets it to a random place on its slider, on its own steps.
+  function randomize() {
+    var n = Math.round((row.maximum - row.minimum) / row.step)
+    var v = row.minimum + Math.floor(Math.random() * (n + 1)) * row.step
+    row.stepped = v
+    steppedTimer.restart()
+    row.released(v)
+  }
+  function setTo(v) {
+    row.stepped = v
+    steppedTimer.restart()
+    row.released(v)
+  }
   signal moved(real value)
   signal released(real value)
 
   readonly property color fg: row.bar ? row.bar.foreground : Commons.Color.foreground
   readonly property color tint: row.highlighted ? Commons.Color.accent : row.fg
-  readonly property string shown: row.format(slider.dragging ? slider.liveValue : row.value)
+  readonly property real current: isNaN(row.stepped) ? row.value : row.stepped
+  readonly property string shown: row.format(slider.dragging ? slider.liveValue : row.current)
 
   // Every row's label takes the same width, so the sliders line up.
   property real labelWidth: Math.round(width * 0.36)
@@ -113,19 +145,72 @@ Item {
       }
     }
 
+  component StepButton: Rectangle {
+    id: stepButton
+    property string glyph: ""
+    property int direction: 1
+    visible: row.stepButtons
+    width: row.stepButtons ? Style.space(18) : 0
+    height: width
+    radius: Math.min(4, Style.cornerRadius)
+    anchors.verticalCenter: parent.verticalCenter
+    color: stepArea.pressed ? Qt.rgba(row.fg.r, row.fg.g, row.fg.b, 0.18)
+      : stepArea.containsMouse ? Qt.rgba(row.fg.r, row.fg.g, row.fg.b, 0.08) : "transparent"
+    border.width: 1
+    border.color: Qt.rgba(row.fg.r, row.fg.g, row.fg.b, stepArea.containsMouse ? 0.4 : 0.2)
+    Text {
+      anchors.centerIn: parent
+      text: stepButton.glyph
+      color: row.tint
+      font.family: row.bar ? row.bar.fontFamily : Style.font.family
+      font.pixelSize: Style.font.caption
+      font.bold: true
+    }
+    MouseArea {
+      id: stepArea
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onPressed: { if (valueField.activeFocus) valueField.focus = false; row.stepBy(stepButton.direction); repeatTimer.interval = 400; repeatTimer.start() }
+      onReleased: repeatTimer.stop()
+      onCanceled: repeatTimer.stop()
+    }
+    Timer {
+      id: repeatTimer
+      repeat: true
+      onTriggered: { interval = 70; row.stepBy(stepButton.direction) }
+    }
+  }
+
+  StepButton {
+    id: minusButton
+    glyph: "−"
+    direction: -1
+    anchors.left: header.right
+    anchors.leftMargin: Style.space(8)
+  }
+
+  StepButton {
+    id: plusButton
+    glyph: "+"
+    direction: 1
+    anchors.right: valueBox.left
+    anchors.rightMargin: Style.space(6)
+  }
+
   PanelSlider {
     id: slider
     bar: row.bar
-    anchors.left: header.right
-    anchors.leftMargin: Style.space(8)
-    anchors.right: valueBox.left
+    anchors.left: row.stepButtons ? minusButton.right : header.right
+    anchors.leftMargin: row.stepButtons ? Style.space(6) : Style.space(8)
+    anchors.right: row.stepButtons ? plusButton.left : valueBox.left
     anchors.rightMargin: Style.space(6)
     anchors.verticalCenter: parent.verticalCenter
     minimum: row.minimum
     maximum: row.maximum
     step: row.step
-    value: Math.max(row.minimum, Math.min(row.maximum, row.value))
-    onMoved: function(v) { if (valueField.activeFocus) valueField.focus = false; row.moved(v) }
+    value: Math.max(row.minimum, Math.min(row.maximum, row.current))
+    onMoved: function(v) { if (valueField.activeFocus) valueField.focus = false; row.stepped = NaN; row.moved(v) }
     onReleased: function(v) { row.released(v) }
   }
 }

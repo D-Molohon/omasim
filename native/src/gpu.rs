@@ -79,6 +79,8 @@ const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
 /// Surfaces one frame can be drawn to: a wallpaper and a screensaver overlay per monitor,
 /// for up to four mirrored monitors.
 pub const MAX_OUTPUTS: usize = 8;
+/// The probe's own uniform and frame set, after the outputs'.
+const PROBE_UNIFORM: usize = MAX_OUTPUTS;
 
 /// What the caller controls per frame.
 pub struct FrameParams {
@@ -163,7 +165,11 @@ pub const GROW_RES: f64 = 1.0;
 /// from its particle count and sizes its dots to touch, so they're never enlarged further:
 /// that would blur the picture into blobs.
 pub fn particle_grow_for(export: &Export, sparseness: f64, scale: f64) -> f32 {
-    if export.frames.is_some() { 1.0 } else { particle_grow(sparseness, scale) }
+    if export.frames.is_some() {
+        1.0
+    } else {
+        particle_grow(sparseness, scale)
+    }
 }
 
 /// The physics rate for a display: about 60 steps a second. On a display
@@ -234,10 +240,27 @@ type Stage = vk::PipelineStageFlags2;
 type CacheKey = (u32, usize, usize, Vec<u64>);
 type Access = vk::AccessFlags2;
 
+/// The picture the window colours are read from: the frame as it's shown (scene, bloom,
+/// trails, background, vignette, brightness and dimming: the final pass itself), at about
+/// 320 pixels wide, without the shading behind windows.
 struct Probe {
     scene_id: u64,
-    images: Vec<Image>,
+    image: Image,
     buf: Buffer,
+    /// The final pass into the probe and the copy out, recorded once per source (the
+    /// scene, or either trails frame) and submitted again for every read.
+    cmds: [Option<vk::CommandBuffer>; 3],
+    stage: ProbeStage,
+}
+
+/// A read rides on a frame: asked for, submitted after that frame's commands (covered by
+/// its fence), done once the next frame has waited for that fence. Nothing waits for it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProbeStage {
+    Idle,
+    Asked,
+    InFlight,
+    Ready,
 }
 
 struct Targets {
@@ -299,6 +322,8 @@ pub struct Renderer {
     formation_set: vk::DescriptorSet,
     physics_sets: [vk::DescriptorSet; 2],
     frame_sets: Vec<vk::DescriptorSet>,
+    /// The first output's uniform last written: the probe's, less shading, is made from it.
+    last_uniform: Option<FrameUniform>,
     scene_sets: [vk::DescriptorSet; 2],
     blur_u_sets: Vec<vk::DescriptorSet>,
     sampler: vk::Sampler,
@@ -530,11 +555,19 @@ fn particle_buffers(gpu: &Rc<Gpu>, count: usize) -> Result<Vec<Buffer>, String> 
         rng as f32 / 4294967296.0
     };
     let start: Vec<[f32; 4]> = (0..count)
-        .map(|_| [(rand() - 0.5) * 100.0, (rand() - 0.5) * 100.0, (rand() - 0.5) * 100.0, 1.0])
+        .map(|_| {
+            [
+                (rand() - 0.5) * 100.0,
+                (rand() - 0.5) * 100.0,
+                (rand() - 0.5) * 100.0,
+                1.0,
+            ]
+        })
         .collect();
     let zeros = vec![[0.0f32; 4]; count];
     let green = wgsl::hex_to_linear(0x00ff88);
-    let colors0: Vec<[f32; 4]> = vec![[green[0] as f32, green[1] as f32, green[2] as f32, 1.0]; count];
+    let colors0: Vec<[f32; 4]> =
+        vec![[green[0] as f32, green[1] as f32, green[2] as f32, 1.0]; count];
     // Copied from when the buffers grow (see `grow`), and read back by tests.
     let sb = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
     [&start, &colors0, &start, &start, &zeros, &zeros]
@@ -549,7 +582,8 @@ impl Renderer {
         let d = &g.device;
         let count = export.count as usize;
         let ub = vk::BufferUsageFlags::UNIFORM_BUFFER;
-        let uniforms = (0..MAX_OUTPUTS)
+        // One per output, and one for the probe (PROBE_UNIFORM).
+        let uniforms = (0..=MAX_OUTPUTS)
             .map(|_| Buffer::mapped(&gpu, std::mem::size_of::<FrameUniform>() as u64, ub))
             .collect::<Result<Vec<_>, _>>()?;
         let blur_u = (0..2 * NMIPS)
@@ -679,7 +713,7 @@ impl Renderer {
         };
         let formation_set = alloc(static_pool, &[formation_l])?[0];
         let ps = alloc(static_pool, &[physics_l, physics_l])?;
-        let frame_sets = alloc(static_pool, &[frame_l; MAX_OUTPUTS])?;
+        let frame_sets = alloc(static_pool, &[frame_l; MAX_OUTPUTS + 1])?;
         let ss = alloc(static_pool, &[scene_l, scene_l])?;
         let blur_u_sets = alloc(static_pool, &[blur_l; 2 * NMIPS])?;
 
@@ -710,7 +744,7 @@ impl Renderer {
                 buf(ss[st], 2, s, colors_b),
             ]);
         }
-        for k in 0..MAX_OUTPUTS {
+        for k in 0..=MAX_OUTPUTS {
             writes.push(buf(frame_sets[k], 0, u, &uniforms[k]));
         }
         for i in 0..2 * NMIPS {
@@ -797,6 +831,7 @@ impl Renderer {
             formation_set,
             physics_sets: [ps[0], ps[1]],
             frame_sets,
+            last_uniform: None,
             scene_sets: [ss[0], ss[1]],
             blur_u_sets,
             sampler,
@@ -845,14 +880,19 @@ impl Renderer {
     fn read_outputs(&self) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
         self.wait();
         let read = |b: &Buffer| -> Vec<[f32; 4]> {
-            let out = Buffer::mapped(&self.gpu, b.size, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+            let out =
+                Buffer::mapped(&self.gpu, b.size, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
             self.gpu
                 .one_time(|cmd| unsafe {
                     self.gpu.device.cmd_copy_buffer(
                         cmd,
                         b.buf,
                         out.buf,
-                        &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: b.size }],
+                        &[vk::BufferCopy {
+                            src_offset: 0,
+                            dst_offset: 0,
+                            size: b.size,
+                        }],
                     )
                 })
                 .unwrap();
@@ -870,7 +910,16 @@ impl Renderer {
             let out = Buffer::mapped(&r.gpu, b.size, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
             r.gpu
                 .one_time(|cmd| unsafe {
-                    r.gpu.device.cmd_copy_buffer(cmd, b.buf, out.buf, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: b.size }]);
+                    r.gpu.device.cmd_copy_buffer(
+                        cmd,
+                        b.buf,
+                        out.buf,
+                        &[vk::BufferCopy {
+                            src_offset: 0,
+                            dst_offset: 0,
+                            size: b.size,
+                        }],
+                    );
                 })
                 .unwrap();
             bytemuck::cast_slice::<u8, [f32; 4]>(out.read()).to_vec()
@@ -954,18 +1003,35 @@ impl Renderer {
     fn reallocate(&mut self, n: u32) -> Result<(), String> {
         let bytes = n as u64 * 16;
         if bytes > self.gpu.max_storage {
-            return Err(format!("{} particles need more memory than the GPU gives one buffer", n));
+            return Err(format!(
+                "{} particles need more memory than the GPU gives one buffer",
+                n
+            ));
         }
         let fresh = particle_buffers(&self.gpu, n as usize)?;
         self.wait();
         let old = self.capacity.min(n) as u64 * 16;
         self.gpu.one_time(|cmd| unsafe {
             for (a, b) in self._storage.iter().zip(&fresh) {
-                self.gpu.device.cmd_copy_buffer(cmd, a.buf, b.buf, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: old }]);
+                self.gpu.device.cmd_copy_buffer(
+                    cmd,
+                    a.buf,
+                    b.buf,
+                    &[vk::BufferCopy {
+                        src_offset: 0,
+                        dst_offset: 0,
+                        size: old,
+                    }],
+                );
             }
         })?;
         let s = vk::DescriptorType::STORAGE_BUFFER;
-        let (t, c, p, v) = (&fresh[0], &fresh[1], [&fresh[2], &fresh[3]], [&fresh[4], &fresh[5]]);
+        let (t, c, p, v) = (
+            &fresh[0],
+            &fresh[1],
+            [&fresh[2], &fresh[3]],
+            [&fresh[4], &fresh[5]],
+        );
         let mut writes = vec![
             (self.formation_set, 1, t),
             (self.formation_set, 2, c),
@@ -974,14 +1040,27 @@ impl Renderer {
         ];
         for st in 0..2 {
             let (ps, ss) = (self.physics_sets[st], self.scene_sets[st]);
-            writes.extend([(ps, 1, t), (ps, 2, p[st]), (ps, 3, v[st]), (ps, 4, p[1 - st]), (ps, 5, v[1 - st])]);
+            writes.extend([
+                (ps, 1, t),
+                (ps, 2, p[st]),
+                (ps, 3, v[st]),
+                (ps, 4, p[1 - st]),
+                (ps, 5, v[1 - st]),
+            ]);
             writes.extend([(ss, 0, p[st]), (ss, 1, t), (ss, 2, c)]);
         }
-        let infos: Vec<[vk::DescriptorBufferInfo; 1]> = writes.iter().map(|w| [w.2.info()]).collect();
+        let infos: Vec<[vk::DescriptorBufferInfo; 1]> =
+            writes.iter().map(|w| [w.2.info()]).collect();
         let vw: Vec<_> = writes
             .iter()
             .zip(&infos)
-            .map(|(w, info)| vk::WriteDescriptorSet::default().dst_set(w.0).dst_binding(w.1).descriptor_type(s).buffer_info(info))
+            .map(|(w, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(w.0)
+                    .dst_binding(w.1)
+                    .descriptor_type(s)
+                    .buffer_info(info)
+            })
             .collect();
         self.invalidate();
         unsafe { self.gpu.device.update_descriptor_sets(&vw, &[]) };
@@ -1047,7 +1126,11 @@ impl Renderer {
             .collect::<Result<Vec<_>, _>>()?;
         // The trails frames only for a formation with trails (one in eight of Omasim's):
         // two full-screen targets are 18 MB of shared memory at 1920x1200.
-        let hsize = if self.export.trails.is_some() { (w, h) } else { (1, 1) };
+        let hsize = if self.export.trails.is_some() {
+            (w, h)
+        } else {
+            (1, 1)
+        };
         let history = [tex(hsize)?, tex(hsize)?];
         // Unused slots get a 1x1 placeholder that no pass ever renders into.
         let placeholder = tex((1, 1))?;
@@ -1380,9 +1463,15 @@ impl Renderer {
         let sd = self.gpu.swapchain_d.as_ref().expect("swapchain support");
         // Not shown before this time (CLOCK_MONOTONIC ns): the refresh the frame is for.
         // Only when every swapchain here takes present times.
-        let domains: Option<Vec<_>> = ready.iter().map(|&(k, _, _)| outs[k].0.timing_domain).collect();
+        let domains: Option<Vec<_>> = ready
+            .iter()
+            .map(|&(k, _, _)| outs[k].0.timing_domain)
+            .collect();
         let times: Vec<_> = match (not_before, &domains) {
-            (Some(t), Some(d)) => d.iter().map(|d| crate::vk::present_timing::TimingInfo::at(d.time(t), d.id)).collect(),
+            (Some(t), Some(d)) => d
+                .iter()
+                .map(|d| crate::vk::present_timing::TimingInfo::at(d.time(t), d.id))
+                .collect(),
             _ => vec![],
         };
         let timing = crate::vk::present_timing::TimingsInfo::new(&times);
@@ -1513,6 +1602,9 @@ impl Renderer {
         for (k, (o, opacity)) in outs.iter().enumerate() {
             let u = self.uniform(p, h, *opacity, cover(scene, o.extent), o);
             self.uniforms[k].write(0, bytemuck::bytes_of(&u));
+            if k == 0 {
+                self.last_uniform = Some(u);
+            }
         }
         let trails = self.export.trails.is_some();
         let key: CacheKey = (
@@ -1569,17 +1661,39 @@ impl Renderer {
                 })
                 .collect();
             let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
-            d.reset_fences(&[self.fence])
-                .map_err(vkerr("vkResetFences"))?;
-            d.queue_submit2(
-                gpu.queue,
-                &[vk::SubmitInfo2::default()
+            // A probe asked for rides after the frame, in its own batch so presenting
+            // doesn't wait for it, under the same fence. One already sent is done: the
+            // frame waited for that fence before coming here.
+            let mut probe_cbs = vec![];
+            if let Some(pr) = self.probe.as_mut()
+                && pr.stage == ProbeStage::InFlight
+            {
+                pr.stage = ProbeStage::Ready;
+            }
+            if self
+                .probe
+                .as_ref()
+                .is_some_and(|pr| pr.stage == ProbeStage::Asked)
+                && let Some(c) = self.probe_cmd()
+            {
+                if let Some(pr) = self.probe.as_mut() {
+                    pr.stage = ProbeStage::InFlight;
+                }
+                probe_cbs.push(vk::CommandBufferSubmitInfo::default().command_buffer(c));
+            }
+            let mut batches = vec![
+                vk::SubmitInfo2::default()
                     .wait_semaphore_infos(&wait_infos)
                     .command_buffer_infos(&cbs)
-                    .signal_semaphore_infos(&signal_infos)],
-                self.fence,
-            )
-            .map_err(vkerr("vkQueueSubmit2"))?;
+                    .signal_semaphore_infos(&signal_infos),
+            ];
+            if !probe_cbs.is_empty() {
+                batches.push(vk::SubmitInfo2::default().command_buffer_infos(&probe_cbs));
+            }
+            d.reset_fences(&[self.fence])
+                .map_err(vkerr("vkResetFences"))?;
+            d.queue_submit2(gpu.queue, &batches, self.fence)
+                .map_err(vkerr("vkQueueSubmit2"))?;
         }
         let t_sub = std::time::Instant::now();
         PROF.with(|p| {
@@ -1630,13 +1744,20 @@ impl Renderer {
         self.square = square;
     }
 
-    /// Jitter, 0 (none) to 10, for a camera `distance` away: as strong on
-    /// screen whatever the formation's size. At 2 a particle jumps up to 0.0176 x the
+    /// Jitter, 0 (none) to 10, for a camera `distance` away (the formation's framing,
+    /// before any zoom): as strong on screen whatever the formation's size. At 2 a particle jumps up to 0.0176 x the
     /// distance (3 dots of a picture at 100%), 17 times a second; at 10 five times as far,
     /// 20 times a second (more and the springs couldn't follow).
     pub fn set_jitter(&mut self, jitter: f64, distance: f64) {
-        let j = if jitter.is_finite() { jitter.clamp(0.0, 10.0) } else { 0.0 };
-        self.jitter = ((j * JITTER_REACH * distance) as f32, (2.0 + j * 7.5).min(20.0) as f32);
+        let j = if jitter.is_finite() {
+            jitter.clamp(0.0, 10.0)
+        } else {
+            0.0
+        };
+        self.jitter = (
+            (j * JITTER_REACH * distance) as f32,
+            (2.0 + j * 7.5).min(20.0) as f32,
+        );
     }
 
     pub fn set_thinning(&mut self, stride: u32, grow: f32) {
@@ -2033,143 +2154,167 @@ impl Renderer {
     /// same density the palette sampler uses. (Averaging down instead blends neighbouring
     /// particles into hues that aren't on screen.) Called every few seconds after a frame,
     /// it costs well under a millisecond of GPU time and leaves the frames themselves
-    /// untouched. RGBA8 in sRGB; None if the GPU can't blit the HDR format.
-    pub fn probe(&mut self) -> Option<Vec<u8>> {
-        let gpu = self.gpu.clone();
-        let need = vk::FormatFeatureFlags::BLIT_SRC;
-        let props = unsafe {
-            gpu.instance
-                .get_physical_device_format_properties(gpu.pdev, gpu.hdr)
-        };
-        if !props.optimal_tiling_features.contains(need) {
+    /// untouched. RGBA8 in sRGB with its width and height; None if the GPU can't blit the
+    /// HDR format.
+    pub fn probe(&mut self) -> Option<(Vec<u8>, u32, u32)> {
+        if !self.ensure_probe() {
             return None;
         }
-        let (scene_id, extent) = self
-            .targets
-            .as_ref()
-            .map(|t| (t.scene.id, t.scene.extent))?;
-        if self.probe.as_ref().map(|p| p.scene_id) != Some(scene_id) {
-            self.probe = None;
-            let lw = extent.0.min(320);
-            let lh = ((extent.1 as u64 * lw as u64 / extent.0.max(1) as u64) as u32).max(1);
-            let usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-            // The blit also converts to 8 bits, so nothing has to decode half floats.
-            let images = vec![
-                Image::new(
-                    &gpu,
-                    (lw, lh),
-                    vk::Format::R8G8B8A8_UNORM,
-                    usage,
-                    vk::ImageAspectFlags::COLOR,
-                )
-                .ok()?,
-            ];
-            let buf = Buffer::mapped(
-                &gpu,
-                (lw * lh * 4) as u64,
-                vk::BufferUsageFlags::TRANSFER_DST,
+        self.wait();
+        let cmd = self.probe_cmd()?;
+        let d = &self.gpu.device;
+        let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+        unsafe {
+            d.reset_fences(&[self.fence]).ok()?;
+            d.queue_submit2(
+                self.gpu.queue,
+                &[vk::SubmitInfo2::default().command_buffer_infos(&cbs)],
+                self.fence,
             )
             .ok()?;
-            self.probe = Some(Probe {
-                scene_id,
-                images,
-                buf,
-            });
         }
         self.wait();
-        let t = self.targets.as_ref()?;
-        let p = self.probe.as_ref()?;
-        let d = &gpu.device;
-        let color = vk::ImageAspectFlags::COLOR;
-        let layers = vk::ImageSubresourceLayers {
-            aspect_mask: color,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
-        let corner = |(w, h): (u32, u32)| {
-            [
-                vk::Offset3D { x: 0, y: 0, z: 0 },
-                vk::Offset3D {
-                    x: w as i32,
-                    y: h as i32,
-                    z: 1,
-                },
-            ]
-        };
-        let sampled = (
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            Stage::FRAGMENT_SHADER,
-            Access::SHADER_SAMPLED_READ,
-        );
-        let src = (
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            Stage::BLIT | Stage::COPY,
-            Access::TRANSFER_READ,
-        );
-        let dst = (
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            Stage::BLIT,
-            Access::TRANSFER_WRITE,
-        );
-        let undefined = (vk::ImageLayout::UNDEFINED, Stage::NONE, Access::NONE);
-        gpu.one_time(|cmd| unsafe {
-            let images = |b: &[vk::ImageMemoryBarrier2]| {
-                d.cmd_pipeline_barrier2(
-                    cmd,
-                    &vk::DependencyInfo::default().image_memory_barriers(b),
-                )
-            };
-            // The frame left the scene ready to sample; the next frame starts it afresh.
-            let mut b = vec![barrier(t.scene.image, color, sampled, src)];
-            b.extend(
-                p.images
-                    .iter()
-                    .map(|i| barrier(i.image, color, undefined, dst)),
-            );
-            images(&b);
-            let mut from = (t.scene.image, t.scene.extent);
-            for img in &p.images {
-                let blit = vk::ImageBlit::default()
-                    .src_subresource(layers)
-                    .src_offsets(corner(from.1))
-                    .dst_subresource(layers)
-                    .dst_offsets(corner(img.extent));
-                d.cmd_blit_image(
-                    cmd,
-                    from.0,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    img.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[blit],
-                    vk::Filter::NEAREST,
-                );
-                images(&[barrier(img.image, color, dst, src)]);
-                from = (img.image, img.extent);
+        let p = self.probe.as_mut()?;
+        p.stage = ProbeStage::Idle;
+        Some(read_probe(p))
+    }
+
+    /// Asks for a probe with the next frame (see `ProbeStage`); `take_probe` hands it
+    /// over a frame or so later. False if the GPU can't make one.
+    pub fn probe_next(&mut self) -> bool {
+        if !self.ensure_probe() {
+            return false;
+        }
+        if let Some(p) = self.probe.as_mut()
+            && p.stage == ProbeStage::Idle
+        {
+            p.stage = ProbeStage::Asked;
+        }
+        true
+    }
+
+    /// A probe is asked for or on its way.
+    pub fn probe_busy(&self) -> bool {
+        self.probe
+            .as_ref()
+            .is_some_and(|p| p.stage != ProbeStage::Idle)
+    }
+
+    /// The picture from a probe asked for with an earlier frame, once that frame is done.
+    /// Never waits.
+    pub fn take_probe(&mut self) -> Option<(Vec<u8>, u32, u32)> {
+        let done = match self.probe.as_ref()?.stage {
+            ProbeStage::Ready => true,
+            ProbeStage::InFlight => {
+                unsafe { self.gpu.device.get_fence_status(self.fence) }.unwrap_or(false)
             }
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(layers)
-                .image_extent(vk::Extent3D {
-                    width: from.1.0,
-                    height: from.1.1,
-                    depth: 1,
-                });
-            d.cmd_copy_image_to_buffer(
-                cmd,
-                from.0,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                p.buf.buf,
-                &[region],
-            );
-        })
-        .ok()?;
-        let px = p.buf.read();
-        let level = srgb_levels();
-        Some(
-            px.chunks(4)
-                .flat_map(|c| [level[c[0] as usize], level[c[1] as usize], level[c[2] as usize], 255])
-                .collect(),
-        )
+            _ => false,
+        };
+        if !done {
+            return None;
+        }
+        let p = self.probe.as_mut()?;
+        p.stage = ProbeStage::Idle;
+        Some(read_probe(p))
+    }
+
+    /// The probe's image and buffer, made once per scene image. False before there's a
+    /// scene, or if they can't be made.
+    fn ensure_probe(&mut self) -> bool {
+        let Some((scene_id, extent)) = self.targets.as_ref().map(|t| (t.scene.id, t.scene.extent))
+        else {
+            return false;
+        };
+        if self.probe.as_ref().map(|p| p.scene_id) == Some(scene_id) {
+            return true;
+        }
+        self.drop_probe();
+        let lw = extent.0.min(320);
+        let lh = ((extent.1 as u64 * lw as u64 / extent.0.max(1) as u64) as u32).max(1);
+        let Ok(image) = Image::new(
+            &self.gpu,
+            (lw, lh),
+            OUT_FORMAT,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageAspectFlags::COLOR,
+        ) else {
+            return false;
+        };
+        let Ok(buf) = Buffer::mapped(
+            &self.gpu,
+            (lw * lh * 4) as u64,
+            vk::BufferUsageFlags::TRANSFER_DST,
+        ) else {
+            return false;
+        };
+        self.probe = Some(Probe {
+            scene_id,
+            image,
+            buf,
+            cmds: [None; 3],
+            stage: ProbeStage::Idle,
+        });
+        true
+    }
+
+    /// The probe's commands for this frame's source (recorded the first time), with its
+    /// uniform written: the first output's, whole scene, no shading, fully opaque.
+    fn probe_cmd(&mut self) -> Option<vk::CommandBuffer> {
+        let mut u = self.last_uniform?;
+        u.crop_x = 1.0;
+        u.crop_y = 1.0;
+        u.shade = 0.0;
+        u.shade_count = 0;
+        u.opacity = 1.0;
+        self.uniforms[PROBE_UNIFORM].write(0, bytemuck::bytes_of(&u));
+        // With trails, the trails frame this frame wrote (`history` has moved on to it).
+        let trails = self.export.trails.is_some();
+        let variant = if trails { 1 + self.history } else { 0 };
+        if let Some(c) = self.probe.as_ref()?.cmds[variant] {
+            return Some(c);
+        }
+        let t = self.targets.as_ref()?;
+        let (pipe, set) = if trails {
+            (self.finish_history, t.final_sets[self.history])
+        } else {
+            (self.final_plain, t.final_sets[0])
+        };
+        let sets = [self.frame_sets[PROBE_UNIFORM], set, self.blur_u_sets[0]];
+        let gpu = self.gpu.clone();
+        let d = &gpu.device;
+        let cmd = unsafe {
+            d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(gpu.pool)
+                    .command_buffer_count(1),
+            )
+        }
+        .ok()?[0];
+        let p = self.probe.as_ref()?;
+        let ok = unsafe {
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+                .is_ok()
+                && {
+                    record_probe(d, cmd, p, pipe, self.post_pl, &sets);
+                    d.end_command_buffer(cmd).is_ok()
+                }
+        };
+        if !ok {
+            unsafe { d.free_command_buffers(gpu.pool, &[cmd]) };
+            return None;
+        }
+        self.probe.as_mut()?.cmds[variant] = Some(cmd);
+        Some(cmd)
+    }
+
+    fn drop_probe(&mut self) {
+        if let Some(p) = self.probe.take() {
+            self.wait();
+            let cmds: Vec<_> = p.cmds.iter().flatten().copied().collect();
+            if !cmds.is_empty() {
+                unsafe { self.gpu.device.free_command_buffers(self.gpu.pool, &cmds) };
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -2181,12 +2326,118 @@ impl Renderer {
     }
 }
 
-/// Linear light to sRGB for each 8-bit level, worked out once: the probe converts every
-/// pixel of its picture (some 200,000 values every few seconds), and a table of the 256
-/// answers gives the same bytes as calling powf for each.
-fn srgb_levels() -> &'static [u8; 256] {
-    static LEVELS: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
-    LEVELS.get_or_init(|| std::array::from_fn(|v| ((v as f64 / 255.0).powf(1.0 / 2.2) * 255.0).round() as u8))
+/// The probe's commands: the final pass, drawn at the probe's size from what its frame
+/// left ready to sample, then copied out. Nothing the frame uses is written, so the next
+/// frame (which waits for this one's fence before it's sent) finds everything as it left it.
+fn record_probe(
+    d: &ash::Device,
+    cmd: vk::CommandBuffer,
+    p: &Probe,
+    pipe: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    sets: &[vk::DescriptorSet],
+) {
+    let color = vk::ImageAspectFlags::COLOR;
+    let (w, h) = p.image.extent;
+    let attach = (
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        Stage::COLOR_ATTACHMENT_OUTPUT,
+        Access::COLOR_ATTACHMENT_WRITE,
+    );
+    let undefined = (
+        vk::ImageLayout::UNDEFINED,
+        Stage::COLOR_ATTACHMENT_OUTPUT,
+        Access::NONE,
+    );
+    let src = (
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        Stage::COPY,
+        Access::TRANSFER_READ,
+    );
+    let area = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent: vk::Extent2D {
+            width: w,
+            height: h,
+        },
+    };
+    let images = |b: &[vk::ImageMemoryBarrier2]| unsafe {
+        d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(b))
+    };
+    images(&[barrier(p.image.image, color, undefined, attach)]);
+    let att = [vk::RenderingAttachmentInfo::default()
+        .image_view(p.image.view)
+        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .store_op(vk::AttachmentStoreOp::STORE)];
+    unsafe {
+        d.cmd_begin_rendering(
+            cmd,
+            &vk::RenderingInfo::default()
+                .render_area(area)
+                .layer_count(1)
+                .color_attachments(&att),
+        );
+        // Flipped, as the frame's own passes are.
+        d.cmd_set_viewport(
+            cmd,
+            0,
+            &[vk::Viewport {
+                x: 0.0,
+                y: h as f32,
+                width: w as f32,
+                height: -(h as f32),
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }],
+        );
+        d.cmd_set_scissor(cmd, 0, &[area]);
+        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+        d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, sets, &[]);
+        d.cmd_draw(cmd, 3, 1, 0, 0);
+        d.cmd_end_rendering(cmd);
+    }
+    images(&[barrier(p.image.image, color, attach, src)]);
+    let region = vk::BufferImageCopy::default()
+        .image_subresource(vk::ImageSubresourceLayers {
+            aspect_mask: color,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+        .image_extent(vk::Extent3D {
+            width: w,
+            height: h,
+            depth: 1,
+        });
+    unsafe {
+        d.cmd_copy_image_to_buffer(
+            cmd,
+            p.image.image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            p.buf.buf,
+            &[region],
+        );
+    }
+}
+
+/// A finished probe's picture: RGBA8, exactly the bytes the screen shows (the output
+/// format is BGRA, unencoded: the final pass writes display values), with its size.
+fn read_probe(p: &Probe) -> (Vec<u8>, u32, u32) {
+    let (w, h) = p.image.extent;
+    let px = p.buf.read();
+    let mut out = vec![255u8; px.len() / 4 * 4];
+    for (o, i) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(px.as_chunks::<4>().0)
+    {
+        o[0] = i[2];
+        o[1] = i[1];
+        o[2] = i[0];
+    }
+    (out, w, h)
 }
 
 /// An image layout transition with its synchronisation.
@@ -2210,8 +2461,8 @@ fn barrier(
 impl Drop for Renderer {
     fn drop(&mut self) {
         self.wait();
+        self.drop_probe();
         self.targets = None;
-        self.probe = None;
         let d = &self.gpu.device;
         unsafe {
             if let Some(q) = self.queries {
@@ -2256,13 +2507,66 @@ impl Drop for Renderer {
 mod tests {
     use super::*;
 
+    /// The probe is the picture on screen (here at half its size): as bright as the frame,
+    /// following the brightness setting, and with trails when they're on.
     #[test]
-    fn srgb_table_matches_the_formula() {
-        let l = srgb_levels();
-        for v in 0..=255u8 {
-            assert_eq!(l[v as usize], ((v as f64 / 255.0).powf(1.0 / 2.2) * 255.0).round() as u8);
-        }
-        assert_eq!((l[0], l[255]), (0, 255));
+    fn probe_shows_what_the_screen_shows() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        let code = "// @count 4000\nconst a = i / count * 6.2831853 + time;\ntarget.set(Math.cos(a) * 30, Math.sin(a) * 30, 0);\ncolor.setRGB(1, 0.5, 0.2);\n";
+        let plain = crate::export::load(code, &Default::default()).unwrap();
+        let trails =
+            crate::export::load(&format!("// @trails 0.9\n{}", code), &Default::default()).unwrap();
+        let (w, h) = (640, 400);
+        let mut r = Renderer::new(gpu, plain, w, h).unwrap();
+        r.settle();
+        let cam = crate::camera::Camera::new(100.0, 0.0, w as f64 / h as f64);
+        // Mean brightest channel, 0 to 255.
+        let mean = |px: &[u8]| {
+            px.chunks(4)
+                .map(|c| c[0].max(c[1]).max(c[2]) as f64)
+                .sum::<f64>()
+                / (px.len() / 4) as f64
+        };
+        let mut time = 0.0;
+        let mut frames = |r: &mut Renderer, gain: f32| {
+            let mut shot = vec![];
+            for _ in 0..20 {
+                time += 1.0 / 30.0;
+                let p = FrameParams {
+                    time,
+                    dt: 1.0 / 30.0,
+                    step_hz: 60.0,
+                    view_proj: cam.view_proj(),
+                    gain,
+                    k: 0.0,
+                };
+                shot = r.snapshot(&p).unwrap();
+            }
+            let (px, pw, ph) = r.probe().unwrap();
+            assert_eq!((pw, ph), (320, 200));
+            (mean(&shot), mean(&px))
+        };
+        let (screen, probe) = frames(&mut r, 1.0);
+        assert!(screen > 1.0, "something drawn: {screen}");
+        assert!(
+            (probe - screen).abs() < screen * 0.15,
+            "probe {probe} vs screen {screen}"
+        );
+        let (_, dim) = frames(&mut r, 0.5);
+        assert!(
+            (dim - probe * 0.5).abs() < probe * 0.15,
+            "half the brightness, half as bright: {dim} vs {probe}"
+        );
+        assert!(r.set_export(trails));
+        let (screen_t, probe_t) = frames(&mut r, 1.0);
+        assert!(
+            probe_t > probe * 1.3,
+            "trails show in the probe: {probe_t} vs {probe}"
+        );
+        assert!(
+            (probe_t - screen_t).abs() < screen_t * 0.15,
+            "probe {probe_t} vs screen {screen_t}"
+        );
     }
 
     #[test]
@@ -2342,8 +2646,18 @@ mod tests {
     /// yellow, black. Shows for 100 ms then 300 ms.
     fn two_frames(indexed: bool) -> crate::sheet::Sheet {
         use crate::sheet::{Pixels, Sheet};
-        let f0 = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0]];
-        let f1 = [[255, 255, 255, 255], [128, 128, 128, 255], [255, 255, 0, 255], [0, 0, 0, 255]];
+        let f0 = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [0, 0, 0, 0],
+        ];
+        let f1 = [
+            [255, 255, 255, 255],
+            [128, 128, 128, 255],
+            [255, 255, 0, 255],
+            [0, 0, 0, 255],
+        ];
         let pixels = if indexed {
             let pal = |f: &[[u8; 4]; 4]| {
                 let mut p = [0u8; 1024];
@@ -2361,7 +2675,12 @@ mod tests {
         } else {
             Pixels::Rgba(f0.iter().chain(f1.iter()).flatten().copied().collect())
         };
-        Sheet { w: 2, h: 2, delays: vec![100, 300], pixels }
+        Sheet {
+            w: 2,
+            h: 2,
+            delays: vec![100, 300],
+            pixels,
+        }
     }
 
     #[test]
@@ -2370,17 +2689,39 @@ mod tests {
         // Dots 0-3 show the frame due now; dots 4-7 always frame 1; alpha sets the size.
         let text = "// @count 8\n// @frames test.frames.png\nconst k = i % 4;\nconst f = i < 4 ? frame() : 1;\nconst c = pixel(k % 2, Math.floor(k / 2), f);\ntarget.set(i, 0, 0);\ncolor.setRGB(c[0], c[1], c[2]);\nsize(c[3]);\n";
         let lin = |v: u8| v as f32 / 255.0;
-        let f0 = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0]];
-        let f1 = [[255, 255, 255, 255], [128, 128, 128, 255], [255, 255, 0, 255], [0, 0, 0, 255]];
+        let f0 = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [0, 0, 0, 0],
+        ];
+        let f1 = [
+            [255, 255, 255, 255],
+            [128, 128, 128, 255],
+            [255, 255, 0, 255],
+            [0, 0, 0, 255],
+        ];
         let check = |r: &Renderer, now: &[[u8; 4]; 4], what: &str| {
             let (colors, targets) = r.read_outputs();
             for i in 0..8 {
                 let want = if i < 4 { now[i] } else { f1[i - 4] };
                 let got = colors[i];
                 for c in 0..3 {
-                    assert!((got[c] - lin(want[c])).abs() < 2e-3, "{}: dot {} {:?} want {:?}", what, i, got, want);
+                    assert!(
+                        (got[c] - lin(want[c])).abs() < 2e-3,
+                        "{}: dot {} {:?} want {:?}",
+                        what,
+                        i,
+                        got,
+                        want
+                    );
                 }
-                assert!((targets[i][3] - want[3] as f32 / 255.0).abs() < 2e-3, "{}: dot {} alpha", what, i);
+                assert!(
+                    (targets[i][3] - want[3] as f32 / 255.0).abs() < 2e-3,
+                    "{}: dot {} alpha",
+                    what,
+                    i
+                );
             }
         };
         for indexed in [false, true] {
@@ -2390,18 +2731,43 @@ mod tests {
             let mut r = Renderer::new(gpu.clone(), ex, 64, 64).unwrap();
             let cam = crate::camera::Camera::new(100.0, 0.0, 1.0);
             let img = r.offscreen(64, 64).unwrap();
-            for (t, now) in [(0.05, &f0), (0.2, &f1), (0.399, &f1), (0.45, &f0), (40.1, &f1)] {
-                let p = FrameParams { time: t, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+            for (t, now) in [
+                (0.05, &f0),
+                (0.2, &f1),
+                (0.399, &f1),
+                (0.45, &f0),
+                (40.1, &f1),
+            ] {
+                let p = FrameParams {
+                    time: t,
+                    dt: 1.0 / 30.0,
+                    step_hz: 60.0,
+                    view_proj: cam.view_proj(),
+                    gain: 1.0,
+                    k: 0.0,
+                };
                 r.frame_offscreen(&img, &p).unwrap();
                 check(&r, now, &format!("indexed {} at {} s", indexed, t));
             }
             // Switching to the same formation without its frames file: every dot clear.
             let bare = crate::export::load(text, &Default::default()).unwrap();
             assert!(r.set_export(bare));
-            let p = FrameParams { time: 0.05, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+            let p = FrameParams {
+                time: 0.05,
+                dt: 1.0 / 30.0,
+                step_hz: 60.0,
+                view_proj: cam.view_proj(),
+                gain: 1.0,
+                k: 0.0,
+            };
             r.frame_offscreen(&img, &p).unwrap();
             let (colors, targets) = r.read_outputs();
-            assert!(colors.iter().take(8).all(|c| c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0));
+            assert!(
+                colors
+                    .iter()
+                    .take(8)
+                    .all(|c| c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0)
+            );
             assert!(targets.iter().take(8).all(|t| t[3] == 0.0));
             // And back to frames: the new sheet is bound.
             let mut again = crate::export::load(text, &Default::default()).unwrap();
@@ -2421,15 +2787,29 @@ mod tests {
         let mut ex = crate::export::load(text, &Default::default()).unwrap();
         // Room for 100%: 200% grows it.
         ex.count = ex.at_resolution(100.0);
-        assert_eq!((ex.count, ex.count_at(200.0), ex.count_at(50.0)), (400, 1600, 100));
+        assert_eq!(
+            (ex.count, ex.count_at(200.0), ex.count_at(50.0)),
+            (400, 1600, 100)
+        );
         let mut r = Renderer::new(gpu, ex, 64, 64).unwrap();
         let img = r.offscreen(64, 64).unwrap();
         let cam = crate::camera::Camera::new(100.0, 0.0, 1.0);
         let used = |r: &mut Renderer, res: f64, time: f32| {
             r.set_active(r.export.count_at(res));
-            let p = FrameParams { time, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+            let p = FrameParams {
+                time,
+                dt: 1.0 / 30.0,
+                step_hz: 60.0,
+                view_proj: cam.view_proj(),
+                gain: 1.0,
+                k: 0.0,
+            };
             r.frame_offscreen(&img, &p).unwrap();
-            r.read_outputs().1.iter().filter(|t| (t[2] - time).abs() < 1e-3).count()
+            r.read_outputs()
+                .1
+                .iter()
+                .filter(|t| (t[2] - time).abs() < 1e-3)
+                .count()
         };
         assert_eq!(used(&mut r, 100.0, 1.0), 400);
         assert_eq!(used(&mut r, 50.0, 2.0), 100);
@@ -2462,10 +2842,20 @@ mod tests {
         // The particles' mean speed along x over a frame.
         let mut speed = |r: &mut Renderer| {
             let n = r.active as usize;
-            let x = |r: &Renderer| { let p = r.read_positions(); (0..n).map(|i| p[0][i][0].max(p[1][i][0])).sum::<f32>() / n as f32 };
+            let x = |r: &Renderer| {
+                let p = r.read_positions();
+                (0..n).map(|i| p[0][i][0].max(p[1][i][0])).sum::<f32>() / n as f32
+            };
             let before = x(r);
             t += 1.0 / 30.0;
-            let p = FrameParams { time: t, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+            let p = FrameParams {
+                time: t,
+                dt: 1.0 / 30.0,
+                step_hz: 60.0,
+                view_proj: cam.view_proj(),
+                gain: 1.0,
+                k: 0.0,
+            };
             r.frame_offscreen(&img, &p).unwrap();
             (x(r) - before) * 30.0
         };
@@ -2477,18 +2867,32 @@ mod tests {
         let after: Vec<f32> = (0..10).map(|_| speed(&mut r)).collect();
         eprintln!("settled {:.1}, after {:?}", settled, after);
         // The first frame's mean jumps (the particles in use are different ones).
-        assert!(after[1..].iter().all(|v| (v / settled - 1.0).abs() < 0.05), "settled {:.1}, after {:?}", settled, after);
+        assert!(
+            after[1..].iter().all(|v| (v / settled - 1.0).abs() < 0.05),
+            "settled {:.1}, after {:?}",
+            settled,
+            after
+        );
         // And the rows are spaced for the new count at once (not flying over).
         let targets = r.read_outputs().1;
         let n = r.active as usize;
-        let off = r.read_positions().iter().map(|p| (0..n).map(|i| (p[i][1] - targets[i][1]).abs()).fold(0.0f32, f32::max)).fold(f32::MAX, f32::min);
+        let off = r
+            .read_positions()
+            .iter()
+            .map(|p| {
+                (0..n)
+                    .map(|i| (p[i][1] - targets[i][1]).abs())
+                    .fold(0.0f32, f32::max)
+            })
+            .fold(f32::MAX, f32::min);
         assert!(off < 0.05, "{}", off);
     }
 
     #[test]
     fn conduits_takes_new_paths_for_each_seed() {
         let Ok(gpu) = Gpu::new(None) else { return };
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../formations/conduits.formation.js");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../formations/conduits.formation.js");
         let targets = |seed: f64| {
             let mut ex = crate::export::load_file(&path, &Default::default()).unwrap();
             ex.count = 4000;
@@ -2496,12 +2900,21 @@ mod tests {
             let mut r = Renderer::new(gpu.clone(), ex, 64, 64).unwrap();
             let img = r.offscreen(64, 64).unwrap();
             let cam = crate::camera::Camera::new(76.0, 38.0, 1.0);
-            let p = FrameParams { time: 30.0, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+            let p = FrameParams {
+                time: 30.0,
+                dt: 1.0 / 30.0,
+                step_hz: 60.0,
+                view_proj: cam.view_proj(),
+                gain: 1.0,
+                k: 0.0,
+            };
             r.frame_offscreen(&img, &p).unwrap();
             let (colors, targets) = r.read_outputs();
             // How alike the pipes' hues are: 1 when all one hue, near 0 for the whole wheel.
             let (mut x, mut y, mut n) = (0.0f32, 0.0f32, 0.0f32);
-            for (c, _) in colors.iter().zip(&targets).filter(|(c, t)| t[3] > 0.0 && c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]) > 0.05) {
+            for (c, _) in colors.iter().zip(&targets).filter(|(c, t)| {
+                t[3] > 0.0 && c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]) > 0.05
+            }) {
                 let a = (3f32.sqrt() * (c[1] - c[2])).atan2(2.0 * c[0] - c[1] - c[2]);
                 (x, y, n) = (x + a.cos(), y + a.sin(), n + 1.0);
             }
@@ -2514,11 +2927,24 @@ mod tests {
         let single = a.iter().filter(|v| **v > 0.97).count();
         let rainbow = a.iter().filter(|v| **v < 0.5).count();
         eprintln!("single {} rainbow {} of 200", single, rainbow);
-        assert!((3..=20).contains(&single) && single + rainbow == 200, "single {} rainbow {}", single, rainbow);
+        assert!(
+            (3..=20).contains(&single) && single + rainbow == 200,
+            "single {} rainbow {}",
+            single,
+            rainbow
+        );
         let (a, a2, b) = (targets(0.1), targets(0.1), targets(0.6));
-        let differ = |x: &Vec<[f32; 4]>, y: &Vec<[f32; 4]>| (0..4000).filter(|&i| (0..3).any(|k| (x[i][k] - y[i][k]).abs() > 1e-3)).count();
+        let differ = |x: &Vec<[f32; 4]>, y: &Vec<[f32; 4]>| {
+            (0..4000)
+                .filter(|&i| (0..3).any(|k| (x[i][k] - y[i][k]).abs() > 1e-3))
+                .count()
+        };
         assert_eq!(differ(&a, &a2), 0, "the same seed draws the same pipes");
-        assert!(differ(&a, &b) > 3000, "another seed, other pipes: {}", differ(&a, &b));
+        assert!(
+            differ(&a, &b) > 3000,
+            "another seed, other pipes: {}",
+            differ(&a, &b)
+        );
     }
 
     #[test]
@@ -2529,12 +2955,20 @@ mod tests {
         {
             let mut e = png::Encoder::new(&mut png, 400, 300);
             e.set_color(png::ColorType::Rgba);
-            e.write_header().unwrap().write_image_data(&vec![200u8; 400 * 300 * 4]).unwrap();
+            e.write_header()
+                .unwrap()
+                .write_image_data(&vec![200u8; 400 * 300 * 4])
+                .unwrap();
         }
         let prep = crate::image::prepare(&png, "x", &crate::image::Options::default()).unwrap();
         let sheet = std::sync::Arc::new(crate::sheet::read(&prep.frames).unwrap());
         // The mean distance each dot's target moves, for a resolution and jitter.
-        let shake_in = |text: &str, sheet: Option<std::sync::Arc<crate::sheet::Sheet>>, res: f64, jitter: f64, distance: f64| -> (f64, f64) {
+        let shake_in = |text: &str,
+                        sheet: Option<std::sync::Arc<crate::sheet::Sheet>>,
+                        res: f64,
+                        jitter: f64,
+                        distance: f64|
+         -> (f64, f64) {
             let targets = |j: f64| {
                 let mut ex = crate::export::load(text, &Default::default()).unwrap();
                 ex.count = ex.at_resolution(res);
@@ -2544,32 +2978,71 @@ mod tests {
                 r.set_jitter(j, distance);
                 let img = r.offscreen(64, 64).unwrap();
                 let cam = crate::camera::Camera::new(100.0, 0.0, 1.0);
-                let p = FrameParams { time: 3.0, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+                let p = FrameParams {
+                    time: 3.0,
+                    dt: 1.0 / 30.0,
+                    step_hz: 60.0,
+                    view_proj: cam.view_proj(),
+                    gain: 1.0,
+                    k: 0.0,
+                };
                 r.frame_offscreen(&img, &p).unwrap();
                 (r.read_outputs().1, n)
             };
             let ((still, n), (shaken, _)) = (targets(0.0), targets(jitter));
             let drawn: Vec<usize> = (0..n as usize).filter(|&i| still[i][3] > 0.0).collect();
-            let d: f64 = drawn.iter().map(|&i| (0..3).map(|k| ((shaken[i][k] - still[i][k]) as f64).powi(2)).sum::<f64>().sqrt()).sum::<f64>() / drawn.len() as f64;
+            let d: f64 = drawn
+                .iter()
+                .map(|&i| {
+                    (0..3)
+                        .map(|k| ((shaken[i][k] - still[i][k]) as f64).powi(2))
+                        .sum::<f64>()
+                        .sqrt()
+                })
+                .sum::<f64>()
+                / drawn.len() as f64;
             (d, still[drawn[0]][3] as f64)
         };
-        let shake = |res: f64, jitter: f64| shake_in(&prep.formation, Some(sheet.clone()), res, jitter, 50.0);
+        let shake = |res: f64, jitter: f64| {
+            shake_in(&prep.formation, Some(sheet.clone()), res, jitter, 50.0)
+        };
         let spacing = (64.0f64 / 326.0).min(36.0 / 245.0);
         let unit = spacing * 2.0; // a dot at 100%
         let (low, low_dot) = shake(25.0, 10.0);
         let (usual, _) = shake(100.0, 10.0);
         let (high, high_dot) = shake(200.0, 10.0);
         let (two, _) = shake(100.0, 2.0);
-        eprintln!("jitter 10: {:.3} at 25%, {:.3} at 100%, {:.3} at 200%; 2 at 100%: {:.3}; a dot is {:.3}", low, usual, high, two, unit);
+        eprintln!(
+            "jitter 10: {:.3} at 25%, {:.3} at 100%, {:.3} at 200%; 2 at 100%: {:.3}; a dot is {:.3}",
+            low, usual, high, two, unit
+        );
         // Each axis moves up to reach, so a dot moves about 0.96 x reach on average.
         let reach = |j: f64| j * 1.5 * unit;
         for (got, j) in [(low, 10.0), (usual, 10.0), (high, 10.0), (two, 2.0)] {
-            assert!((got / (0.96 * reach(j)) - 1.0).abs() < 0.12, "{} vs {}", got, 0.96 * reach(j));
+            assert!(
+                (got / (0.96 * reach(j)) - 1.0).abs() < 0.12,
+                "{} vs {}",
+                got,
+                0.96 * reach(j)
+            );
         }
-        assert!(low_dot > high_dot * 6.0, "25% draws much bigger dots than 200%");
+        assert!(
+            low_dot > high_dot * 6.0,
+            "25% draws much bigger dots than 200%"
+        );
         // Any formation shakes the same on screen: twice as far from twice the distance.
-        let (far, _) = shake_in("// @name B\n// @count 500\ntarget.set(i % 20, Math.floor(i / 20), 0);\n", None, 100.0, 10.0, 100.0);
-        assert!((far / (2.0 * 0.96 * reach(10.0)) - 1.0).abs() < 0.12, "{}", far);
+        let (far, _) = shake_in(
+            "// @name B\n// @count 500\ntarget.set(i % 20, Math.floor(i / 20), 0);\n",
+            None,
+            100.0,
+            10.0,
+            100.0,
+        );
+        assert!(
+            (far / (2.0 * 0.96 * reach(10.0)) - 1.0).abs() < 0.12,
+            "{}",
+            far
+        );
     }
 
     #[test]
@@ -2584,8 +3057,24 @@ mod tests {
                 px.extend([(x * 30) as u8, (y * 60) as u8, 200, 255]);
             }
         }
-        let sheet = std::sync::Arc::new(Sheet { w: pw, h: ph, delays: vec![0], pixels: Pixels::Rgba(px) });
-        let text = crate::image::template("T", "t.frames.png", pw, ph, crate::picture::Kind::Png, 1, &crate::image::Options { layers: 1, ..Default::default() });
+        let sheet = std::sync::Arc::new(Sheet {
+            w: pw,
+            h: ph,
+            delays: vec![0],
+            pixels: Pixels::Rgba(px),
+        });
+        let text = crate::image::template(
+            "T",
+            "t.frames.png",
+            pw,
+            ph,
+            crate::picture::Kind::Png,
+            1,
+            &crate::image::Options {
+                layers: 1,
+                ..Default::default()
+            },
+        );
         let lin = |v: u32| v as f32 / 255.0;
         let spacing = (64.0f32 / 8.0).min(36.0 / 4.0);
         // All 32 dots, then a quarter (every 2nd pixel each way), then 30 (a 7 x 4 grid,
@@ -2598,10 +3087,20 @@ mod tests {
             let cam = crate::camera::Camera::new(100.0, 0.0, 1.0);
             let img = r.offscreen(64, 64).unwrap();
             // Face-on for the first 6 s of each turn.
-            let p = FrameParams { time: 3.0, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+            let p = FrameParams {
+                time: 3.0,
+                dt: 1.0 / 30.0,
+                step_hz: 60.0,
+                view_proj: cam.view_proj(),
+                gain: 1.0,
+                k: 0.0,
+            };
             r.frame_offscreen(&img, &p).unwrap();
             let (colors, targets) = r.read_outputs();
-            let (sx, sy) = (spacing * pw as f32 / gw as f32, spacing * ph as f32 / gh as f32);
+            let (sx, sy) = (
+                spacing * pw as f32 / gw as f32,
+                spacing * ph as f32 / gh as f32,
+            );
             for i in 0..count {
                 let t = targets[i as usize];
                 if i >= gw * gh {
@@ -2631,12 +3130,25 @@ mod tests {
                 };
                 let c = colors[i as usize];
                 let (wr, wg) = (avgs(x, pw, gw, 30), avgs(y, ph, gh, 60));
-                let ok = wr.iter().any(|v| (c[0] - v).abs() < 2e-3) && wg.iter().any(|v| (c[1] - v).abs() < 2e-3);
+                let ok = wr.iter().any(|v| (c[0] - v).abs() < 2e-3)
+                    && wg.iter().any(|v| (c[1] - v).abs() < 2e-3);
                 assert!(ok, "{}: dot {} {:?} want {:?} {:?}", count, i, c, wr, wg);
                 let want_x = (x as f32 - (gw - 1) as f32 / 2.0) * sx;
                 let want_y = ((gh - 1) as f32 / 2.0 - y as f32) * sy;
-                assert!((t[0] - want_x).abs() < 1e-3 && (t[1] - want_y).abs() < 1e-3, "{}: dot {} at {:?}", count, i, t);
-                assert!((t[3] - sx.max(sy) / 0.3).abs() < 1e-3, "{}: dot {} size {}", count, i, t[3]);
+                assert!(
+                    (t[0] - want_x).abs() < 1e-3 && (t[1] - want_y).abs() < 1e-3,
+                    "{}: dot {} at {:?}",
+                    count,
+                    i,
+                    t
+                );
+                assert!(
+                    (t[3] - sx.max(sy) / 0.3).abs() < 1e-3,
+                    "{}: dot {} size {}",
+                    count,
+                    i,
+                    t[3]
+                );
             }
         }
     }
@@ -2644,12 +3156,24 @@ mod tests {
     #[test]
     fn particle_room_is_given_back_after_a_big_formation() {
         let Ok(gpu) = Gpu::new(None) else { return };
-        let code = |n: u32| format!("// @count {}\ntarget.set(i % 100, Math.floor(i / 100) % 100, 0);\n", n);
+        let code = |n: u32| {
+            format!(
+                "// @count {}\ntarget.set(i % 100, Math.floor(i / 100) % 100, 0);\n",
+                n
+            )
+        };
         let load = |n: u32| crate::export::load(&code(n), &Default::default()).unwrap();
         let mut r = Renderer::new(gpu, load(1000), 64, 64).unwrap();
         let img = r.offscreen(64, 64).unwrap();
         let cam = crate::camera::Camera::new(100.0, 0.0, 1.0);
-        let p = FrameParams { time: 1.0, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+        let p = FrameParams {
+            time: 1.0,
+            dt: 1.0 / 30.0,
+            step_hz: 60.0,
+            view_proj: cam.view_proj(),
+            gain: 1.0,
+            k: 0.0,
+        };
         // Small differences keep the room (no reallocation going between formations).
         assert!(r.set_export(load(1500)));
         r.set_active(1500);
@@ -2677,7 +3201,8 @@ mod tests {
         let Ok(gpu) = Gpu::new(None) else { return };
         let code = "// @count 200\nconst a = i / count * 6.2831853 + time * 4;\ntarget.set(Math.cos(a) * 30, Math.sin(a) * 30, 0);\ncolor.setRGB(1, 1, 1);\n";
         let plain = crate::export::load(code, &Default::default()).unwrap();
-        let trails = crate::export::load(&format!("// @trails 0.9\n{}", code), &Default::default()).unwrap();
+        let trails =
+            crate::export::load(&format!("// @trails 0.9\n{}", code), &Default::default()).unwrap();
         let (w, h) = (320, 200);
         let mut r = Renderer::new(gpu, plain.clone(), w, h).unwrap();
         r.settle();
@@ -2689,21 +3214,40 @@ mod tests {
             let mut out = vec![];
             for _ in 0..30 {
                 time += 1.0 / 30.0;
-                let p = FrameParams { time, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+                let p = FrameParams {
+                    time,
+                    dt: 1.0 / 30.0,
+                    step_hz: 60.0,
+                    view_proj: cam.view_proj(),
+                    gain: 1.0,
+                    k: 0.0,
+                };
                 out = r.snapshot(&p).unwrap();
             }
-            out.chunks(4).filter(|px| px[..3].iter().any(|&c| c > 40)).count()
+            out.chunks(4)
+                .filter(|px| px[..3].iter().any(|&c| c > 40))
+                .count()
         };
         assert_eq!(history(&r), (1, 1), "no trails, no full-size trails frames");
         let without = lit(&mut r);
         assert!(r.set_export(trails));
         assert_eq!(history(&r), (w, h));
         let with = lit(&mut r);
-        assert!(with > without * 3 / 2, "trails drawn after switching to them: {} vs {}", with, without);
+        assert!(
+            with > without * 3 / 2,
+            "trails drawn after switching to them: {} vs {}",
+            with,
+            without
+        );
         assert!(r.set_export(plain));
         assert_eq!(history(&r), (1, 1));
         let again = lit(&mut r);
-        assert!(again < with * 2 / 3, "and gone after switching back: {} vs {}", again, with);
+        assert!(
+            again < with * 2 / 3,
+            "and gone after switching back: {} vs {}",
+            again,
+            with
+        );
         // Resizing keeps to the formation's needs.
         r.resize(160, 100);
         assert_eq!(history(&r), (1, 1));
@@ -2836,4 +3380,3 @@ mod tests {
         assert!((59..=61).contains(&n), "{}", n);
     }
 }
-
