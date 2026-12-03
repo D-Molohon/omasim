@@ -1,6 +1,8 @@
 #!/bin/bash
 # Build the native daemon into native/target/release/omasim. Uses mise's Rust toolchain when
-# there is one (rust-toolchain.toml pins the version), otherwise cargo from PATH.
+# mise has one active, otherwise rustup's (rust-toolchain.toml pins the version), otherwise
+# cargo from PATH. (With mise installed but Rust from rustup, PATH's cargo is mise's shim,
+# which refuses to run, so rustup's is called by its own path.)
 #
 # Supply chain: the crates are exactly what Cargo.lock pins. They're fetched first, each
 # checked against the checksum the lock records, and the build then runs offline
@@ -11,8 +13,16 @@
 #   cargo audit bin /usr/bin/omasim
 set -euo pipefail
 cd "$(dirname "$0")/../native"
+rustup_cargo="${CARGO_HOME:-$HOME/.cargo}/bin/cargo"
 run() {
-  if command -v mise >/dev/null 2>&1; then mise exec -- "$@"; else "$@"; fi
+  if command -v mise >/dev/null 2>&1 && mise which cargo >/dev/null 2>&1; then
+    mise exec -- "$@"
+  elif [[ $1 == cargo && -x $rustup_cargo ]]; then
+    shift
+    "$rustup_cargo" "$@"
+  else
+    "$@"
+  fi
 }
 run cargo fetch --locked
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
