@@ -233,6 +233,9 @@ impl Saver {
 pub struct Cadence {
     pub refresh: f64,
     pub every: u32,
+    /// Refreshes per frame on average (a rate that doesn't divide the refresh alternates
+    /// whole intervals).
+    pub rate: f64,
 }
 
 pub struct State {
@@ -3258,13 +3261,13 @@ impl State {
             "fps": self.config.fps,
             // What the screen gets: the cap (performance mode's, while it's on), snapped to
             // a whole share of the refresh rate.
-            "effective_fps": refresh / every as f64,
+            "effective_fps": refresh / self.cadence.rate.max(1.0),
             "dim_with_brightness": self.config.follow_brightness,
             "backlight": self.backlight.unwrap_or(-1.0),
             "gain": self.gain(),
             "brightness_floor": self.config.brightness_floor,
             "unsaved": self.defaulted || !self.live_global.is_empty() || !self.live_export.is_empty() || !self.live_screen.is_empty(),
-            "cadence": { "refresh": refresh, "every": every, "effectiveFps": refresh / every as f64 },
+            "cadence": { "refresh": refresh, "every": every, "effectiveFps": refresh / self.cadence.rate.max(1.0) },
             "renderer": "native",
             "gpu": self.config.gpu,
             "gpus": self.gpus.iter().map(|g| json!({

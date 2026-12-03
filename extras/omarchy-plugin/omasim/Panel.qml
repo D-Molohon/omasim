@@ -1813,21 +1813,18 @@ Panel {
             onReleased: function(v) { root.send("performance_fps", Math.round(v)) }
           }
 
-          // Only rates that divide the display's refresh give evenly spaced frames, so the
-          // slider steps through those, up to that refresh (a monitor never draws more than
-          // once a refresh): 60 Hz gives 15, 20, 30 and 60; 165 Hz 15 ... 55, 83 and 165.
-          // Independent, it's the targeted monitor's; shared, the slowest one's. Below 15 the
-          // camera's motion visibly strobes, so it stops there; above 240 (a 360 or 480 Hz
-          // display), the most Omasim takes.
+          // The usual frame rates, up to the display's refresh (a monitor never draws more
+          // than once a refresh), and the refresh itself: 15 to 165 on a 165 Hz monitor, 15,
+          // 30 and 60 on a 60 Hz one. Independent, it's the targeted monitor's; shared, the
+          // slowest one's. A rate that doesn't divide the refresh alternates intervals that
+          // average to it (60 on 165 Hz: every 3rd, 3rd, 3rd, 2nd refresh). Below 15 the
+          // camera's motion visibly strobes; above 240 is past what Omasim takes.
           OmasimSlider {
             readonly property int refresh: root.frameRefresh()
             readonly property var rates: {
-              var out = []
-              for (var n = Math.floor(refresh / 15); n >= 1; n--) {
-                var r = Math.round(refresh / n)
-                if (r <= 240 && out.indexOf(r) < 0) out.push(r)
-              }
-              if (!out.length) out.push(Math.min(240, refresh))
+              var top = Math.min(240, refresh)
+              var out = [15, 30, 60, 75, 90, 120, 144, 165, 240].filter(function(r) { return r <= top })
+              if (out.indexOf(top) < 0) out.push(top)
               return out
             }
             function nearest(v) {
@@ -1842,7 +1839,7 @@ Panel {
             minimum: 0; maximum: rates.length - 1; step: 1
             value: nearest(root.screenOpts.fps || 30)
             format: function(v) { return strings.t("%1 FPS").arg(rates[Math.round(v)]) }
-            // A typed rate snaps to the nearest even one (25 becomes 20 or 30).
+            // A typed rate snaps to the nearest step (100 becomes 90 or 120).
             parse: function(t) { var n = root.number(t); return isNaN(n) ? NaN : nearest(n) }
             onMoved: function(v) { root.send("fps", rates[Math.round(v)]) }
             onReleased: function(v) { root.send("fps", rates[Math.round(v)]) }

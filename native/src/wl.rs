@@ -83,6 +83,24 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 
+/// Refreshes per frame for a frame-rate cap: at least one (a monitor never draws more often
+/// than it refreshes), and a whole number when it's within 2% of one, so a rate meant to
+/// divide the refresh (55 on a 164.999 Hz monitor) keeps perfectly even frames.
+fn frame_rate(hz: f64, fps: f64) -> f64 {
+    let r = (hz / fps.max(1.0)).max(1.0);
+    if (r - r.round()).abs() < 0.02 * r { r.round() } else { r }
+}
+
+/// The next frame's interval in whole refreshes for `rate` refreshes a frame, carrying the
+/// remainder in `phase`: 2.75 gives 3, 3, 3, 2, ... (averaging 2.75), 3.0 gives 3 always.
+fn next_interval(rate: f64, phase: &mut f64) -> u32 {
+    *phase += rate;
+    let n = phase.floor().max(1.0);
+    *phase -= n;
+    n as u32
+}
+
+
 struct Surf {
     // Declared first so it's dropped before the Wayland surface it draws to.
     swap: Swapchain,
@@ -140,7 +158,13 @@ struct Head {
     cam_opts: (f64, f64, Option<f64>, f64),
     last: Option<Instant>,
     anim: f64,
+    /// Refreshes until this frame: whole, each frame's own (see `rate`).
     every: u32,
+    /// Refreshes per frame wanted (refresh / fps, at least 1). A rate that doesn't divide
+    /// the refresh (60 fps on 165 Hz: 2.75) alternates whole intervals (3, 3, 3, 2) that
+    /// average to it; `phase` carries the remainder from frame to frame.
+    rate: f64,
+    phase: f64,
     refresh_mhz: i32,
     /// Share of the screen's resolution rendered (performance mode lowers it).
     render_scale: f64,
@@ -668,6 +692,8 @@ impl App {
                     last: None,
                     anim: 0.0,
                     every: 2,
+                    rate: 2.0,
+                    phase: 0.0,
                     refresh_mhz: 60000,
                     render_scale: 1.0,
                     scale: 1,
@@ -812,23 +838,29 @@ impl App {
             let hz = h.refresh_mhz as f64 / 1000.0;
             // Independent screens each draw at their own rate; mirrored ones at the leader's.
             let fps = if leader.is_some() { fps } else { self.state.fps_for(&h.name) };
-            h.every = ((hz / fps).round() as u32).max(1);
+            h.rate = frame_rate(hz, fps);
+            h.every = (h.rate.round() as u32).max(1);
             // The screensaver's fades run smoother than the wallpaper: at least 30 fps
             // fading in (unless performance mode caps it), and the display's own rate for
             // the 0.2 s fade back to work.
             let capped = self.state.performance_lite();
             match self.state.saver {
                 Some(daemon::Saver::In { .. }) if !capped => {
-                    h.every = h.every.min(((hz / 30.0).round() as u32).max(1))
+                    h.rate = h.rate.min(frame_rate(hz, 30.0));
+                    h.every = h.every.min((h.rate.round() as u32).max(1))
                 }
                 Some(daemon::Saver::In { .. }) => {}
-                Some(daemon::Saver::Out { .. }) => h.every = 1,
+                Some(daemon::Saver::Out { .. }) => {
+                    h.rate = 1.0;
+                    h.every = 1
+                }
                 None => {}
             }
             // Fading in from black: a frame on every display refresh, paced by the
             // compositor's frame callbacks (vsync), like the screensaver's fade back. It lasts
             // 1.5 s, so even performance mode can afford it.
             if h.wall.as_ref().is_some_and(|w| w.fade) {
+                h.rate = 1.0;
                 h.every = 1;
             }
             if !active {
@@ -975,6 +1007,7 @@ impl App {
             self.state.cadence = daemon::Cadence {
                 refresh: h.refresh_mhz as f64 / 1000.0,
                 every: h.every,
+                rate: h.rate,
             };
             self.state.anim_ms = h.anim * 1000.0;
         }
@@ -1159,6 +1192,8 @@ impl App {
         else {
             return;
         };
+        // This frame's interval: the whole refreshes that keep the average on `rate`.
+        h.every = next_interval(h.rate, &mut h.phase);
         // Frames are drawn every Nth refresh, so each one advances the simulation by exactly
         // N refresh periods. The wall clock between draws wobbles by several ms (frame
         // callbacks don't land exactly on the refresh), and following it made some frames
@@ -1819,3 +1854,42 @@ fn trim_heap() {
     // SAFETY: glibc's malloc_trim only releases free memory; any pad is valid.
     unsafe { malloc_trim(0) };
 }
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    /// Frames over `secs` seconds at `hz` for an fps cap, and the intervals used.
+    fn run(hz: f64, fps: f64, secs: f64) -> (f64, Vec<u32>) {
+        let rate = frame_rate(hz, fps);
+        let mut phase = 0.0;
+        let (mut refreshes, mut frames, mut seen) = (0u64, 0u64, vec![]);
+        while (refreshes as f64) < hz * secs {
+            let n = next_interval(rate, &mut phase);
+            refreshes += n as u64;
+            frames += 1;
+            if !seen.contains(&n) {
+                seen.push(n);
+            }
+        }
+        seen.sort();
+        (frames as f64 / (refreshes as f64 / hz), seen)
+    }
+
+    #[test]
+    fn any_rate_averages_out_on_any_refresh() {
+        // The panel's steps on a 165 Hz monitor, as measured from 1 minute of frames.
+        for fps in [15.0, 30.0, 60.0, 75.0, 90.0, 120.0, 144.0, 165.0] {
+            let (got, intervals) = run(164.999, fps, 60.0);
+            assert!((got - fps).abs() < 0.2, "{} fps on 165 Hz drew {:.2}", fps, got);
+            assert!(intervals.len() <= 2, "{} fps: intervals {:?}", fps, intervals);
+        }
+        // Rates that divide the refresh stay perfectly even, even off by a hair.
+        assert_eq!(run(164.999, 55.0, 10.0).1, vec![3]);
+        assert_eq!(run(60.0, 30.0, 10.0).1, vec![2]);
+        assert_eq!(run(59.95, 60.0, 10.0).1, vec![1]);
+        // Never more often than the monitor refreshes.
+        assert_eq!(run(60.0, 165.0, 10.0).1, vec![1]);
+    }
+}
+
