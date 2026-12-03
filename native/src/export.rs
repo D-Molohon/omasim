@@ -1206,6 +1206,9 @@ mod tests {
                 // Its pictures are the same with 300 turns as with 4096 (40 pipes, its
                 // most, over eight rounds), and 200 cut some pipes short: enough to spare.
                 assert!(ex.compiled.loop_budget >= 512, "{}: {}", name, ex.compiled.loop_budget);
+            } else if name.starts_with("ocean-grid") {
+                // Its one loop runs 6 turns (the wave trains).
+                assert!(ex.compiled.loop_budget >= 64, "{}: {}", name, ex.compiled.loop_budget);
             } else if name.starts_with("omarchy") {
                 // Its loops run 84 turns in all (71 and 13).
                 assert!(ex.compiled.loop_budget >= 1024, "{}: {}", name, ex.compiled.loop_budget);

@@ -1106,8 +1106,13 @@ impl State {
     /// live, through a named layer rule switched on and off at runtime. Nothing else
     /// shows through: windows, the bar and notifications stay under the lock, and if
     /// Omasim stops, the lock screen is there as before.
+    ///
+    /// Only while the lock plugin's field panel is open, too: it opens as a lock is asked
+    /// for, before the lock takes hold. With no such plugin (Omarchy's own lock, or one
+    /// that failed to load after an update) it never opens, so the wallpaper stays under
+    /// the lock and its own password field shows: the lock never goes fieldless.
     fn sync_lock_screen(&mut self) {
-        let want = self.config.lock_screen && self.active();
+        let want = self.lock_rule_wanted();
         if self.above_lock == Some(want) || cfg!(test) {
             return;
         }
@@ -1116,12 +1121,18 @@ impl State {
         }
     }
 
+    fn lock_rule_wanted(&self) -> bool {
+        self.config.lock_screen && self.active() && self.lock_panel
+    }
+
     /// The lock screen plugin's field panel opened or closed (see `lock_panel`). Opening:
     /// the screen is locking or the lock screen woke, so the wallpaper draws at once (no
     /// window shading, no screensaver). Closing: the displays blanked or the screen
     /// unlocked; owe says which, asked now and every half second for a few seconds.
     pub fn lock_panel_changed(&mut self, open: bool) {
         self.lock_panel = open;
+        // The wallpaper goes over the lock with the field, and back under it with it.
+        self.sync_lock_screen();
         self.owe_fast_until = Some(Instant::now() + Duration::from_secs(4));
         if open {
             self.lock_woke = Some(Instant::now());
@@ -4526,6 +4537,25 @@ mod tests {
         assert_eq!(turned(&o, 120.0), 50.0, "on again changes nothing");
         set(&mut o, 0.0, 130.0);
         assert_eq!(turned(&o, 999.0), 60.0);
+    }
+
+    /// The wallpaper goes over the lock only with the lock plugin's field, so a lock
+    /// without that plugin (or with one that didn't load) keeps its own password field.
+    #[test]
+    fn the_wallpaper_never_hides_the_password_field() {
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        s.config.lock_screen = true;
+        assert!(s.active());
+        assert!(!s.lock_rule_wanted(), "no field panel: Omarchy's lock as it is");
+        s.lock_panel_changed(true);
+        assert!(s.lock_rule_wanted(), "the field is there: the wallpaper goes over the lock");
+        s.lock_panel_changed(false);
+        assert!(!s.lock_rule_wanted(), "and back under it with the field");
+        s.config.lock_screen = false;
+        s.lock_panel_changed(true);
+        assert!(!s.lock_rule_wanted(), "lock_screen off: never");
     }
 
     #[test]

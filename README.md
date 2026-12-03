@@ -212,6 +212,32 @@ these tables wait unused; **Defaults**, saved, clears them. Settings about the m
 rather than a monitor (performance mode and its sliders, low battery, dimming with the
 backlight, window colours, the GPU) are shared either way.
 
+## The lock screen (opt-in)
+
+`omasim lock-screen on` keeps the simulation running on the lock screen, with the
+password field over it, on every monitor. It clones Omarchy's own lock
+(`omarchy plugin clone omarchy.lock`) and applies a small patch to the copy
+(`/usr/share/omasim/omarchy-lock/omasim-lock.patch`): the lock surface still takes the
+keyboard and checks the password, and the patch adds a mirror of its field on a layer
+of its own, which Omasim lifts above the lock along with the wallpaper. Before the
+displays blank the lock waits a minute instead of 5 s, so the wallpaper is there to see,
+and the field shows on a key press or mouse move. `omasim lock-screen off` puts
+Omarchy's own lock back; `status` says what's installed.
+
+It fails safe:
+
+- A patch that doesn't fit your Omarchy's lock, or a patched lock that doesn't load,
+  leaves (or puts back) Omarchy's own lock, with `lock_screen` off.
+- After every Omarchy update and at boot (Omarchy's `post-update` and `post-boot` hooks),
+  `omasim lock-screen check` rebuilds the copy from Omarchy's updated lock, or falls back
+  to Omarchy's own and tells you.
+- Omasim lifts the wallpaper over the lock only once the field's layer has opened, so a
+  lock without it (Omarchy's own, or one broken some other way) always keeps its own
+  password field visible.
+
+A clone of Omarchy's lock you made yourself is left alone: `on` refuses until it's
+removed or disabled.
+
 ## Choosing a GPU
 
 With more than one GPU (a desktop with a graphics card beside the processor's own, a

@@ -27,6 +27,9 @@ package() {
   cd "$startdir/.."
   install -Dm755 native/target/release/omasim "$pkgdir/usr/bin/omasim"
   install -Dm755 extras/omasim-screensaver "$pkgdir/usr/bin/omasim-screensaver"
+  # The live lock screen, opt-in: omasim lock-screen on (a patch for Omarchy's lock).
+  install -Dm755 extras/omasim-lock-screen "$pkgdir/usr/bin/omasim-lock-screen"
+  install -Dm644 extras/omarchy-lock/omasim-lock.patch "$pkgdir/usr/share/omasim/omarchy-lock/omasim-lock.patch"
   install -Dm644 extras/omasim.service "$pkgdir/usr/lib/systemd/user/omasim.service"
   install -Dm644 README.md "$pkgdir/usr/share/doc/omasim/README.md"
   # Omasim's own formations, for `omasim init` and as examples to copy.
