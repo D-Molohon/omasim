@@ -1177,12 +1177,14 @@ impl App {
         if self.state.view(&self.heads[i].name).is_none() {
             return;
         }
-        // The settings of the formation this renderer draws: while the next one's shader
-        // compiles, that's still the last one.
-        let Some(opts) = self.heads[i].renderer.as_ref().map(|r| self.state.options_for(&r.export.stem)) else {
+        // The settings of the formation this renderer draws (while the next one's shader
+        // compiles, that's still the last one), as this monitor has them: its own while
+        // screens are independent.
+        let name = &self.heads[i].name;
+        let Some(opts) = self.heads[i].renderer.as_ref().map(|r| self.state.options_on(name, &r.export.stem)) else {
             return;
         };
-        let gain = self.state.gain() as f32;
+        let gain = self.state.gain_of(&opts) as f32;
         let share = self.state.particle_share();
         let h = &mut self.heads[i];
         let Some(ex) = h

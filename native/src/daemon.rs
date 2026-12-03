@@ -731,8 +731,10 @@ impl State {
     }
 
     /// A formation's settings (by stem), with the unsaved adjustments.
-    pub fn options_for(&self, stem: &str) -> ExportOptions {
-        self.config.for_export(stem)
+    /// A formation's settings as a monitor draws it: with the monitor's own over them while
+    /// screens are independent (the same as `options_for` when mirrored).
+    pub fn options_on(&self, screen: &str, stem: &str) -> ExportOptions {
+        self.config.for_screen(screen, stem)
     }
 
     pub fn current_options(&self) -> ExportOptions {
@@ -1468,7 +1470,13 @@ impl State {
     }
 
     pub fn gain(&self) -> f64 {
-        self.current_options().brightness * self.config.backlight_scale(self.backlight)
+        self.gain_of(&self.current_options())
+    }
+
+    /// Brightness for settings as drawn (a monitor's own, see `options_on`), with the
+    /// backlight's dimming.
+    pub fn gain_of(&self, o: &ExportOptions) -> f64 {
+        o.brightness * self.config.backlight_scale(self.backlight)
     }
 
     fn compute_signature(&self) -> String {
@@ -4335,7 +4343,15 @@ mod tests {
                 "particle_shape" => Some(if s.square_for(m) { 1.0 } else { 0.0 }),
                 "window_opacity" => Some(s.window_shade_for(m)),
                 "fps" => Some(s.fps_for(m)),
-                _ => s.config.for_screen(m, &s.shown_on(m)).pairs().into_iter().find(|(n, _)| n == k).map(|(_, v)| v),
+                // The brightness the renderer draws with, backlight included.
+                "brightness" => Some(s.gain_of(&s.options_on(m, &s.shown_on(m))) / s.config.backlight_scale(s.backlight)),
+                // As the renderer reads them, each frame (wl's draw) and for the camera (view).
+                _ => {
+                    let drawn = s.options_on(m, &s.shown_on(m)).pairs().into_iter().find(|(n, _)| n == k).map(|(_, v)| v);
+                    let camera = s.view(m).map(|(_, _, o)| o.pairs()).and_then(|p| p.into_iter().find(|(n, _)| n == k).map(|(_, v)| v));
+                    assert_eq!(drawn, camera, "{} on {}: frames and camera agree", k, m);
+                    drawn
+                }
             }
         };
         // Each of the panel's per-monitor settings, with a value none has by default.
