@@ -141,7 +141,13 @@ impl ExportOptions {
             "tilt" => self.tilt = Some(v.clamp(-180.0, 180.0)),
             "roll" => self.roll = v.clamp(-180.0, 180.0),
             _ => match key.strip_prefix("const.") {
-                Some(name) if !name.is_empty() => {
+                // A JavaScript name, which is also a bare TOML key: written to omasim.toml
+                // as `const.NAME = …`, a quote or bracket would break the file.
+                Some(name)
+                    if name.len() <= 64
+                        && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+                {
                     self.consts.insert(name.to_string(), v);
                 }
                 _ => return false,
@@ -725,6 +731,15 @@ pub fn number(s: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn const_names_are_javascript_names() {
+        let mut o = ExportOptions::default();
+        assert!(o.set("const.SPEED_2", 1.0));
+        for bad in ["const.", "const.A\"]", "const.a b", "const.9x", "const.a.b", "const.\u{e9}"] {
+            assert!(!o.set(bad, 1.0), "{}", bad);
+        }
+    }
+
 
     #[test]
     fn gpu_setting() {

@@ -7,8 +7,10 @@ url='https://github.com/D-Molohon/omasim'
 license=('MIT')
 # Rust comes from the user's toolchain (mise or rustup) rather than a makedepend, so
 # installing doesn't fight an existing one.
-depends=('vulkan-icd-loader' 'wayland' 'jq' 'owe' 'wl-clipboard')
-optdepends=('ffmpeg: importing videos as formations')
+# ffmpeg converts videos into formations; it's the system's own, so its version is a
+# floor (the oldest tested) rather than an exact pin, which would hold back the rest of
+# the system's upgrades. `omasim version` shows what was built and what is found.
+depends=('vulkan-icd-loader' 'wayland' 'jq' 'owe' 'wl-clipboard' 'ffmpeg>=2:9.0')
 makedepends=()
 # A release Rust build carries no debug info, so a -debug package would be empty.
 options=('!debug')

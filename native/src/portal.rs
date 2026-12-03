@@ -406,7 +406,12 @@ impl R<'_> {
                 }
                 let mut items = vec![];
                 while self.at < end {
+                    // An element that reads nothing (a malformed `a()`) would never end it.
+                    let before = self.at;
                     items.push(self.value(elem, depth + 1)?);
+                    if self.at == before {
+                        return Err("the session bus sent an array of nothing".into());
+                    }
                 }
                 V::A(items)
             }
@@ -476,6 +481,11 @@ fn decode(m: &[u8]) -> Result<Message, String> {
     }
     r.align(8);
     let sig = sig.as_bytes();
+    // D-Bus caps a signature at 255 bytes; a longer one (sent as a string) could nest
+    // deep enough to exhaust the stack in `complete`.
+    if sig.len() > 255 {
+        return Err("the session bus sent a type too long".into());
+    }
     let mut k = 0;
     while k < sig.len() {
         let e = complete(sig, k)?;
@@ -572,5 +582,28 @@ mod tests {
         assert!(complete(b"", 0).is_err());
         let mut r = R { m: &[0u8; 8], at: 0, be: false };
         assert!(r.value(b"s", 0).is_ok() && r.value(b"a{sv}", 0).is_err());
+    }
+
+    /// A message whose header fields are written by `fields`, then `body` 8-aligned.
+    fn hostile(fields: impl FnOnce(&mut W), body: &[u8]) -> Vec<u8> {
+        let mut w = W { buf: vec![b'l', SIGNAL, 0, 1] };
+        w.u32(body.len() as u32);
+        w.u32(1);
+        w.array(8, fields);
+        w.align(8);
+        w.buf.extend(body);
+        w.buf
+    }
+
+    #[test]
+    fn hostile_replies_end_in_an_error() {
+        // An array of empty structs used to loop for ever.
+        let m = hostile(|w| { w.align(8); w.buf.push(8); w.signature("g"); w.signature("a()"); }, &[16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(decode(&m).is_err());
+        // A megabyte-long signature sent as a string used to overflow the stack.
+        for sig in ["(".repeat(1 << 20), "a".repeat(1 << 20) + "y"] {
+            let m = hostile(|w| { w.align(8); w.buf.push(8); w.signature("s"); w.string(&sig); }, &[0; 8]);
+            assert!(decode(&m).is_err());
+        }
     }
 }

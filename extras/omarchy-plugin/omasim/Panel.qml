@@ -298,7 +298,8 @@ Panel {
   readonly property string client: root.status.client || "omasim"
 
   function run(args) {
-    var q = root.runQueue.filter(function(a) { return !(args[0] === "set" && a[0] === "set" && a[1] === args[1]) })
+    // A newer value for the same setting (of the same formation) replaces one still waiting.
+    var q = root.runQueue.filter(function(a) { return !(args[0] === "set" && a[0] === "set" && a[1] === args[1] && a[3] === args[3]) })
     root.runQueue = q.concat([args])
     if (!runProc.running) runNext()
   }
@@ -1804,18 +1805,20 @@ Panel {
           // slider steps through those, for every monitor (one setting drives them all; each
           // draws on every Nth of its own refreshes): 60 Hz gives 15, 20, 30 and 60, and a
           // 100 Hz monitor beside it adds 25, 33, 50 and 100. Below 15 the camera's motion
-          // visibly strobes, so it stops there; it tops out at 120, which every monitor
-          // takes as its own full rate if it can't go that fast (a monitor never draws more
-          // than once a refresh).
+          // visibly strobes, so it stops there. 120 is always there, which a monitor that
+          // can't go that fast takes as its own full rate (a monitor never draws more than
+          // once a refresh).
           OmasimSlider {
             readonly property int topRate: 120
             readonly property var rates: {
+              // 120 always (as fast as most monitors go), and each monitor's own rates up to
+              // 240, the most Omasim takes (a 360 or 480 Hz display stops there).
               var out = [topRate]
               var all = root.refreshRates()
               for (var k = 0; k < all.length; k++)
                 for (var n = Math.floor(all[k] / 15); n >= 1; n--) {
                   var r = Math.round(all[k] / n)
-                  if (r <= topRate && out.indexOf(r) < 0) out.push(r)
+                  if (r <= 240 && out.indexOf(r) < 0) out.push(r)
                 }
               return out.sort(function(a, b) { return a - b })
             }

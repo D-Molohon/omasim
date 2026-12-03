@@ -1,0 +1,52 @@
+# What Omasim's dependencies may be, checked with `cargo deny check` (bin/supply-chain runs
+# it before a release). Every crate comes from crates.io at the exact version Cargo.lock
+# pins, with the checksum it records; this file is what decides whether a new or updated
+# one is let in.
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+all-features = false
+
+[advisories]
+# The RustSec advisory database: any vulnerability, unsound crate or yanked version fails
+# the check, unless listed here with the reason it doesn't reach Omasim.
+version = 2
+yanked = "deny"
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+version = 2
+# Permissive licences only, as THIRD-PARTY.md lists them.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unlicense",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# A crate pulled in twice at different versions is allowed but listed; a wildcard version
+# requirement is not.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+# Nothing that builds or links code from outside Rust behind our back.
+deny = [
+    { name = "openssl-sys" },
+    { name = "openssl" },
+]
+
+[sources]
+# crates.io only: no git dependencies, no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,0 +1,55 @@
+#!/bin/bash
+# The supply-chain checks to run before a release (and any time): every dependency is the
+# one Cargo.lock pins, from crates.io, under a permissive licence, with no known
+# vulnerability, unsound or yanked version, built by the pinned toolchain, reproducibly.
+# Needs cargo-deny and cargo-audit (cargo install --locked cargo-deny cargo-audit cargo-auditable), and the network to
+# fetch the RustSec advisory database. Exits non-zero on the first failure.
+#   bin/supply-chain           the checks
+#   bin/supply-chain --rebuild also builds twice, in two folders, and compares the binaries
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root/native"
+run() {
+  if command -v mise >/dev/null 2>&1; then mise exec -- "$@"; else "$@"; fi
+}
+step() { printf '\n== %s\n' "$*"; }
+for tool in cargo-deny cargo-audit; do
+  command -v "$tool" >/dev/null || { echo "$tool isn't installed (cargo install --locked $tool)" >&2; exit 1; }
+done
+
+step "toolchain: the one rust-toolchain.toml pins"
+want=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$root/native/rust-toolchain.toml")
+have=$(run rustc -V | awk '{print $2}')
+echo "pinned $want, building with $have"
+[[ $have == "$want" ]] || { echo "the toolchain isn't the pinned one" >&2; exit 1; }
+
+step "Cargo.lock: complete, and every crate matches its recorded checksum"
+run cargo fetch --locked
+run cargo metadata --locked --format-version 1 >/dev/null
+
+step "cargo deny: advisories, licences, bans, sources (deny.toml)"
+cargo deny --locked check
+
+step "cargo audit: RustSec advisories, yanked versions (warnings fail too)"
+cargo audit --deny warnings
+# The fuzz targets' own lock: not shipped, so only reported.
+cargo audit --file fuzz/Cargo.lock || echo "(fuzz/Cargo.lock has findings: not shipped, but worth updating)"
+
+if [[ ${1:-} == --rebuild ]]; then
+  step "reproducible: two builds in two folders give the same binary"
+  work=$(mktemp -d "${TMPDIR:-$HOME/.cache}/omasim-repro.XXXXXX")
+  trap 'rm -rf "$work"' EXIT
+  for d in a b/c; do
+    mkdir -p "$work/$d"
+    rsync -a --exclude target --exclude fuzz/target "$root/" "$work/$d/omasim/"
+    "$work/$d/omasim/bin/build" >/dev/null
+  done
+  sha256sum "$work"/a/omasim/native/target/release/omasim "$work"/b/c/omasim/native/target/release/omasim
+  cmp "$work"/a/omasim/native/target/release/omasim "$work"/b/c/omasim/native/target/release/omasim
+  if grep -qa "$HOME" "$work"/a/omasim/native/target/release/omasim; then
+    echo "the binary still holds a path from the build machine" >&2
+    exit 1
+  fi
+fi
+
+printf '\nsupply chain: all checks passed\n'

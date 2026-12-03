@@ -1,0 +1,5 @@
+# The Rust release builds use (bin/build, through rustup or mise). Cargo.toml's
+# rust-version is the oldest that is also tested.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"

@@ -379,6 +379,62 @@ unsafe fn candidates(
     Ok(out)
 }
 
+/// How long one wait for the GPU may take before the formation drawing is taken out of
+/// the rotation, and before the GPU counts as stuck.
+pub const SLOW_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+pub const STUCK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Waits that took over `SLOW_WAIT` (read and cleared by the daemon before each frame).
+pub static SLOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What the daemon does when the GPU is stuck. Work in flight can't be abandoned safely
+/// (its buffers can't be freed while the GPU may still use them), so the daemon records
+/// what it was drawing and ends; the kernel frees the GPU work and the service restarts.
+/// Called with whether the formation being drawn is to blame: yes when the GPU stayed
+/// stuck, or was lost after a slow wait; no when it was lost at once (a reset something
+/// else caused).
+pub static ON_STUCK: std::sync::OnceLock<Box<dyn Fn(bool) + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Waits for a fence, a second at a time: never forever on a GPU that has stopped.
+pub fn wait_fence(d: &ash::Device, fence: vk::Fence) {
+    let start = std::time::Instant::now();
+    loop {
+        match unsafe { d.wait_for_fences(&[fence], true, 1_000_000_000) } {
+            Err(vk::Result::TIMEOUT) if start.elapsed() < STUCK_WAIT => {}
+            // Stuck, or the driver gave up on the GPU (a hang on Intel and AMD ends in a
+            // lost device, which nothing can draw with again).
+            Err(vk::Result::TIMEOUT) | Err(vk::Result::ERROR_DEVICE_LOST) => {
+                if let Some(f) = ON_STUCK.get() {
+                    f(start.elapsed() >= SLOW_WAIT);
+                }
+                if start.elapsed() >= STUCK_WAIT {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    if start.elapsed() >= SLOW_WAIT {
+        SLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Runs `f` (a wait with no time limit of its own, like vkDeviceWaitIdle) with a watchdog:
+/// if it hasn't returned in `STUCK_WAIT`, the GPU counts as stuck (`ON_STUCK`).
+pub fn watched<T>(f: impl FnOnce() -> T) -> T {
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let _ = std::thread::Builder::new().name("omasim-gpu-watch".into()).spawn(move || {
+        if wait.recv_timeout(STUCK_WAIT) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            && let Some(f) = ON_STUCK.get()
+        {
+            f(true);
+        }
+    });
+    let r = f();
+    let _ = done.send(());
+    r
+}
+
 pub struct Gpu {
     _entry: ash::Entry,
     pub instance: ash::Instance,
@@ -612,7 +668,7 @@ impl Gpu {
                 )
                 .map_err(err("vkQueueSubmit"));
             if r.is_ok() {
-                let _ = d.wait_for_fences(&[fence], true, u64::MAX);
+                wait_fence(d, fence);
             }
             d.destroy_fence(fence, None);
             d.free_command_buffers(self.pool, &cbs);
@@ -655,16 +711,16 @@ impl Gpu {
     }
 
     pub fn wait_idle(&self) {
-        unsafe {
+        watched(|| unsafe {
             let _ = self.device.device_wait_idle();
-        }
+        });
     }
 }
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        self.wait_idle();
         unsafe {
-            let _ = self.device.device_wait_idle();
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);

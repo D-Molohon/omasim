@@ -45,14 +45,23 @@ pub fn format(apps: &[App]) -> String {
         .join(", ")
 }
 
+/// The longest program name, and the most programs, listed.
+pub const MAX_NAME: usize = 64;
+pub const MAX_APPS: usize = 64;
+
 /// A name someone typed, or why it can't be one.
 pub fn valid_name(name: &str) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("type the program's name".into());
     }
-    if name.starts_with('!') || name.contains([',', '"', '#', '\n']) {
-        return Err("a program name can't contain , \" # or start with !".into());
+    // It's written into config.toml inside a quoted string: no quote, backslash or
+    // control character can end that string early or break the file.
+    if name.starts_with('!') || name.contains([',', '"', '#', '\\']) || name.chars().any(char::is_control) {
+        return Err("a program name can't contain , \" # \\ or control characters, or start with !".into());
+    }
+    if name.chars().count() > MAX_NAME {
+        return Err(format!("a program name is at most {} characters", MAX_NAME));
     }
     Ok(name.to_string())
 }

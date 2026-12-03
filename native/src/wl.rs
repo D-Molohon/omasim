@@ -227,6 +227,74 @@ const CONTROL_LINE_MAX: usize = 64 << 10;
 /// How long a control client has to send its line before it's dropped.
 const CONTROL_WAIT: Duration = Duration::from_secs(2);
 
+/// Writers still handing over a long reply to a client that reads slowly, and the most
+/// there may be at once.
+/// Replies up to this size are written at once (a Unix socket buffers far more).
+const SMALL_REPLY: usize = 16 << 10;
+static SLOW_WRITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_SLOW_WRITERS: usize = 16;
+/// How long a slow client gets for the rest of its reply.
+const SLOW_WRITE: Duration = Duration::from_secs(5);
+
+/// Sends a reply without ever making the frame loop wait: as much as the socket takes
+/// now, and the rest from a short-lived thread with a deadline (a client that never reads
+/// can't stall the wallpaper). Past `MAX_SLOW_WRITERS` such clients, the rest is dropped.
+fn answer(stream: &std::os::unix::net::UnixStream, mut reply: Vec<u8>) {
+    use std::sync::atomic::Ordering;
+    // A reply this small always fits the socket's buffer and is written at once. A larger
+    // one may need a writer, so it gets one before a byte goes out, or a short "busy"
+    // instead: never the start of a reply cut off.
+    let small = reply.len() <= SMALL_REPLY;
+    let reserved = !small && SLOW_WRITERS.fetch_add(1, Ordering::SeqCst) < MAX_SLOW_WRITERS;
+    if !small && !reserved {
+        SLOW_WRITERS.fetch_sub(1, Ordering::SeqCst);
+        reply = b"{\"error\":\"omasim is busy answering other clients; try again\"}\n".to_vec();
+    }
+    let release = || {
+        if reserved {
+            SLOW_WRITERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    };
+    let mut sent = 0;
+    while sent < reply.len() {
+        match (&*stream).write(&reply[sent..]) {
+            Ok(0) => break,
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
+    if sent == reply.len() || !reserved {
+        release();
+        return;
+    }
+    let Ok(stream) = stream.try_clone() else {
+        release();
+        return;
+    };
+    // A thread that can't be made drops the rest of the reply, never the daemon.
+    let spawned = std::thread::Builder::new().spawn(move || {
+        let end = std::time::Instant::now() + SLOW_WRITE;
+        let _ = stream.set_nonblocking(false);
+        let mut rest = &reply[sent..];
+        while !rest.is_empty() {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() || stream.set_write_timeout(Some(left)).is_err() {
+                break;
+            }
+            match (&stream).write(rest) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => rest = &rest[n..],
+            }
+        }
+        SLOW_WRITERS.fetch_sub(1, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        release();
+    }
+}
+
 /// Reads one command from a control socket client without blocking the frame loop: the
 /// bytes are gathered as they arrive, the command runs once its line is complete, and a
 /// client that sends nothing, or too much, is dropped without ever holding up a frame.
@@ -258,16 +326,16 @@ fn control_client(handle: &LoopHandle<'static, App>, stream: std::os::unix::net:
                     Err(_) => return Ok(PostAction::Remove),
                 }
             }
-            // The whole line (or the client closed its end): run it and answer.
+            // The whole line (or the client closed its end): run it and answer. A line
+            // past the cap is refused whole, never run cut short.
             let end = line.iter().position(|&b| b == b'\n').unwrap_or(line.len());
-            let cmd = String::from_utf8_lossy(&line[..end.min(CONTROL_LINE_MAX)])
-                .trim()
-                .to_string();
+            if end > CONTROL_LINE_MAX {
+                return Ok(PostAction::Remove);
+            }
+            let cmd = String::from_utf8_lossy(&line[..end]).trim().to_string();
             if !cmd.is_empty() {
-                let reply = app.state.command(&cmd);
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-                let _ = (&**stream).write_all((reply + "\n").as_bytes());
+                let reply = app.state.command(&cmd) + "\n";
+                answer(stream, reply.into_bytes());
             }
             Ok(PostAction::Remove)
         },
@@ -294,6 +362,7 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
 
     let gpu_for = daemon::configured_gpu();
     let gpu = Gpu::with_choice(Some(conn.backend().display_ptr() as *mut c_void), &gpu_for)?;
+    crate::daemon::install_stuck_handler();
 
     // The control socket. A second daemon refuses to start rather than steal it.
     // It lives in a folder only this user can enter, and is itself 0600.
@@ -793,13 +862,19 @@ impl App {
                     continue;
                 };
                 let h = &mut self.heads[i];
-                if h.loaded_gen != generation {
+                // The new formation's shader compiles on another thread while the last one
+                // keeps drawing; this runs again each frame until it's done. The particles
+                // stay where they are and fly into the new formation.
+                let switch = (h.loaded_gen != generation)
+                    .then(|| h.renderer.as_mut().map(|r| r.switch_export(generation, &ex)))
+                    .flatten();
+                let compiling = matches!(switch, Some(crate::gpu::Switch::Compiling));
+                if h.loaded_gen != generation && !compiling {
                     let same =
                         !ex.stem.is_empty() && h.loaded_name.as_deref() == Some(ex.stem.as_str());
                     h.loaded_name = Some(ex.stem.clone());
-                    if let Some(r) = h.renderer.as_mut() {
-                        // The particles stay where they are and fly into the new formation.
-                        if !r.set_export(ex) {
+                    if let Some(crate::gpu::Switch::Done(ok)) = switch {
+                        if !ok {
                             h.renderer = None;
                         }
                         // The old formation's frames are gone: give their memory back.
@@ -825,16 +900,19 @@ impl App {
                     h.renderer = r;
                 }
                 let h = &mut self.heads[i];
-                if (opts.distance, opts.height, opts.tilt, opts.zoom) != h.cam_opts {
-                    if h.cam_opts.0.is_nan() {
-                        h.camera = Camera::new(opts.distance, opts.height, h.camera.aspect);
+                // The camera moves with the formation, not before it's drawn.
+                if !compiling {
+                    if (opts.distance, opts.height, opts.tilt, opts.zoom) != h.cam_opts {
+                        if h.cam_opts.0.is_nan() {
+                            h.camera = Camera::new(opts.distance, opts.height, h.camera.aspect);
+                        }
+                        let (d, ht) = opts.zoomed();
+                        h.camera.set_view(d, ht, opts.tilt);
+                        h.cam_opts = (opts.distance, opts.height, opts.tilt, opts.zoom);
                     }
-                    let (d, ht) = opts.zoomed();
-                    h.camera.set_view(d, ht, opts.tilt);
-                    h.cam_opts = (opts.distance, opts.height, opts.tilt, opts.zoom);
+                    (h.camera.shift, h.camera.eye) = (opts.shift, opts.eye);
+                    h.camera.roll = opts.roll.to_radians();
                 }
-                (h.camera.shift, h.camera.eye) = (opts.shift, opts.eye);
-                h.camera.roll = opts.roll.to_radians();
             }
             let h = &mut self.heads[i];
             if saver && h.over.is_none() {
@@ -1045,6 +1123,10 @@ impl App {
         if self.follower(i) {
             return;
         }
+        // A formation finished compiling: switch to it before this frame.
+        if self.heads[i].renderer.as_ref().is_some_and(|r| r.compiled()) {
+            self.sync(qh);
+        }
         let now = Instant::now();
         // Screensaver opacity, and ending it once faded out.
         let mut saver_alpha = None;
@@ -1057,7 +1139,12 @@ impl App {
                 saver_alpha = Some(a);
             }
         }
-        let Some(opts) = self.state.view(&self.heads[i].name).map(|v| v.2) else {
+        if self.state.view(&self.heads[i].name).is_none() {
+            return;
+        }
+        // The settings of the formation this renderer draws: while the next one's shader
+        // compiles, that's still the last one.
+        let Some(opts) = self.heads[i].renderer.as_ref().map(|r| self.state.options_for(&r.export.stem)) else {
             return;
         };
         let gain = self.state.gain() as f32;
@@ -1248,6 +1335,12 @@ impl App {
         let mut requested = false;
         // Without feedback, a callback rides on the frame only when drawing on every
         // refresh; otherwise `schedule` asks for one just before the next frame's refresh.
+        // Slow waits are counted against the formation this screen draws (not the
+        // rotation's, nor waits from elsewhere: a renderer dropped, an upload).
+        self.state.drawing(&r.export.stem);
+        let stem = r.export.stem.clone();
+        crate::vk::SLOW.store(0, std::sync::atomic::Ordering::Relaxed);
+        let started = Instant::now();
         let drawn = r.frame(&mut outs, &p, not_before, || {
             if let Some(s) = &surface {
                 if let Some(pr) = &presentation {
@@ -1266,8 +1359,21 @@ impl App {
                 }
             }
         });
+        // A frame that held the loop over `SLOW_WAIT`, wherever it waited (the fence, or a
+        // driver that finishes the work in present, as software Vulkan does), counts as a
+        // slow one (see `State::gpu_waits`).
+        // Once a frame: a slow fence wait inside it has counted already.
+        let mut slow = crate::vk::SLOW.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if slow == 0 && started.elapsed() >= crate::vk::SLOW_WAIT {
+            slow = 1;
+        }
         let px = r.take_probe();
         self.heads[i].renderer = Some(r);
+        // A formation too heavy for this GPU (frames over 2 s) is taken out of the rotation.
+        if self.state.gpu_waits(&stem, slow) {
+            self.sync(qh);
+            return;
+        }
         if let Some(ask) = asked {
             self.heads[i].probe_for = ask;
         }

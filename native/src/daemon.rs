@@ -10,11 +10,175 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+/// The formation file being drawn, for the record made if the GPU gets stuck on it.
+static DRAWING: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// Formations the GPU got stuck on, one mark a line, in the private runtime folder (gone
+/// at the next login, when the GPU starts afresh anyway).
+const STUCK_FILE: &str = "omasim-stuck";
+const STUCK_FILE_MAX: u64 = 64 << 10;
+/// Waits over `vk::SLOW_WAIT` before a formation is taken out of the rotation: one could
+/// be the machine busy elsewhere, two in one formation's run is the formation.
+const SLOW_WAITS: u32 = 2;
+/// ...and the second has to come within this long of the first (two resumes a day apart
+/// aren't a heavy formation).
+const SLOW_WINDOW: Duration = Duration::from_secs(30);
+/// How long a plain status may be handed out again rather than built afresh.
+const STATUS_REUSE: Duration = Duration::from_millis(250);
+/// The most formation files a theme's live/ folder has looked at (each is checked and
+/// listed in every status); files past it, by name, are listed as left out.
+pub const MAX_FORMATION_FILES: usize = 500;
+
+/// A formation file's name and what's in it: changing it gives it another chance, but the
+/// same file copied again (Omarchy setting the theme anew) doesn't.
+fn file_mark(path: &Path) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let text = export::read_theme_capped(path, export::MAX_CODE).ok()?;
+    // Fixed keys: the same in every run, so a mark made before a restart still matches.
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    Some(format!("{}\t{:016x}", path.file_name()?.to_string_lossy(), h.finish()))
+}
+
+/// Files by name, with each one's size and change time (ns).
+type Listing = BTreeMap<String, (u64, u128)>;
+
+/// The files directly in a theme's live/ folder that Omasim reads (formations, their
+/// frames, omasim.toml), with each one's size and change time.
+fn live_listing(dir: &Path) -> Listing {
+    let Ok(rd) = std::fs::read_dir(dir) else { return BTreeMap::new() };
+    rd.flatten()
+        .take(10 * MAX_FORMATION_FILES)
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_owned();
+            // Nor names no theme file has (a new line would forge lines in the log).
+            if name.starts_with('.') || name.contains(".omasim-tmp") || name.chars().any(char::is_control) {
+                return None;
+            }
+            // Only the files themselves: a link is never followed (or copied).
+            let m = std::fs::symlink_metadata(e.path()).ok().filter(|m| m.is_file())?;
+            let t = m.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos();
+            Some((name, (m.len(), t)))
+        })
+        .collect()
+}
+
+/// The stuck file's records: a formation's mark, and when (seconds since 1970).
+fn stuck_records() -> Vec<(String, u64)> {
+    let Ok(dir) = crate::paths::private_dir() else { return vec![] };
+    stuck_tail(&dir.join(STUCK_FILE))
+        .map(|b| {
+            String::from_utf8_lossy(&b)
+                .lines()
+                .filter_map(|l| {
+                    let (mark, at) = l.rsplit_once('\t')?;
+                    Some((mark.to_owned(), at.parse().ok()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The stuck file's last `STUCK_FILE_MAX` bytes from a whole line on: the newest
+/// records, however long the file has grown. Never through a link or blocking on a pipe.
+fn stuck_tail(path: &Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0o400000 | 0o4000) // O_NOFOLLOW | O_NONBLOCK
+        .open(path)
+        .ok()?;
+    let len = f.metadata().ok().filter(|m| m.is_file())?.len();
+    let from = len.saturating_sub(STUCK_FILE_MAX);
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut b = Vec::new();
+    f.take(STUCK_FILE_MAX).read_to_end(&mut b).ok()?;
+    if from > 0 {
+        let cut = b.iter().position(|&c| c == b'\n').map_or(b.len(), |i| i + 1);
+        b.drain(..cut);
+    }
+    Some(b)
+}
+
+fn stuck_marks() -> std::collections::HashSet<String> {
+    stuck_records().into_iter().map(|(m, _)| m).collect()
+}
+
+/// Times the GPU may get stuck within `STUCK_SPAN` before Omasim stops for good: by then
+/// it's the GPU, not one formation, and restarting would only hang it again.
+const STUCK_TIMES: usize = 3;
+const STUCK_SPAN: u64 = 600;
+
+unsafe extern "C" {
+    fn _exit(code: i32) -> !;
+}
+
+/// What the daemon does when the GPU has been stuck for `vk::STUCK_WAIT`: it records the
+/// formation it was drawing, so the service's restart leaves it out, and ends at once
+/// (`_exit`: nothing that could wait on the GPU again runs on the way out).
+pub fn install_stuck_handler() {
+    let _ = crate::vk::ON_STUCK.set(Box::new(|blame| {
+        let drawing = DRAWING.lock().ok().and_then(|d| d.clone());
+        // "?" when it isn't the formation's doing: counted, but leaves nothing out.
+        let mark = drawing.as_deref().filter(|_| blame).and_then(file_mark).unwrap_or_else(|| "?".into());
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let records = stuck_records();
+        let recent = records.iter().filter(|(_, at)| now.saturating_sub(*at) < STUCK_SPAN).count() + 1;
+        if let Ok(dir) = crate::paths::private_dir() {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            const O_NOFOLLOW: i32 = 0o400000;
+            const O_NONBLOCK: i32 = 0o4000;
+            let path = dir.join(STUCK_FILE);
+            // Grown full: start it again from its newest records, so it keeps working.
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() >= STUCK_FILE_MAX) {
+                let keep: String = records.iter().rev().take(200).rev().map(|(m, at)| format!("{}\t{}\n", m, at)).collect();
+                let _ = crate::paths::replace(&path, keep.as_bytes());
+            }
+            // Never through a link, never stuck opening a pipe left at its name.
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+                .open(&path)
+                && f.metadata().is_ok_and(|m| m.is_file() && m.len() < STUCK_FILE_MAX)
+            {
+                let _ = writeln!(f, "{}\t{}", mark, now);
+            }
+        }
+        let what = drawing
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|n| format!(" drawing {}", n.to_string_lossy()))
+            .unwrap_or_default();
+        if recent >= STUCK_TIMES {
+            // Exit 0: the service (Restart=on-failure) stays stopped.
+            eprintln!(
+                "omasim: the GPU stopped responding {} times in {} minutes{}; Omasim has stopped (systemctl --user restart omasim to try again)",
+                recent,
+                STUCK_SPAN / 60,
+                what
+            );
+            unsafe { _exit(0) }
+        }
+        if blame {
+            eprintln!(
+                "omasim: the GPU has been stuck{}; restarting without that formation",
+                what
+            );
+        } else {
+            eprintln!("omasim: the GPU was reset{}; restarting", what);
+        }
+        unsafe { _exit(1) }
+    }));
+}
+
 /// The control socket: in the session's runtime folder, or without one a folder of the
 /// user's own in /tmp (never a socket in /tmp itself, which every user could reach or
 /// take first).
 pub fn socket_path() -> PathBuf {
-    private_dir().join("omasim.sock")
+    crate::paths::runtime_dir().join("omasim.sock")
 }
 
 pub use crate::paths::{is_private, private_dir};
@@ -82,6 +246,14 @@ pub struct State {
     pub exports: Vec<String>,
     /// Exports it can't, with the reason.
     pub unsupported: Vec<(String, String)>,
+    /// Formations that kept the GPU busy for over `vk::SLOW_WAIT` a frame (file marks),
+    /// and the slow waits seen since the current one was loaded.
+    slow: std::collections::HashSet<String>,
+    slow_waits: u32,
+    /// The formation (stem) the last slow wait was in, and when.
+    slow_last: Option<(String, Instant)>,
+    /// The last plain status and when it was built (see `command`).
+    status_cache: Option<(Instant, String)>,
     /// Every formation file, supported or not, in rotation order (for the selector).
     ordered: Vec<String>,
     /// Each formation file's `// @name`, where it has one (for the selector).
@@ -122,6 +294,9 @@ pub struct State {
     backlight_dev: Option<PathBuf>,
     signature: String,
     pending_reload: bool,
+    /// The installed theme's live/ files as last seen (see `mirror_installed`): the theme's
+    /// name, and each file's size and change time.
+    installed: Option<(String, Listing)>,
     still: String,
     children: Vec<std::process::Child>,
     pub anim_ms: f64,
@@ -275,6 +450,10 @@ impl State {
                 .map(|h| PathBuf::from(h).join(".config/omarchy/themes"))
                 .unwrap_or_default(),
             theme: String::new(),
+            slow: Default::default(),
+            slow_waits: 0,
+            slow_last: None,
+            status_cache: None,
             exports: vec![],
             unsupported: vec![],
             ordered: vec![],
@@ -306,6 +485,7 @@ impl State {
             backlight: None,
             backlight_dev: pick_backlight(),
             signature: String::new(),
+            installed: None,
             pending_reload: false,
             still: String::new(),
             children: vec![],
@@ -368,7 +548,7 @@ impl State {
     /// The theme's omasim.toml with config.toml over it.
     fn read_config(&mut self) {
         let mut warnings = vec![];
-        let theme = export::read_code(&self.live_dir().join("omasim.toml"))
+        let theme = export::read_theme_code(&self.live_dir().join("omasim.toml"))
             .map(|t| Config::parse(&t, &mut warnings))
             .unwrap_or_default();
         let global = export::read_code(&self.config_path).unwrap_or_default();
@@ -382,7 +562,14 @@ impl State {
     /// Writes config.toml atomically.
     fn write_global(&mut self, edit: impl Fn(String) -> String) -> Result<(), String> {
         let path = self.config_path.clone();
-        let text = edit(std::fs::read_to_string(&path).unwrap_or_default());
+        // Capped and never blocking (a FIFO left at its name would hang the daemon); a
+        // file that's there but can't be read is refused, never replaced by an empty one.
+        let text = match export::read_code(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("{}: {}", path.display(), e)),
+        };
+        let text = edit(text);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .map_err(|e| format!("couldn't make {}: {}", dir.display(), e))?;
@@ -467,10 +654,66 @@ impl State {
             .exports
             .iter()
             .chain(self.unsupported.iter().map(|(f, _)| f));
-        all.clone()
-            .find(|f| export::stem(&f).to_lowercase() == want)
-            .or_else(|| all.clone().find(|f| bare(f) == want))
+        // By file name, then without its number, then by the name the panel shows
+        // ("Ocean Grid", any case).
+        let title = |f: &str| {
+            self.titles
+                .get(f)
+                .cloned()
+                .unwrap_or_else(|| export::name_from_stem(export::stem(&f)))
+                .to_lowercase()
+        };
+        let named = name.trim().to_lowercase();
+        let slugged = export::slug(name);
+        if let Some(f) = all.clone().find(|f| export::stem(&f).to_lowercase() == want) {
+            return Some(f.clone());
+        }
+        // A shown name two formations share (a hand-made copy keeping its @name) is no name
+        // at all: `delete` and `rename` mustn't guess, even where one file's name fits.
+        // (The command line sends a name with spaces as its slug: star-tunnel.)
+        let titled: Vec<&String> = all
+            .clone()
+            .filter(|f| title(f) == named || (!slugged.is_empty() && export::slug(&title(f)) == slugged))
+            .collect();
+        if titled.len() > 1 {
+            return None;
+        }
+        // Without its number, likewise only when one file fits (0-halo and 8-halo don't).
+        let bared: Vec<&String> = all.clone().filter(|f| bare(f) == want).collect();
+        if bared.len() > 1 {
+            return None;
+        }
+        bared
+            .first()
+            .copied()
+            .or(titled.first().copied())
+            .or_else(|| all.clone().find(|f| !slugged.is_empty() && bare(f) == slugged))
             .cloned()
+    }
+
+    /// Why `resolve` found nothing for `name`: no such formation, or more than one by
+    /// that shown name.
+    fn not_found(&self, name: &str) -> String {
+        let named = name.trim().to_lowercase();
+        let twins: Vec<&str> = self
+            .exports
+            .iter()
+            .chain(self.unsupported.iter().map(|(f, _)| f))
+            .filter(|f| {
+                let bare = export::stem(f).trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['-', '_']).to_lowercase();
+                let title = self.titles.get(*f).cloned().unwrap_or_else(|| export::name_from_stem(export::stem(f)));
+                bare == named
+                    || title.to_lowercase() == named
+                    || (!export::slug(name).is_empty() && export::slug(&title) == export::slug(name))
+            })
+            .map(export::stem)
+            .collect();
+        let name = export::shorten(name, 80);
+        if twins.len() > 1 {
+            format!("more than one formation is called {}: use its file name ({})", name, twins.join(", "))
+        } else {
+            format!("no formation called {}", name)
+        }
     }
 
     pub fn current_name(&self) -> String {
@@ -478,6 +721,11 @@ impl State {
             .get(self.index)
             .map(|f| export::stem(&f).to_string())
             .unwrap_or_default()
+    }
+
+    /// A formation's settings (by stem), with the unsaved adjustments.
+    pub fn options_for(&self, stem: &str) -> ExportOptions {
+        self.config.for_export(stem)
     }
 
     pub fn current_options(&self) -> ExportOptions {
@@ -552,12 +800,20 @@ impl State {
     /// Gives a screen its own formation, or (None) puts it back on the rotation. Kept in
     /// config.toml; it applies while screens are independent.
     fn set_screen(&mut self, screen: &str, formation: Option<&str>) -> Result<(), String> {
+        // A monitor that's plugged in, or (to put it back) one given a formation before.
+        let pinned = self.config.screen_formations.iter().any(|(s, _)| s == screen);
+        if !self.outputs.is_empty()
+            && !self.outputs.iter().any(|o| o == screen)
+            && !(formation.is_none() && pinned)
+        {
+            return Err(format!("no monitor called {} (there's {})", screen, self.outputs.join(", ")));
+        }
         let mut list = self.config.screen_formations.clone();
         list.retain(|(s, _)| s != screen);
         if let Some(f) = formation {
             let file = self
                 .resolve(f)
-                .ok_or_else(|| format!("no formation called {}", f))?;
+                .ok_or_else(|| self.not_found(f))?;
             if !self.exports.contains(&file) {
                 return Err(format!("{} can't be drawn by omasim", f));
             }
@@ -1032,7 +1288,8 @@ impl State {
                 args.extend(["--shape".to_string(), "square".to_string()]);
             }
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("omasim"));
-            match std::process::Command::new(exe)
+            // Its own group, killed with the daemon: a slow render never outlives it.
+            match crate::paths::own_group(&mut std::process::Command::new(exe))
                 .args(&args)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
@@ -1107,10 +1364,9 @@ impl State {
     }
 
     fn compute_signature(&self) -> String {
-        let name = std::fs::read_to_string(self.state_dir.join("theme.name")).unwrap_or_default();
         format!(
             "{}|{}|{}|{}|{}",
-            name.trim(),
+            self.theme_name(),
             mtime(&self.theme_dir),
             mtime(&self.live_dir()),
             mtime(&self.live_dir().join("omasim.toml")),
@@ -1140,6 +1396,10 @@ impl State {
             return;
         };
         let path = self.live_dir().join(file);
+        if let Ok(mut d) = DRAWING.lock() {
+            *d = Some(path.clone());
+        }
+        self.slow_waits = 0;
         if !self.reloading {
             self.seed = clock_seed();
         }
@@ -1194,10 +1454,7 @@ impl State {
 
     pub fn reload(&mut self) {
         self.pinned.clear();
-        let theme = std::fs::read_to_string(self.state_dir.join("theme.name"))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let theme = self.theme_name();
         let previous = self.exports.get(self.index).cloned();
         let before = (self.current_options(), previous.clone());
         if theme != self.theme {
@@ -1212,7 +1469,14 @@ impl State {
         }
         self.read_config();
 
-        let mut files: Vec<String> = std::fs::read_dir(self.live_dir())
+        // A live/ that's a link (to anywhere) isn't followed: no links in a theme at all.
+        let linked = std::fs::symlink_metadata(self.live_dir()).is_ok_and(|m| m.file_type().is_symlink());
+        if linked {
+            eprintln!("omasim: {} is a link; a theme's live/ must be the folder itself", self.live_dir().display());
+        }
+        let mut files: Vec<String> = (!linked)
+            .then(|| std::fs::read_dir(self.live_dir()))
+            .and_then(Result::ok)
             .map(|rd| {
                 rd.flatten()
                     .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -1221,6 +1485,7 @@ impl State {
             })
             .unwrap_or_default();
         files.sort_by(|a, b| by_number(a, b));
+        let past: Vec<String> = files.split_off(files.len().min(MAX_FORMATION_FILES));
         // Rotation order: `order` from omasim.toml, else the file's place by name.
         let rank: HashMap<String, f64> = files
             .iter()
@@ -1238,22 +1503,59 @@ impl State {
         self.titles = files
             .iter()
             .filter_map(|f| {
-                let text = export::read_code(&self.live_dir().join(f)).ok()?;
+                let text = export::read_theme_code(&self.live_dir().join(f)).ok()?;
                 Some((f.clone(), export::native_header(&text)?.0.name?))
             })
             .collect();
         // Check each formation translates; ones that don't stay out of the rotation.
         self.exports.clear();
         self.unsupported.clear();
+        // Files named so they can't have a table in omasim.toml are listed with the reason,
+        // rather than left out without a word.
+        if !linked && let Ok(rd) = std::fs::read_dir(self.live_dir()) {
+            for e in rd.flatten().take(10 * MAX_FORMATION_FILES) {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if self.unsupported.len() < 50
+                    && export::has_formation_ext(&n)
+                    && !export::is_formation_file(&n)
+                {
+                    self.unsupported.push((
+                        export::shorten(&n.escape_debug().to_string(), 80),
+                        "rename it with only letters, digits, - and _ before the extension".into(),
+                    ));
+                }
+            }
+        }
+        if !past.is_empty() {
+            self.unsupported.push((
+                format!("{} more files", past.len()),
+                format!("a theme can have {} formations; the rest are left out", MAX_FORMATION_FILES),
+            ));
+        }
+        let stuck = stuck_marks();
         for f in files {
             let name = export::stem(&f);
             let consts: HashMap<String, f64> =
                 self.config.for_export(name).consts.into_iter().collect();
+            let mark = file_mark(&self.live_dir().join(&f)).unwrap_or_default();
+            let gpu = if stuck.contains(&mark) {
+                Some("the GPU got stuck drawing it, so Omasim restarted without it (change the file to try it again)".to_string())
+            } else if self.slow.contains(&mark) {
+                Some(format!("it kept the GPU busy for over {} s a frame (change the file to try it again)", crate::vk::SLOW_WAIT.as_secs()))
+            } else {
+                None
+            };
+            if let Some(why) = gpu {
+                eprintln!("omasim: {} left out: {}", f, why);
+                self.unsupported.push((f, why));
+                continue;
+            }
             match export::check_file(&self.live_dir().join(&f), &consts) {
                 Ok(_) => self.exports.push(f),
                 Err(e) => {
                     eprintln!("omasim: {} can't be drawn natively: {}", f, e);
-                    self.unsupported.push((f, e.0));
+                    // A reason can quote the file: kept short, as it goes into every status.
+                    self.unsupported.push((f, export::shorten(&e.0, 300)));
                 }
             }
         }
@@ -1324,6 +1626,49 @@ impl State {
         }
     }
 
+    /// The formation file a screen is about to draw (by stem), for the record made if the
+    /// GPU gets stuck on it.
+    pub fn drawing(&self, stem: &str) {
+        let path = self.exports.iter().find(|f| export::stem(f) == stem).map(|f| self.live_dir().join(f));
+        if let Ok(mut d) = DRAWING.lock()
+            && *d != path
+        {
+            *d = path;
+        }
+    }
+
+    /// `n` GPU waits over `vk::SLOW_WAIT` in a frame of the formation `stem`. After
+    /// `SLOW_WAITS` of them in a row, each within `SLOW_WINDOW` of the last, it's taken
+    /// out of the rotation until its file changes. True when the rotation changed.
+    pub fn gpu_waits(&mut self, stem: &str, n: u32) -> bool {
+        if n == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        let same = self
+            .slow_last
+            .as_ref()
+            .is_some_and(|(s, t)| s == stem && now.duration_since(*t) < SLOW_WINDOW);
+        self.slow_waits = if same { self.slow_waits.saturating_add(n) } else { n };
+        self.slow_last = Some((stem.to_string(), now));
+        if self.slow_waits < SLOW_WAITS {
+            return false;
+        }
+        let Some(mark) = self
+            .exports
+            .iter()
+            .find(|f| export::stem(f) == stem)
+            .and_then(|f| file_mark(&self.live_dir().join(f)))
+        else {
+            return false;
+        };
+        self.slow_waits = 0;
+        self.slow_last = None;
+        self.slow.insert(mark);
+        self.reload();
+        true
+    }
+
     /// Moves through the rotation, skipping disabled formations. From a disabled one it
     /// lands on the nearest enabled one in that direction.
     pub fn next(&mut self, step: i64) {
@@ -1355,7 +1700,7 @@ impl State {
     fn goto(&mut self, name: &str) -> Result<(), String> {
         let file = self
             .resolve(name)
-            .ok_or_else(|| format!("no formation called {}", name))?;
+            .ok_or_else(|| self.not_found(name))?;
         let i = self
             .exports
             .iter()
@@ -1373,13 +1718,15 @@ impl State {
     /// Writes omasim.toml to the theme and the active copy, each atomically: the change
     /// survives the next `omarchy theme set` and is what Omasim reads now.
     fn write_toml(&mut self, edit: impl Fn(String) -> String) -> Result<(), String> {
-        let source = self.source_toml().ok_or_else(|| {
-            format!(
-                "theme {} isn't in ~/.config/omarchy/themes, so there's no omasim.toml to save to",
-                self.theme
-            )
-        })?;
-        let text = edit(std::fs::read_to_string(&source).unwrap_or_default());
+        let source = self.source_toml().ok_or_else(|| self.no_source("there's no omasim.toml to save to"))?;
+        // As the theme has it, capped, never through a link or blocking on a FIFO; a file
+        // that can't be read that way is refused, never replaced by an empty one.
+        let text = match export::read_theme_code(&source) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("{}: {}", source.display(), e)),
+        };
+        let text = edit(text);
         for path in [source, self.live_dir().join("omasim.toml")] {
             crate::paths::replace(&path, text.as_bytes())
                 .map_err(|e| format!("couldn't write {}: {}", path.display(), e))?;
@@ -1395,7 +1742,7 @@ impl State {
     fn move_formation(&mut self, name: &str, dir: &str) -> Result<(), String> {
         let file = self
             .resolve(name)
-            .ok_or_else(|| format!("no formation called {}", name))?;
+            .ok_or_else(|| self.not_found(name))?;
         let mut list = self.ordered.clone();
         let i = list
             .iter()
@@ -1426,7 +1773,7 @@ impl State {
     fn set_enabled(&mut self, name: &str, on: bool) -> Result<(), String> {
         let file = self
             .resolve(name)
-            .ok_or_else(|| format!("no formation called {}", name))?;
+            .ok_or_else(|| self.not_found(name))?;
         let stem = export::stem(&file).to_string();
         if !on && self.enabled(&file) && self.exports.contains(&file) && self.rotation().len() <= 1
         {
@@ -1466,7 +1813,8 @@ impl State {
                     .parent()
                     .unwrap_or(Path::new("."))
                     .join(&name);
-                let bytes = export::read_capped(&from, export::MAX_FRAMES)
+                // The file itself beside it, never a link to somewhere else.
+                let bytes = export::read_theme_capped(&from, export::MAX_FRAMES)
                     .map_err(|e| format!("{}: {}", name, e))?;
                 sheet::read(&bytes).map_err(|e| format!("{}: {}", name, e))?;
                 Some((name, bytes))
@@ -1519,19 +1867,47 @@ impl State {
             });
         // Short enough for the bar widget's list, and only letters, digits and hyphens in
         // the file name.
-        let title = export::fit_name(&title);
+        let mut title = export::fit_name(&title);
+        let slug = |t: &str| Some(export::slug(t)).filter(|s| !s.is_empty()).unwrap_or_else(|| "imported".into());
+        // The same formation again (pasted twice) is refused; another with a name the
+        // theme has already (a second picture called pic) is numbered as a duplicate's
+        // is: Pic_1.
+        if self.resolve(&slug(&title)).is_some() {
+            let code = |t: &str| {
+                t.lines()
+                    .filter(|l| !l.starts_with("// @name") && !l.starts_with("// @frames"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .trim()
+                    .to_string()
+            };
+            // Against the name and its numbered copies (Pic, Pic_1, Pic_2…): any of them.
+            let base = slug(&title);
+            let family = |f: &String| {
+                let bare = export::stem(f).trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['-', '_']);
+                bare == base
+                    || bare
+                        .strip_prefix(&base)
+                        .and_then(|r| r.strip_prefix('-'))
+                        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            };
+            let same = self.exports.iter().chain(self.unsupported.iter().map(|(f, _)| f)).filter(|f| family(f)).find(|existing| {
+                let old = export::read_theme_code(&self.live_dir().join(existing)).unwrap_or_default();
+                let old_frames = export::native_header(&old)
+                    .and_then(|(h, _)| h.frames)
+                    .filter(|n| export::frames_name(n).is_ok())
+                    .and_then(|n| export::read_theme_capped(&self.live_dir().join(n), export::MAX_FRAMES).ok());
+                code(&old) == code(&body) && frames.as_ref().map(|f| &f.1) == old_frames.as_ref()
+            });
+            if let Some(existing) = same {
+                return Err(format!("the theme already has this formation: {}", export::stem(existing)));
+            }
+            title = export::copy_name(&title, |t| self.resolve(&slug(t)).is_some());
+        }
         if native.is_some() {
             body = set_name_line(&body, &title);
         }
-        let slug = export::slug(&title);
-        let slug = if slug.is_empty() {
-            "imported".to_string()
-        } else {
-            slug
-        };
-        if let Some(existing) = self.resolve(&slug) {
-            return Err(format!("the theme already has {}", export::stem(&existing)));
-        }
+        let slug = slug(&title);
         let number = self.next_number();
         let file = format!("{}-{}{}", number, slug, ext);
         // The frames file is named after the formation, and the formation names it.
@@ -1553,11 +1929,8 @@ impl State {
         });
 
         let source = self.themes_dir.join(&self.theme).join("live");
-        if !source.is_dir() {
-            return Err(format!(
-                "theme {} isn't in ~/.config/omarchy/themes, so there's nowhere to keep the formation",
-                self.theme
-            ));
+        if !std::fs::symlink_metadata(&source).is_ok_and(|m| m.is_dir()) {
+            return Err(self.no_source("there's nowhere to keep the formation"));
         }
         if let Some((name, _)) = &frames
             && source.join(name).exists()
@@ -1610,9 +1983,25 @@ impl State {
 
     /// The source theme's folder in ~/.config/omarchy/themes (the current one in
     /// ~/.local/state is a copy `omarchy theme set` replaces).
+    /// Why there's no `source_dir`, ending with what that stops (`so …`).
+    fn no_source(&self, so: &str) -> String {
+        let dir = self.themes_dir.join(&self.theme);
+        let link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+        if link(&dir) || link(&dir.join("live")) {
+            format!(
+                "~/.config/omarchy/themes/{} (or its live/) is a link, and Omasim doesn't follow links in a theme, so {}",
+                self.theme, so
+            )
+        } else {
+            format!("theme {} isn't in ~/.config/omarchy/themes, so {}", self.theme, so)
+        }
+    }
+
     fn source_dir(&self) -> Option<PathBuf> {
         let dir = self.themes_dir.join(&self.theme);
-        dir.join("live").is_dir().then_some(dir)
+        // Both the theme's folder and its live/ themselves, never links.
+        let real = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+        (real(&dir) && real(&dir.join("live"))).then_some(dir)
     }
 
     /// Renders a still for each formation that has none in the theme's backgrounds/
@@ -1670,8 +2059,12 @@ impl State {
             if self.no_still.contains(&name) || have.contains(&name) {
                 continue;
             }
-            let png =
-                private_dir().join(format!("omasim-still-{}-{}.png", std::process::id(), name));
+            // The daemon runs only with a private runtime folder (the socket needs one).
+            let Ok(dir) = private_dir() else {
+                return;
+            };
+            let png = dir.join(format!("omasim-still-{}-{}.png", std::process::id(), name));
+            let _ = std::fs::remove_file(&png);
             let o = self.config.for_export(&name);
             let mut args: Vec<String> = vec![
                 "still".into(),
@@ -1706,7 +2099,8 @@ impl State {
                 args.extend(["--shape".to_string(), "square".to_string()]);
             }
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("omasim"));
-            match std::process::Command::new(exe)
+            // Its own group, killed with the daemon: a slow render never outlives it.
+            match crate::paths::own_group(&mut std::process::Command::new(exe))
                 .args(&args)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -1740,11 +2134,11 @@ impl State {
     }
 
     /// Deletes a formation from the theme: its page, its still and its omasim.toml table,
-    /// moved to the trash (`gio trash`) so a mistake can be undone.
+    /// moved to the trash (`paths::trash`) so a mistake can be undone.
     fn delete_formation(&mut self, name: &str) -> Result<(), String> {
         let file = self
             .resolve(name)
-            .ok_or_else(|| format!("no formation called {}", name))?;
+            .ok_or_else(|| self.not_found(name))?;
         let stem = export::stem(&file).to_string();
         let total = self.exports.len() + self.unsupported.len();
         if total <= 1 {
@@ -1753,12 +2147,7 @@ impl State {
         if self.exports.contains(&file) && self.enabled(&file) && self.rotation().len() <= 1 {
             return Err("at least one formation has to stay on: turn another on first".into());
         }
-        let source = self.source_dir().ok_or_else(|| {
-            format!(
-                "theme {} isn't in ~/.config/omarchy/themes, so omasim can't change it",
-                self.theme
-            )
-        })?;
+        let source = self.source_dir().ok_or_else(|| self.no_source("omasim can't change it"))?;
         if self.exports.get(self.index) == Some(&file) {
             self.next(1);
         }
@@ -1767,7 +2156,7 @@ impl State {
         let mut trash: Vec<PathBuf> = vec![source.join("live").join(&file)];
         trash.extend(still_in(&source.join("backgrounds"), &stem));
         // An image formation's frames go with it.
-        let frames = export::read_code(&source.join("live").join(&file))
+        let frames = export::read_theme_code(&source.join("live").join(&file))
             .ok()
             .and_then(|t| export::native_header(&t).and_then(|(h, _)| h.frames))
             .filter(|n| export::frames_name(n).is_ok());
@@ -1777,16 +2166,7 @@ impl State {
                 trash.push(f);
             }
         }
-        let ok = std::process::Command::new("gio")
-            .arg("trash")
-            .args(&trash)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
-            return Err("couldn't move the formation to the trash (gio trash failed)".into());
-        }
+        crate::paths::trash(&trash).map_err(|e| format!("couldn't move the formation to the trash: {}", e))?;
         let _ = std::fs::remove_file(self.live_dir().join(&file));
         if let Some(n) = &frames {
             let _ = std::fs::remove_file(self.live_dir().join(n));
@@ -1808,7 +2188,8 @@ impl State {
             .chain(self.unsupported.iter().map(|(f, _)| f))
             .filter_map(|f| f.split(['-', '_']).next()?.parse::<u32>().ok())
             .max()
-            .map(|n| n + 1)
+            // A file numbered at the very top can't make the next one wrap round to 0.
+            .map(|n| n.saturating_add(1))
             .unwrap_or(0)
     }
 
@@ -1819,13 +2200,8 @@ impl State {
     fn duplicate_formation(&mut self, name: &str) -> Result<String, String> {
         let file = self
             .resolve(name)
-            .ok_or_else(|| format!("no formation called {}", name))?;
-        let source = self.source_dir().ok_or_else(|| {
-            format!(
-                "theme {} isn't in ~/.config/omarchy/themes, so omasim can't change it",
-                self.theme
-            )
-        })?;
+            .ok_or_else(|| self.not_found(name))?;
+        let source = self.source_dir().ok_or_else(|| self.no_source("omasim can't change it"))?;
         let stem = export::stem(&file).to_string();
         let ext = file[stem.len()..].to_string();
         // Only a formation that is a file itself: a theme can hold links, and copying one
@@ -1836,7 +2212,7 @@ impl State {
                 file
             ));
         }
-        let text = export::read_code(&source.join("live").join(&file))
+        let text = export::read_theme_code(&source.join("live").join(&file))
             .map_err(|e| format!("{}: {}", file, e))?;
         let native = ext == export::NATIVE_EXT;
         let header = if native {
@@ -1937,18 +2313,34 @@ impl State {
             self.sampled.insert(new_stem.clone(), v);
         }
         self.reload();
-        // Just after the original.
+        // Just after the original and the copies made of it before: Name, Name_1, Name_2.
         let mut list: Vec<String> = self
             .ordered
             .iter()
             .filter(|f| **f != new_file)
             .cloned()
             .collect();
-        let at = list
+        let bare = |f: &str| {
+            export::stem(f)
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start_matches(['-', '_'])
+                .to_string()
+        };
+        let base = bare(&file);
+        let copy_of_it = |f: &str| {
+            bare(f)
+                .strip_prefix(base.as_str())
+                .and_then(|r| r.strip_prefix('-'))
+                .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+        };
+        let mut at = list
             .iter()
             .position(|f| *f == file)
             .map(|i| i + 1)
             .unwrap_or(list.len());
+        while at < list.len() && copy_of_it(&list[at]) {
+            at += 1;
+        }
         list.insert(at, new_file);
         self.write_toml(|mut t| {
             for (n, f) in list.iter().enumerate() {
@@ -1968,7 +2360,7 @@ impl State {
     fn rename_formation(&mut self, name: &str, new_name: &str) -> Result<String, String> {
         let file = self
             .resolve(name)
-            .ok_or_else(|| format!("no formation called {}", name))?;
+            .ok_or_else(|| self.not_found(name))?;
         let title = export::clean_name(new_name);
         if title.is_empty() {
             return Err("the new name is empty".into());
@@ -1983,12 +2375,7 @@ impl State {
         if slug.is_empty() {
             return Err("the name needs a letter or a digit (A to Z, 0 to 9)".into());
         }
-        let source = self.source_dir().ok_or_else(|| {
-            format!(
-                "theme {} isn't in ~/.config/omarchy/themes, so omasim can't change it",
-                self.theme
-            )
-        })?;
+        let source = self.source_dir().ok_or_else(|| self.no_source("omasim can't change it"))?;
         let stem = export::stem(&file).to_string();
         let ext = file[stem.len()..].to_string();
         // The rotation number stays in front, if it has one.
@@ -2007,7 +2394,7 @@ impl State {
         {
             return Err(format!("the theme already has {}", export::stem(&other)));
         }
-        let text = export::read_code(&source.join("live").join(&file))
+        let text = export::read_theme_code(&source.join("live").join(&file))
             .map_err(|e| format!("{}: {}", file, e))?;
         let native = ext == export::NATIVE_EXT;
         // An image formation's frames are renamed with it.
@@ -2050,6 +2437,12 @@ impl State {
                 "the theme already has a frames file called {}",
                 new
             ));
+        }
+        // The frames file itself in each copy, never a link moved along with it.
+        if let Some(old) = &frames
+            && dirs.iter().any(|d| std::fs::symlink_metadata(d.join(old)).is_ok_and(|m| !m.is_file()))
+        {
+            return Err(format!("{}: is a link (files in a theme must be the files themselves)", old));
         }
         for dir in &dirs {
             // Frames first, then the formation that names them, then the old file goes.
@@ -2138,6 +2531,9 @@ impl State {
         let at = apps.iter().position(|a| a.name.eq_ignore_ascii_case(&name));
         match (op, at) {
             ("add", Some(_)) => return Err(format!("{} is already listed", name)),
+            ("add", None) if apps.len() >= crate::apps::MAX_APPS => {
+                return Err(format!("at most {} programs can be listed", crate::apps::MAX_APPS));
+            }
             ("add", None) => apps.push(crate::apps::App { name, on: true }),
             ("remove", Some(i)) => {
                 apps.remove(i);
@@ -2290,12 +2686,27 @@ impl State {
                 | "performance_keep_moving",
                 "false",
             ) => 0.0,
+            (
+                "dim_with_brightness"
+                | "match_window_colors"
+                | "live_colors"
+                | "pause_blur"
+                | "lock_screen"
+                | "performance_keep_moving",
+                _,
+            ) => return Err(format!("{} is true or false", key)),
             _ => config::number(value).ok_or_else(|| format!("not a number: {}", value))?,
         };
         let consts_before = self.config.for_export(name).consts;
         match key {
+            "fps" | "performance_fps" if !(1.0..=240.0).contains(&v) => {
+                return Err(format!(
+                    "{} is from 1 to 240 (it's a cap: frames follow the display, so 60 Hz gives 60, 30, 20, 15 …)",
+                    key
+                ));
+            }
             "fps" => {
-                self.live_global.insert(key.into(), v.clamp(1.0, 240.0));
+                self.live_global.insert(key.into(), v);
             }
             "interval" => {
                 self.live_global.insert(key.into(), v.max(0.0));
@@ -2332,6 +2743,18 @@ impl State {
                 if !ExportOptions::default().set(key, v) {
                     return Err(format!("unknown setting: {}", key));
                 }
+                // A constant the formation's code declares (`const NAME = …;`), or it
+                // would change nothing.
+                if let Some(name) = key.strip_prefix("const.") {
+                    let code = self
+                        .exports
+                        .get(self.index)
+                        .and_then(|f| export::read_theme_code(&self.live_dir().join(f)).ok())
+                        .unwrap_or_default();
+                    if !code.contains(&format!("const {} = ", name)) {
+                        return Err(format!("{} has no constant {}", self.current_name(), name));
+                    }
+                }
                 self.live_export
                     .entry(name.to_string())
                     .or_default()
@@ -2361,12 +2784,38 @@ impl State {
             .iter()
             .map(|f| (export::stem(f).to_string(), self.own_defaults(f)))
             .collect();
+        // Every setting the panel shows, and the rotation's interval, as `save` then writes
+        // them (`default_globals`). Ones it doesn't show (the lock screen, blur, live
+        // colours, the brightness floor) stay as they are.
         c.fps = d.fps;
+        c.interval = d.interval;
         c.window_shade = d.window_shade;
         c.square = d.square;
         c.follow_brightness = d.follow_brightness;
         c.follow_colors = d.follow_colors;
+        c.performance_motion = d.performance_motion;
+        c.performance_fps = d.performance_fps;
+        c.performance_particles = d.performance_particles;
+        c.performance_scale = d.performance_scale;
         c
+    }
+
+    /// Omasim's own value of every setting `default_config` resets, by its config.toml key.
+    fn default_globals() -> Vec<(&'static str, f64)> {
+        let d = Config::default();
+        let b = |x: bool| if x { 1.0 } else { 0.0 };
+        vec![
+            ("fps", d.fps),
+            ("interval", d.interval as f64),
+            ("window_opacity", d.window_shade),
+            ("particle_shape", b(d.square)),
+            ("dim_with_brightness", b(d.follow_brightness)),
+            ("match_window_colors", b(d.follow_colors)),
+            ("performance_keep_moving", b(d.performance_motion)),
+            ("performance_fps", d.performance_fps),
+            ("performance_particles", d.performance_particles),
+            ("performance_sharpness", d.performance_scale),
+        ]
     }
 
     /// A formation file's own settings: Omasim's defaults with what its header suggests.
@@ -2380,7 +2829,7 @@ impl State {
 
     /// What a formation file's header suggests (written to its table when it's added).
     fn suggested(&self, file: &str) -> Vec<(&'static str, f64)> {
-        let Some(h) = export::read_code(&self.live_dir().join(file))
+        let Some(h) = export::read_theme_code(&self.live_dir().join(file))
             .ok()
             .and_then(|t| export::native_header(&t).map(|(h, _)| h))
         else {
@@ -2453,11 +2902,69 @@ impl State {
         self.reuse.clear();
     }
 
+    /// Hand edits to the installed theme's live/ folder (~/.config/omarchy/themes/<t>/live)
+    /// reach the active copy Omasim draws from (Omarchy makes that copy only when the
+    /// theme is set): a file added or changed there is copied over, one removed there is
+    /// removed. Omasim's own saves write both, so their copies change nothing.
+    fn mirror_installed(&mut self) {
+        let Some(src) = self.source_toml().and_then(|p| p.parent().map(Path::to_path_buf)) else {
+            self.installed = None;
+            return;
+        };
+        let now = live_listing(&src);
+        let before = self.installed.replace((self.theme.clone(), now.clone()));
+        let Some((_, before)) = before.filter(|b| b.0 == self.theme && b.1 != now) else {
+            return;
+        };
+        let dst = self.live_dir();
+        // Neither side through a link: no links in a theme at all.
+        let link = |p: &Path| std::fs::symlink_metadata(p).map_or(true, |m| !m.is_dir());
+        if link(&src) || link(&dst) {
+            return;
+        }
+        for (name, stamp) in &now {
+            if before.get(name) == Some(stamp) {
+                continue;
+            }
+            let Ok(data) = export::read_theme_capped(&src.join(name), export::MAX_FRAMES.max(export::MAX_CODE)) else {
+                continue;
+            };
+            let to = dst.join(name);
+            if export::read_theme_capped(&to, export::MAX_FRAMES.max(export::MAX_CODE)).is_ok_and(|d| d == data) {
+                continue;
+            }
+            match crate::paths::replace(&to, &data) {
+                Ok(()) => eprintln!("omasim: {} changed in the installed theme; copied to the active one", name),
+                Err(e) => eprintln!("omasim: {}: {}", to.display(), e),
+            }
+        }
+        for name in before.keys().filter(|n| !now.contains_key(*n)) {
+            let to = dst.join(name);
+            if std::fs::symlink_metadata(&to).is_ok_and(|m| !m.is_dir()) && std::fs::remove_file(&to).is_ok() {
+                eprintln!("omasim: {} is gone from the installed theme (or is no longer a plain file there); removed from the active one", name);
+            }
+        }
+    }
+
+    /// The active theme's name, as Omarchy records it, if it's a name: one folder in
+    /// ~/.config/omarchy/themes, never a path (`../x` would reach outside it).
+    fn theme_name(&self) -> String {
+        let name = export::read_theme_capped(&self.state_dir.join("theme.name"), 4096)
+            .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+            .unwrap_or_default();
+        let ok = !name.is_empty()
+            && name.len() <= 255
+            && !name.starts_with('.')
+            && !name.contains(['/', '\\'])
+            && !name.chars().any(char::is_control);
+        if ok { name } else { String::new() }
+    }
+
     fn source_toml(&self) -> Option<PathBuf> {
         // The theme as installed: ~/.local/state/omarchy/current/theme is a copy that
         // `omarchy theme set` replaces.
-        let dir = self.themes_dir.join(&self.theme).join("live");
-        dir.is_dir().then(|| dir.join("omasim.toml"))
+        // The theme's folder and its live/ themselves, never links (see `source_dir`).
+        self.source_dir().map(|d| d.join("live").join("omasim.toml"))
     }
 
     fn save(&mut self) -> Result<(), String> {
@@ -2479,22 +2986,9 @@ impl State {
                 }
                 t
             })?;
-            let d = Config::default();
-            let globals = [
-                ("fps", d.fps),
-                ("window_opacity", d.window_shade),
-                ("particle_shape", if d.square { 1.0 } else { 0.0 }),
-                (
-                    "dim_with_brightness",
-                    if d.follow_brightness { 1.0 } else { 0.0 },
-                ),
-                (
-                    "match_window_colors",
-                    if d.follow_colors { 1.0 } else { 0.0 },
-                ),
-            ];
+            let globals = Self::default_globals();
             self.write_global(|mut t| {
-                for (k, v) in globals {
+                for &(k, v) in &globals {
                     t = Config::update_text(&t, "", k, &config::toml_value(k, v));
                 }
                 t
@@ -2617,7 +3111,9 @@ impl State {
             "screens": self.screens(),
             "next_in_s": self.next_in_s(),
             "fps": self.config.fps,
-            "effective_fps": self.fps(),
+            // What the screen gets: the cap (performance mode's, while it's on), snapped to
+            // a whole share of the refresh rate.
+            "effective_fps": refresh / every as f64,
             "dim_with_brightness": self.config.follow_brightness,
             "backlight": self.backlight.unwrap_or(-1.0),
             "gain": self.gain(),
@@ -2641,6 +3137,20 @@ impl State {
     /// Handles one socket command line; returns the reply line.
     pub fn command(&mut self, line: &str) -> String {
         let words: Vec<&str> = line.split_whitespace().collect();
+        // A plain status is built at most every `STATUS_REUSE`: a client asking for it
+        // over and over costs the frame loop no more than that. Any other command changes
+        // things, so the next status is built afresh.
+        if words.as_slice() == ["status"] {
+            if let Some((at, text)) = &self.status_cache
+                && at.elapsed() < STATUS_REUSE
+            {
+                return text.clone();
+            }
+            let text = self.status().to_string();
+            self.status_cache = Some((Instant::now(), text.clone()));
+            return text;
+        }
+        self.status_cache = None;
         let result = |r: Result<(), String>, s: &State| match r {
             Ok(()) => s.status().to_string(),
             Err(e) => json!({ "error": e }).to_string(),
@@ -2788,27 +3298,27 @@ impl State {
                 let r = self.start_screensaver();
                 result(r, self)
             }
-            ["enable", name] => {
-                let r = self.set_enabled(name, true);
+            ["enable", name @ ..] if !name.is_empty() => {
+                let r = self.set_enabled(&name.join(" "), true);
                 result(r, self)
             }
-            ["disable", name] => {
-                let r = self.set_enabled(name, false);
+            ["disable", name @ ..] if !name.is_empty() => {
+                let r = self.set_enabled(&name.join(" "), false);
                 result(r, self)
             }
             ["move", name, dir] => {
                 let r = self.move_formation(name, dir);
                 result(r, self)
             }
-            ["goto", name] => {
-                let r = self.goto(name);
+            ["goto", name @ ..] if !name.is_empty() => {
+                let r = self.goto(&name.join(" "));
                 result(r, self)
             }
-            ["delete", name] => {
-                let r = self.delete_formation(name);
+            ["delete", name @ ..] if !name.is_empty() => {
+                let r = self.delete_formation(&name.join(" "));
                 result(r, self)
             }
-            ["duplicate", name] => match self.duplicate_formation(name) {
+            ["duplicate", name @ ..] if !name.is_empty() => match self.duplicate_formation(&name.join(" ")) {
                 Ok(n) => {
                     let mut st = self.status();
                     st["duplicated"] = json!(n);
@@ -2959,6 +3469,7 @@ impl State {
             self.poll_backlight();
         }
         if n.is_multiple_of(2) {
+            self.mirror_installed();
             let sig = self.compute_signature();
             if sig != self.signature {
                 // A theme switch replaces files in a burst: settle for one more check.
@@ -3006,10 +3517,25 @@ impl State {
         if cfg!(test) {
             return;
         }
-        let Ok(out) = std::process::Command::new("owe").arg("status").output() else {
+        // It runs on the frame loop: an owe that hangs costs a second, never the wallpaper,
+        // and then isn't asked again for half a minute.
+        static QUIET_UNTIL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        if QUIET_UNTIL.lock().is_ok_and(|q| q.is_some_and(|t| Instant::now() < t)) {
+            return;
+        }
+        let Ok((stdout, _, finished)) = crate::picture::run_tool(
+            std::process::Command::new("/usr/bin/owe").arg("status").stdin(std::process::Stdio::null()),
+            Duration::from_secs(1),
+        ) else {
             return;
         };
-        let Ok(s) = serde_json::from_slice::<Value>(&out.stdout) else {
+        if !finished {
+            if let Ok(mut q) = QUIET_UNTIL.lock() {
+                *q = Some(Instant::now() + Duration::from_secs(30));
+            }
+            return;
+        }
+        let Ok(s) = serde_json::from_slice::<Value>(&stdout) else {
             return;
         };
         let b = |k: &str| s.get(k).and_then(Value::as_bool).unwrap_or(false);
@@ -3089,10 +3615,7 @@ fn set_name_line(text: &str, name: &str) -> String {
 
 /// A file's bytes, if it's a plain file and not a link (see `duplicate_formation`).
 fn read_plain(path: &Path) -> std::io::Result<Vec<u8>> {
-    if !std::fs::symlink_metadata(path)?.is_file() {
-        return Err(std::io::Error::other("not a plain file"));
-    }
-    std::fs::read(path)
+    export::read_theme_capped(path, crate::picture::MAX_FILE)
 }
 
 fn still_in(dir: &Path, base: &str) -> Option<PathBuf> {
@@ -3251,6 +3774,69 @@ mod tests {
         Some((tmp, s))
     }
 
+    #[test]
+    fn a_shown_name_two_formations_share_picks_neither() {
+        let Some((_tmp, mut s)) = theme_state() else { return };
+        s.reload();
+        let star = s.exports.iter().find(|f| export::stem(f).ends_with("star-tunnel")).cloned().unwrap();
+        // A hand-made copy keeping its @name.
+        std::fs::copy(s.live_dir().join(&star), s.live_dir().join("90-my-copy.formation.js")).unwrap();
+        s.reload();
+        let title = s.titles[&star].clone();
+        for name in [title.clone(), title.to_lowercase(), export::slug(&title)] {
+            assert_eq!(s.resolve(&name), None, "{}", name);
+        }
+        let e: Value = serde_json::from_str(&s.command(&format!("delete {}", export::slug(&title)))).unwrap();
+        assert!(e["error"].as_str().unwrap().contains("more than one formation is called"), "{}", e);
+        assert!(s.live_dir().join(&star).exists() && s.live_dir().join("90-my-copy.formation.js").exists());
+        // Each still goes by its file name.
+        assert_eq!(s.resolve(export::stem(&star)).as_deref(), Some(star.as_str()));
+        assert_eq!(s.resolve("90-my-copy").as_deref(), Some("90-my-copy.formation.js"));
+    }
+
+    #[test]
+    fn a_theme_name_or_folder_never_reaches_outside_the_themes() {
+        let Some((tmp, mut s)) = theme_state() else { return };
+        for bad in ["../../x", "..", ".hidden", "a/b", "a\\b", "x\u{1b}y", ""] {
+            std::fs::write(tmp.0.join("theme.name"), bad).unwrap();
+            assert_eq!(s.theme_name(), "", "{:?}", bad);
+        }
+        std::fs::write(tmp.0.join("theme.name"), "test-theme\n").unwrap();
+        assert_eq!(s.theme_name(), "test-theme");
+        s.reload();
+        assert!(s.source_toml().is_some());
+        // The installed theme's folder a link (to a real theme elsewhere): nothing is
+        // written through it.
+        let real = tmp.0.join("elsewhere");
+        std::fs::rename(tmp.0.join("themes/test-theme"), &real).unwrap();
+        std::os::unix::fs::symlink(&real, tmp.0.join("themes/test-theme")).unwrap();
+        assert!(s.source_toml().is_none() && s.source_dir().is_none());
+        let before = std::fs::read(real.join("live/omasim.toml")).ok();
+        s.command("set density 77");
+        let e: Value = serde_json::from_str(&s.command("save")).unwrap();
+        assert!(e["error"].as_str().unwrap().contains("is a link"), "{}", e);
+        assert_eq!(std::fs::read(real.join("live/omasim.toml")).ok(), before);
+    }
+
+    #[test]
+    fn a_full_stuck_file_still_gives_its_newest_records() {
+        let tmp = tempdir::TempDir::new();
+        let p = tmp.0.join("stuck");
+        let mut text = String::new();
+        while (text.len() as u64) < 3 * STUCK_FILE_MAX {
+            text.push_str("old-mark\t1\n");
+        }
+        text.push_str("new-mark\t99\n");
+        std::fs::write(&p, &text).unwrap();
+        let b = stuck_tail(&p).unwrap();
+        assert!(b.len() as u64 <= STUCK_FILE_MAX);
+        let t = String::from_utf8(b).unwrap();
+        assert!(t.starts_with("old-mark\t1\n") && t.ends_with("new-mark\t99\n"));
+        // A link is never read.
+        std::os::unix::fs::symlink(&p, tmp.0.join("link")).unwrap();
+        assert!(stuck_tail(&tmp.0.join("link")).is_none());
+    }
+
     mod tempdir {
         pub struct TempDir(pub std::path::PathBuf);
         impl TempDir {
@@ -3340,6 +3926,29 @@ mod tests {
     }
 
     #[test]
+    fn hand_edits_to_the_installed_theme_reach_the_active_copy() {
+        let Some((tmp, mut s)) = theme_state() else {
+            return;
+        };
+        let installed = tmp.0.join("themes/test-theme/live");
+        let live = tmp.0.join("theme/live");
+        s.mirror_installed(); // the first look only notes what's there
+        std::fs::write(installed.join("omasim.toml"), "[defaults]\nspeed = 0.5\n").unwrap();
+        std::fs::write(installed.join("99-new.formation.js"), "target.set(i, 0, 0);\n").unwrap();
+        let gone = std::fs::read_dir(&installed)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.ends_with(".formation.js") && n != "99-new.formation.js")
+            .unwrap();
+        std::fs::remove_file(installed.join(&gone)).unwrap();
+        s.mirror_installed();
+        assert_eq!(std::fs::read_to_string(live.join("omasim.toml")).unwrap(), "[defaults]\nspeed = 0.5\n");
+        assert!(live.join("99-new.formation.js").is_file());
+        assert!(!live.join(&gone).exists());
+    }
+
+    #[test]
     fn commands_against_theme() {
         let Some((_tmp, mut s)) = theme_state() else {
             return;
@@ -3392,7 +4001,9 @@ mod tests {
         let loaded_gen = s.export_gen;
         let seed = s.loaded.as_ref().unwrap().seed;
         assert!(seed > 0.0 && seed < 1.0);
-        s.command("set const.arms 5");
+        let code = std::fs::read_to_string(s.live_dir().join(&s.exports[s.index])).unwrap();
+        let name = code.split("const ").nth(1).and_then(|r| r.split(" = ").next()).unwrap().to_string();
+        s.command(&format!("set const.{} 5", name));
         assert!(s.export_gen > loaded_gen);
         assert_eq!(
             s.loaded.as_ref().unwrap().seed,
@@ -3445,7 +4056,7 @@ mod tests {
         s.command("set density 150");
         assert_eq!(s.export_gen, was);
         // Loaded again, it's given room for 150%.
-        s.command("set const.arms 6");
+        s.command(&format!("set const.{} 6", name));
         let ex = s.loaded.as_ref().unwrap();
         assert!(ex.count.abs_diff(full * 3 / 4 * 9 / 4) <= 1, "{}", ex.count);
         s.command("reset");
@@ -3804,7 +4415,20 @@ mod tests {
         // Importing it again is refused; so is code Omasim can't draw.
         let st: Value =
             serde_json::from_str(&s.command(&format!("import {}", code.display()))).unwrap();
-        assert!(st["error"].as_str().unwrap().contains("already"));
+        assert!(st["error"].as_str().unwrap().contains("already has this formation"));
+        // Another formation with the same name is numbered, as a copy is.
+        std::fs::write(
+            &code,
+            "if (i === 0) { setInfo(\"Spinning Ring\", \"x\"); }\nconst a = i / count * 6.2831853 - time;\ntarget.set(Math.cos(a) * 30, 0, Math.sin(a) * 30);\n",
+        )
+        .unwrap();
+        let st: Value =
+            serde_json::from_str(&s.command(&format!("import {}", code.display()))).unwrap();
+        assert_eq!(st["imported"], format!("{}-spinning-ring-1", total + 1).as_str(), "{}", st);
+        for d in ["theme/live", "themes/test-theme/live"] {
+            std::fs::remove_file(tmp.0.join(d).join(format!("{}-spinning-ring-1.formation.js", total + 1))).unwrap();
+        }
+        s.reload();
         std::fs::write(&code, "not a formation").unwrap();
         let st: Value =
             serde_json::from_str(&s.command(&format!("import {}", code.display()))).unwrap();
@@ -3908,7 +4532,12 @@ mod tests {
         let st: Value = serde_json::from_str(&s.command("set density 50")).unwrap();
         assert_eq!(st["options"]["density"], 50.0);
         assert_eq!(s.export_gen, was, "resolution is drawn live too");
+        // A constant the formation doesn't have is refused.
+        assert!(s.command("set const.anything 1").contains("has no constant anything"));
         // A const change rebuilds it with the frames it had (not decoded again).
+        let path = s.live_dir().join(&s.exports[s.index]);
+        let code = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{}\nconst anything = 0;\n", code)).unwrap();
         s.command("set const.anything 1");
         assert!(s.export_gen > was);
         assert!(std::sync::Arc::ptr_eq(
@@ -4089,6 +4718,23 @@ mod tests {
             "Picture_1 and _2 are taken: {}",
             st
         );
+        // The copies line up after the original in the order they were made.
+        let names: Vec<String> = st["formations"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
+        let at = names.iter().position(|f| *f == pic).unwrap();
+        assert_eq!(
+            names[at + 1..at + 4].to_vec(),
+            vec![copy.clone(), format!("{}-picture-2", n + 1), format!("{}-picture-3", n + 2)],
+            "{names:?}"
+        );
+        // Two formations shown with one name: neither is picked by it.
+        for f in s.exports.clone().iter().filter(|f| export::stem(f).contains("picture-")) {
+            s.titles.insert(f.clone(), "Twin".into());
+        }
+        assert_eq!(s.resolve("Twin"), None);
+        s.reload();
+        // A formation goes by the name the panel shows, too.
+        assert!(s.command("goto picture_2").contains("\"current\""));
+        assert_eq!(s.current_name(), format!("{}-picture-2", n + 1));
         // Adjustments not saved yet come along too: the copy looks as the original did.
         s.command(&format!("goto {}", pic));
         s.command("set zoom 30");
@@ -4118,4 +4764,79 @@ mod tests {
         assert!(err(&mut s, "set zoom 12 nothing-here").contains("no formation"));
         assert!(err(&mut s, "duplicate nothing-here").contains("no formation"));
     }
+
+    fn add_formation(tmp: &Path, name: &str, text: &str) {
+        for d in ["theme/live", "themes/test-theme/live"] {
+            std::fs::write(tmp.join(d).join(name), text).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_import_never_reads_frames_a_theme_points_outside_live() {
+        let Some((tmp, mut s)) = theme_state() else { return };
+        add_formation(&tmp.0, "50-evil.formation.js", "// @name Evil\n// @frames ../../outside.frames.png\ntarget.set(i, 0, 0);\n");
+        s.reload();
+        let code = tmp.0.join("incoming.formation.js");
+        std::fs::write(&code, "// @name Evil\ntarget.set(i, 0, 0);\n").unwrap();
+        // Outside live/ (or a FIFO there, which would hang a plain read): never read, so
+        // the answer is the same whatever is there.
+        std::fs::write(tmp.0.join("outside.frames.png"), b"CANARY").unwrap();
+        let r = s.command(&format!("import {}", code.display()));
+        assert!(r.contains("already has this formation"), "{}", r);
+        std::fs::remove_file(tmp.0.join("outside.frames.png")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(tmp.0.join("outside.frames.png")).status().unwrap().success());
+        let r = s.command(&format!("import {}", code.display()));
+        assert!(r.contains("already has this formation"), "{}", r);
+    }
+
+    #[test]
+    fn an_import_is_checked_against_every_numbered_copy() {
+        let Some((tmp, mut s)) = theme_state() else { return };
+        // Pic itself differs (another picture once); Pic_1 is the same as what comes in.
+        add_formation(&tmp.0, "50-pic.formation.js", "// @name Pic\nconst k = 1;\ntarget.set(i, 0, 0);\n");
+        add_formation(&tmp.0, "51-pic-1.formation.js", "// @name Pic_1\nconst k = 2;\ntarget.set(i, 0, 0);\n");
+        s.reload();
+        let code = tmp.0.join("incoming.formation.js");
+        std::fs::write(&code, "// @name Pic\nconst k = 2;\ntarget.set(i, 0, 0);\n").unwrap();
+        let r = s.command(&format!("import {}", code.display()));
+        assert!(r.contains("already has this formation: 51-pic-1"), "{}", r);
+        // Something new by that name is numbered on.
+        std::fs::write(&code, "// @name Pic\nconst k = 3;\ntarget.set(i, 0, 0);\n").unwrap();
+        let r: Value = serde_json::from_str(&s.command(&format!("import {}", code.display()))).unwrap();
+        assert!(r["imported"].as_str().unwrap().ends_with("-pic-2"), "{}", r);
+    }
+
+    #[test]
+    fn slow_frames_count_against_the_formation_drawn() {
+        let Some((_tmp, mut s)) = theme_state() else { return };
+        let current = s.exports[s.index].clone();
+        let pinned = s.exports.iter().find(|f| **f != current).unwrap().clone();
+        let stem = export::stem(&pinned).to_string();
+        assert!(!s.gpu_waits(&stem, 1));
+        assert!(s.gpu_waits(&stem, 1));
+        assert!(s.unsupported.iter().any(|(f, _)| *f == pinned));
+        assert!(s.exports.contains(&current), "the rotation's own stays");
+        // Slow frames far apart, or in different formations, don't add up.
+        let cur = export::stem(&current).to_string();
+        assert!(!s.gpu_waits(&cur, 1));
+        s.slow_last.as_mut().unwrap().1 -= SLOW_WINDOW;
+        assert!(!s.gpu_waits(&cur, 1), "a second slow frame long after the first");
+        let other = s.exports.iter().find(|f| **f != current).unwrap().clone();
+        assert!(!s.gpu_waits(export::stem(&other), 1), "another formation's");
+        assert!(s.exports.contains(&current));
+    }
+
+    #[test]
+    fn an_unplugged_monitor_can_be_put_back_on_the_rotation() {
+        let Some((_tmp, mut s)) = theme_state() else { return };
+        let f = export::stem(&s.exports[0]).to_string();
+        for c in [&mut s.file_config, &mut s.config] {
+            c.mirror = false;
+            c.screen_formations = vec![("HDMI-A-1".into(), f.clone())];
+        }
+        s.outputs = vec!["eDP-1".into()];
+        assert!(!s.command("screen HDMI-A-1 follow").contains("no monitor called"));
+        assert!(s.command(&format!("screen HDMI-A-2 {}", f)).contains("no monitor called"));
+    }
+
 }

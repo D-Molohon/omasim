@@ -2,26 +2,28 @@
 name = "omasim"
 version = "1.2.0"
 edition = "2024"
+# The oldest Rust it is built and tested with (Arch's rust package at release time).
+rust-version = "1.99"
 authors = ["D-Molohon"]
 repository = "https://github.com/D-Molohon/omasim"
 license = "MIT"
 
 [dependencies]
-ash = "0.38"
-naga = { version = "30.0.2", features = ["wgsl-in", "spv-out"] }
-bytemuck = { version = "1.25.2", features = ["derive"] }
-png = "0.18.1"
-serde_json = "1.0.154"
-smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] }
-wayland-client = { version = "0.31.14", features = ["system"] }
-wayland-protocols = { version = "0.32", features = ["client"] }
-gif = "0.14.2"
-zune-jpeg = "0.5.15"
-image-webp = "0.2.4"
-resvg = "0.50.0"
-flate2 = "1.1.11"
-weezl = "0.1.12"
-fax = "0.2.7"
+ash = "=0.38.0"
+naga = { version = "=30.0.2", features = ["wgsl-in", "spv-out"] }
+bytemuck = { version = "=1.25.2", features = ["derive"] }
+png = "=0.18.1"
+serde_json = "=1.0.154"
+smithay-client-toolkit = { version = "=0.21.1", default-features = false, features = ["calloop"] }
+wayland-client = { version = "=0.31.15", features = ["system"] }
+wayland-protocols = { version = "=0.32.13", features = ["client"] }
+gif = "=0.14.2"
+zune-jpeg = "=0.5.15"
+image-webp = "=0.2.4"
+resvg = "=0.50.0"
+flate2 = "=1.1.11"
+weezl = "=0.1.12"
+fax = "=0.2.7"
 
 [dev-dependencies]
-png = "0.18.1"
+png = "=0.18.1"

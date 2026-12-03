@@ -40,8 +40,14 @@ pictures and GIFs into formations (see [Pictures and GIFs](#pictures-and-gifs)),
   share a budget per particle per frame (4096 steps at most, fewer for code that costs
   more per step), so a formation someone shares can't hang the GPU, and code too big or
   too deeply nested to run safely is refused.
-  Formations that use something the translator doesn't cover (classes, `switch`, custom
-  shaders or post passes) are listed with the reason and left out of the rotation.
+  Formations in a theme that use something the translator doesn't cover (classes,
+  `switch`, custom shaders or post passes) are listed with the reason and left out of the
+  rotation; importing one is refused with the reason. A formation that still keeps the
+  GPU busy for over 2 s a frame on your machine is left out too, until its file changes,
+  and if the GPU gets stuck on one (or the driver resets it after a slow frame) the
+  service restarts without it. If the GPU stops responding three times in 10 minutes,
+  Omasim stops for good, as the trouble is then the GPU: `systemctl --user restart omasim`
+  tries again.
 - Frames follow the display: Omasim draws on every Nth refresh (N = refresh / fps) and
   sleeps between them. Each frame goes to Hyprland with the time it may be shown from
   (Vulkan present timing), so Hyprland composites the screen once per frame, and it's
@@ -52,8 +58,10 @@ pictures and GIFs into formations (see [Pictures and GIFs](#pictures-and-gifs)),
   `pause_on_battery = true`. owe's still shows instead.
 - Formations rotate every `interval` seconds, in the theme's order, skipping any you've
   turned off. When the rotation moves on, the particles fly from one formation into the
-  next. Changes to `omasim.toml` or `live/` apply within a second, and a theme switch takes
-  effect immediately.
+  next. Changes to `omasim.toml` or `live/` apply within a second, whether made in the
+  installed theme (`~/.config/omarchy/themes/<theme>/live`, copied over to the active copy)
+  or the active copy itself, and a theme switch takes effect immediately. A theme looks at
+  its first 500 formation files.
 - `omasim-screensaver` fades the wallpaper's formation in over everything: an overlay
   above the windows and the bar on each screen, drawn from the same simulation as the
   wallpaper, so it starts from exactly what's on screen and fades in over 2.5 s. A hidden
@@ -93,18 +101,21 @@ cut-out keeps its shape.
   100% (import it again for more).
 
 PNG (still or animated), JPEG, GIF, WebP (still or animated), SVG, BMP, ICO, TGA, TIFF, QOI
-and PNM all work, and so do short videos (MP4, MOV, WebM, MKV, AVI) if ffmpeg is
-installed, as Omarchy has it: shrunk to 640 dots across at most, up to 30 frames a second,
-without sound. An SVG is drawn large whatever size it says, so even an icon has detail to
+and PNM all work, and so do short videos (MP4, MOV, WebM, MKV, AVI), through the system's
+ffmpeg (9.0 or newer, which the package installs): shrunk to 640 dots across at most, up to 30 frames a second,
+without sound. A video that ends early (cut off, or damaged partway) is refused rather than
+added short. An SVG is drawn large whatever size it says, so even an icon has detail to
 spare; it may not reach outside itself, so pictures it links to by path aren't read
-(embedded ones are). An icon gives its largest picture, and a TIFF its first full-size
+(embedded ones are, but not SVGs inside SVGs), and it may hold up to 10,000 characters of
+text (more takes minutes to lay out: convert long text to outlines). An icon gives its largest picture, and a TIFF its first full-size
 page, whatever's inside: strips or tiles, any bit depth (floating point too), palette,
 CMYK, YCbCr or L\*a\*b\* colour, with alpha, compressed with LZW, Deflate, PackBits, JPEG,
 WebP or fax (ZSTD, LZMA and JPEG XL inside a TIFF aren't read). Omasim reads BMP, ICO,
 TGA, QOI, PNM and TIFF itself.
 
 The result is an ordinary `.formation.js` you can read and edit, with the picture beside it
-as a `.frames.png`; both go into the theme's `live/` folder, and **Delete** in the
+as a `.frames.png` (named after the picture; a second picture of the same name becomes
+`Name_1`, as a copy does); both go into the theme's `live/` folder, and **Delete** in the
 formations view moves both to the trash. An animation is stored at up to 256 colours a
 frame, up to 7,200 frames (two minutes at 60 fps, four at 30), video included. One over
 about 6,300 frames gets slightly fewer dots so it fits the GPU's memory, and Omasim says so.
@@ -379,9 +390,71 @@ them to remove every trace.
 - Not X11, and not other desktops' wallpaper systems.
 - Formations are a subset of JavaScript:
   no strings, objects, classes, `switch`, or code that runs once rather than per particle.
+  A formation's code may be up to 256 KB, and only as long as the GPU's shader compiler
+  takes well under a second over (big tables of numbers count extra); the more work each
+  particle does, the fewer loop turns and then particles it gets, so a frame's work stays
+  bounded. Files in `live/` must be the files themselves (a link there isn't followed,
+  in any theme), named with letters, digits, `-` and `_` (others are listed with the
+  reason).
   Imported formations with custom shaders or extra render passes can't be drawn; Omasim
   lists them with the reason.
 - No audio reactivity, mouse interaction, or text.
+
+### Tested versions
+
+Each release is built and tested with exact versions, and `omasim version` prints what the
+installed one was built with and which ffmpeg it finds:
+
+| What | Tested | How it's held there |
+|---|---|---|
+| Rust | 1.100.1 (releases), 1.99.1 (oldest) | `native/rust-toolchain.toml`; `rust-version` in Cargo.toml |
+| Crates: WebP (`image-webp` 0.2.4), PNG, GIF, JPEG, SVG (`resvg`), TIFF codecs, Vulkan, Wayland | the exact versions in `native/Cargo.lock` | `=` versions in Cargo.toml, and `--locked` builds; they're compiled in, so nothing else is installed for them |
+| ffmpeg (videos) | 9.0.2 | the package depends on `ffmpeg>=2:9.0`; Omasim runs `/usr/bin/ffmpeg` and `/usr/bin/ffprobe` only, and refuses an older one |
+
+ffmpeg's version is a floor, not an exact pin: it's shared with the rest of the system, and
+pinning it would hold back every other upgrade. A newer ffmpeg is used, and `omasim version`
+says it's untested.
+
+### Least privilege
+
+- **The service runs in a sandbox** (`omasim.service`).
+  - It can write only its settings, the themes, their active copy, the trash and the GPU
+    drivers' shader caches (Mesa's and NVIDIA's).
+  - The rest of your home folder isn't visible to it, not even to read. The system is
+    read-only.
+  - It has no network at all (Unix sockets only), no privilege gain (`sudo` can't work
+    from it), no new namespaces, no ptrace, and a system-call filter.
+  - Its memory and task counts are capped.
+  - `systemd-analyze --user security omasim` rates it 1.7 ("OK"); the points left are the
+    GPU itself, the session's sockets, and options a user's own service manager doesn't
+    offer.
+- **ffmpeg runs confined.** Videos are the untrusted files parsed by C code, so each
+  ffmpeg and ffprobe run is confined with Landlock and a seccomp filter. It may read the
+  system's folders and the one video, write no file, and open no socket of any kind (no
+  network), whatever the video holds. A kernel without Landlock runs it as before, still
+  limited to plain file input.
+- **Not a full boundary.** Omasim talks to Hyprland, and Hyprland's IPC can start
+  programs. The sandbox stops a fault in Omasim from writing your files or reaching the
+  network directly; it isn't a wall against everything a compromised wallpaper could ask
+  Hyprland to do.
+
+### Supply chain
+
+- **Builds use only what's pinned.** `bin/build` fetches exactly what `native/Cargo.lock`
+  pins, each crate checked against its recorded checksum, and then builds offline
+  (`--frozen`) with the pinned toolchain.
+- **Builds are reproducible.** The same source gives the same binary in any folder, so a
+  release can be rebuilt and compared.
+- **Installed binaries can be audited.** With `cargo-auditable` installed, the binary
+  carries its dependency list, so `cargo audit bin /usr/bin/omasim` checks an installed
+  copy against advisories published later.
+- **One script checks it all.** `bin/supply-chain` runs the checks before a release (needs
+  `cargo-deny` and `cargo-audit`):
+  - the toolchain is the pinned one, and the lock is complete;
+  - `cargo deny` (`native/deny.toml`): RustSec advisories, yanked versions, permissive
+    licences only, crates.io only, no git dependencies;
+  - `cargo audit`;
+  - with `--rebuild`, two builds in two folders compared byte for byte.
 
 ## Bar widget
 
@@ -411,8 +484,8 @@ them to remove every trace.
   values can go past the slider's ends where Omasim allows, such as a speed of 5. Changes
   stay in memory, marked **unsaved**, until **Save to theme** writes them into
   `live/omasim.toml` (keeping its comments). **Reset** drops every unsaved change, in
-  every formation; **Default** puts every formation and setting at Omasim's defaults (and
-  the formation's own suggestions) until you save, or Reset brings the saved ones back.
+  every formation; **Default** puts every formation and the panel's settings at Omasim's
+  defaults (and the formation's own suggestions) until you save, or Reset brings the saved ones back.
   The frame-rate slider only offers rates that divide the screen's refresh rate (15, 20,
   30 and 60 at 60 Hz), and a typed rate snaps to the nearest of those.
 - **Formations** (click the formation's name or "1 / 7"; the arrow goes back): every
@@ -473,7 +546,7 @@ screens = "mirror"        # "independent": one simulation per monitor
 screen_formations = ""    # independent: "HDMI-A-1=3-breathing-lattice, DP-1=0-star-tunnel"
 gpu = "auto"              # or an id from `omasim gpu`: the GPU that draws (see Choosing a GPU)
 brightness_floor = 0.3    # gain at 0% backlight; 1 at 100%
-hold = false              # the rotation is held (omasim hold); hold_left = seconds left
+hold = false              # the rotation is held (omasim hold); saved with hold_left, its seconds left
 auto_performance = true
 performance_apps = "Steam, Battle.net, Minecraft"   # ! before a name switches it off
 performance_keep_moving = true # performance mode: lighter (true) or a frozen still (false)
@@ -505,7 +578,7 @@ speed = 0.5             # animation speed (0 freezes the formation's motion)
 brightness = 0.9        # gain; < 1 dims for dark themes
 soften_highlights = 0.3 # compresses bright particles (0 = off)
 density = 100           # dots each way, percent: 25 to 200 (the panel's Density)
-jitter = 0              # how much the particles shake: 0 (still) to 1
+jitter = 0              # how much the particles shake: 0 (still) to 1 (10 in experimental mode)
 border = "#f2337f #9b4dff"  # window border gradient while this one shows (optional)
 accent = "#9b4dff"      # the bar's accent while this one shows (optional)
 const.SPREAD = 16       # overrides `const SPREAD = <number>;` in the formation code
@@ -525,6 +598,11 @@ wallpaper is visible, and multiplies each formation's `brightness` by
 expose knobs like `SCALE` or `SPREAD` at the top.
 
 ## Commands
+
+At a terminal, a command says in a line what's showing afterwards (or what went wrong);
+when its output goes to a script or the panel, it's the daemon's JSON status, as
+`omasim status` always gives. A formation is named by its file (`6-conduits`, `conduits`)
+or the name the panel shows (`"Ocean Grid"`).
 
 | Command | Does |
 |---|---|
@@ -547,14 +625,14 @@ expose knobs like `SCALE` or `SPREAD` at the top.
 | `omasim app add\|remove\|enable\|disable NAME` | the programs that turn performance mode on |
 | `omasim rename FORMATION NEW NAME` | rename a formation (up to 20 characters): its files, frames, still, settings and any screen showing it follow |
 | `omasim delete FORMATION` | moves a formation's page and still to the trash and drops its settings |
-| `omasim duplicate FORMATION` | copies a formation, its frames, still and settings, as `Name_1`, right after it |
+| `omasim duplicate FORMATION` | copies a formation, its frames, still and settings, as `Name_1`, right after it (and its earlier copies) |
 | `omasim restore-colors` | put the theme's own border and accent colours back (the service runs it as it stops) |
 | `omasim status` | JSON: theme, formations, current one, paused and why, next switch |
 | `omasim reload` | re-read `live/` and `omasim.toml` |
 | `omasim set KEY VALUE` | adjust the running formation now: `density`, `jitter`, `brightness`, `soften_highlights`, `zoom`, `tilt`, `roll`, `move_x`, `move_y`, `camera_x`, `camera_y`, `camera_z`, `distance`, `height`, `orbit`, `speed`, `const.NAME`, and globally `fps`, `interval`, `dim_with_brightness`, `match_window_colors`, `live_colors`, `pause_blur`, `window_opacity`, `brightness_floor` |
 | `omasim save` | write the adjustments: formation ones to the theme's `live/omasim.toml`, global ones to `~/.config/omasim/config.toml` |
 | `omasim reset` / `omasim reset all` | drop the current formation's unsaved adjustments / every formation's |
-| `omasim defaults` | every formation and setting at Omasim's defaults (and each formation's own suggestions), until `omasim save` |
+| `omasim defaults` | every formation, the panel's settings (frame rate, window opacity, particle shape, brightness and colour following, performance settings) and the interval at Omasim's defaults (and each formation's own suggestions), until `omasim save`; the lock screen, blur, live colours and brightness floor stay as they are |
 | `omasim screensaver` | start the screensaver; `omasim-screensaver` is the idle-service wrapper |
 | `omasim shot FILE PNG` / `omasim bench FILE` | render a formation offscreen / measure its cost |
 

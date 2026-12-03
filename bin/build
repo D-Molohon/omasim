@@ -1,11 +1,26 @@
 #!/bin/bash
 # Build the native daemon into native/target/release/omasim. Uses mise's Rust toolchain when
-# there is one, otherwise cargo from PATH.
+# there is one (rust-toolchain.toml pins the version), otherwise cargo from PATH.
+#
+# Supply chain: the crates are exactly what Cargo.lock pins. They're fetched first, each
+# checked against the checksum the lock records, and the build then runs offline
+# (--frozen), so nothing new can come in during it. Paths are remapped, so the same source
+# and toolchain give the same binary wherever they're built (anyone can rebuild a release
+# and compare). With cargo-auditable installed the binary also carries its dependency
+# list, so an installed copy can be checked against later advisories:
+#   cargo audit bin /usr/bin/omasim
 set -euo pipefail
 cd "$(dirname "$0")/../native"
-if command -v mise >/dev/null 2>&1; then
-  mise exec -- cargo build --release --locked
+run() {
+  if command -v mise >/dev/null 2>&1; then mise exec -- "$@"; else "$@"; fi
+}
+run cargo fetch --locked
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=/omasim/native --remap-path-prefix=$cargo_home=/cargo"
+if command -v cargo-auditable >/dev/null 2>&1; then
+  run cargo auditable build --release --frozen
 else
-  cargo build --release --locked
+  echo "(cargo-auditable isn't installed: building without the embedded dependency list)" >&2
+  run cargo build --release --frozen
 fi
 echo "built $(pwd)/target/release/omasim"
