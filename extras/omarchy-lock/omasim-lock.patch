@@ -1,6 +1,6 @@
 --- a/LockView.qml
 +++ b/LockView.qml
-@@ -19,6 +19,17 @@
+@@ -19,6 +19,24 @@
    property bool loadBackground: true
    property string passwordText: ""
    property bool syncingPasswordText: false
@@ -15,10 +15,17 @@
 +  // Omasim: the colours of the formation behind the field ({ colors, angle }), or null
 +  // for the theme's border.
 +  property var liveBorderGradient: null
-
++  // Omasim: its wallpaper is drawn over the lock, so the lock's own picture stays
++  // unseen: the plain background instead, which is all the first frame of a lock
++  // (drawn before the layers above it) can show.
++  property bool plainBackground: false
++  // Omasim: a still of this screen's wallpaper, made as the lock started, shown in place
++  // of the plain background.
++  property string stillSource: ""
+ 
    readonly property string placeholderText: Commons.I18n.t("lock.enterPassword")
    readonly property int fieldWidth: 381
-@@ -37,9 +48,16 @@
+@@ -37,9 +55,16 @@
      : 1
    readonly property bool showPasswordCursor: inputEnabled && !authenticatingPassword && failureMessage.length === 0
    readonly property bool errorState: failureMessage.length > 0
@@ -33,29 +40,47 @@
 +          gradient: { colors: liveBorderGradient.colors, angle: liveBorderGradient.angle, enabled: true },
 +        })
 +      : themeBorderSpec)
-
+ 
    // A video wallpaper shows its still poster: nothing plays behind the lock.
    readonly property bool video: Util.isVideoPath(root.backgroundPath)
-@@ -104,7 +122,7 @@
-
+@@ -104,11 +129,12 @@
+ 
    Rectangle {
      anchors.fill: parent
 -    color: Commons.Color.background
 +    color: root.fieldOnly ? "transparent" : Commons.Color.background
-
+ 
      BackgroundMedia {
        id: wallpaper
-@@ -122,6 +140,7 @@
+       objectName: "lockWallpaper"
++      visible: !root.plainBackground
+       anchors.fill: parent
+       path: root.loadBackground ? (root.video ? root.videoPosterPath : root.backgroundPath) : ""
+       version: root.backgroundVersion
+@@ -121,7 +147,20 @@
+       decodeSize: Qt.size(width, height)
      }
-
+ 
++    Image {
++      anchors.fill: parent
++      visible: root.plainBackground && status === Image.Ready
++      source: root.plainBackground ? root.stillSource : ""
++      // Loaded before the lock surface's first frame, which is what it's for: the
++      // surface is made as the lock takes hold, and loading in the background left that
++      // frame without it. Hyprland shows the desktop meanwhile.
++      asynchronous: false
++      cache: false
++      fillMode: Image.PreserveAspectCrop
++    }
++
      MultiEffect {
-+      visible: !root.fieldOnly
++      visible: !root.fieldOnly && !root.plainBackground
        anchors.fill: wallpaper
        source: wallpaper
        autoPaddingEnabled: false
-@@ -133,12 +152,25 @@
+@@ -133,12 +172,25 @@
      }
-
+ 
      MouseArea {
 +      enabled: !root.fieldOnly
        anchors.fill: parent
@@ -63,7 +88,7 @@
        onClicked: { root.wakeRequested(); root.forcePasswordFocus() }
        onPositionChanged: root.wakeRequested()
      }
-
+ 
 +    // Omasim: a dark plate just around the field over the live wallpaper, so the
 +    // field reads at any brightness.
 +    Rectangle {
@@ -79,17 +104,20 @@
      BorderSurface {
        id: inputField
        width: root.fieldWidth
-@@ -148,6 +180,7 @@
+@@ -148,6 +200,10 @@
        borderSpec: root.inputBorderSpec
        radius: Style.cornerRadius
        clip: true
-+      opacity: root.fieldShown ? 1 : 0
-
++      // Omasim: the lock surface's own field stays unseen under its mirror over the
++      // wallpaper (it still takes the keyboard), so the moment before the wallpaper goes
++      // over the lock doesn't show it.
++      opacity: root.fieldShown && !(root.plainBackground && !root.fieldOnly) ? 1 : 0
+ 
        TextInput {
          id: passwordInput
 --- a/Service.qml
 +++ b/Service.qml
-@@ -47,6 +47,51 @@
+@@ -47,6 +47,88 @@
    property int knownScreenCount: 0
    property bool previewVisible: false
    property string enteredPassword: ""
@@ -108,6 +136,17 @@
 +  // failed attempt shows the theme's error border whatever this holds.
 +  property var liveBorder: null
 +  property real liveBorderAt: 0
++  // Omasim says it draws the lock screen (the omasimDrawing IPC call below, every
++  // 30 s): the lock surface shows its plain background rather than the picture. Lapses
++  // 90 s after the last call, so a stopped Omasim gets the picture back.
++  property bool omasimDrawing: false
++  // Omasim: each screen's still for the lock (see LockView.stillSource), by screen name.
++  property var omasimStills: ({})
++  Timer {
++    id: omasimDrawingTimer
++    interval: 90000
++    onTriggered: root.omasimDrawing = false
++  }
 +
 +  function parseLiveBorder(text) {
 +    if (typeof text !== "string" || text.length > 64) return null
@@ -126,7 +165,33 @@
 +    return liveBorder ? "ok" : "theme"
 +  }
 +
-+  onFieldPanelOpenChanged: if (!fieldPanelOpen) liveBorder = null
++  onFieldPanelOpenChanged: if (!fieldPanelOpen) { liveBorder = null; liveBorders = ({}) }
++
++  // Omasim: each screen's field border from its own screen's colours (omasimBorderOn),
++  // by screen name, with when each was heard: dropped 4 s after the last.
++  property var liveBorders: ({})
++  property var liveBordersAt: ({})
++  function takeLiveBorderOn(screen, text) {
++    var gradient = fieldPanelOpen ? parseLiveBorder(text) : null
++    var next = Object.assign({}, liveBorders)
++    var at = Object.assign({}, liveBordersAt)
++    if (gradient) { next[screen] = gradient; at[screen] = Date.now() }
++    else { delete next[screen]; delete at[screen] }
++    liveBordersAt = at
++    liveBorders = next
++    return gradient ? "ok" : "theme"
++  }
++  Timer {
++    interval: 1000
++    repeat: true
++    running: Object.keys(root.liveBorders).length > 0
++    onTriggered: {
++      var next = {}
++      for (var k in root.liveBorders)
++        if (Date.now() - (root.liveBordersAt[k] || 0) <= 4000) next[k] = root.liveBorders[k]
++      if (Object.keys(next).length !== Object.keys(root.liveBorders).length) root.liveBorders = next
++    }
++  }
 +
 +  Timer {
 +    interval: 1000
@@ -141,10 +206,10 @@
    property string pendingPassword: ""
    property string failureMessage: ""
    property int failedAttempts: 0
-@@ -234,8 +279,21 @@
+@@ -234,8 +316,21 @@
      return true
    }
-
+ 
 +  function wakeField() {
 +    if (Date.now() - fieldLockedAt < 1500) return
 +    fieldAwake = true
@@ -160,26 +225,26 @@
    function finishUnlock() {
      if (!root.currentlyLocked()) return
 +    fieldAwake = false
-
+ 
      lockRequested = false
      pendingSessionLock = false
-@@ -255,6 +313,7 @@
+@@ -255,6 +350,7 @@
    }
-
+ 
    function runWake() {
 +    displayBlanked = false
      if (!wakeProcess.running) wakeProcess.running = true
      if (lockRequested) armBlankTimer()
      resumeFingerprint()
-@@ -349,6 +408,7 @@
+@@ -349,6 +445,7 @@
    }
-
+ 
    function runBlank() {
 +    displayBlanked = true
      pauseFingerprint()
      if (!blankProcess.running) blankProcess.running = true
    }
-@@ -471,6 +531,10 @@
+@@ -471,6 +568,10 @@
      onSecureStateChanged: {
        root.logEvent("secure=" + secure)
        if (secure) {
@@ -190,17 +255,19 @@
          root.pendingSessionLock = false
          sessionLockStabilizeTimer.stop()
          pendingSessionLockTimer.stop()
-@@ -522,12 +586,79 @@
+@@ -522,12 +623,99 @@
          onPasswordTextEdited: function(password) { root.enteredPassword = password }
          onSubmitPassword: function(password) { root.submitPassword(password) }
          onClearFailureRequested: root.failureMessage = ""
 -        onWakeRequested: root.runWake()
 +        onWakeRequested: { root.runWake(); root.wakeField() }
-       }
-
-     }
-   }
-
++        plainBackground: root.omasimDrawing
++        stillSource: lockSurface.screen ? (root.omasimStills[lockSurface.screen.name] || "") : ""
++      }
++
++    }
++  }
++
 +  // Omasim: the password field drawn above the live wallpaper, which Omasim's
 +  // `lock_screen` setting draws over the lock screen. Hyprland's `above_lock` layer rule
 +  // (set by Omasim for this namespace and its own) puts it there; it takes no input.
@@ -226,8 +293,10 @@
 +      LockView {
 +        anchors.fill: parent
 +        fieldOnly: true
-+        fieldShown: root.fieldShown
-+        liveBorderGradient: root.liveBorder
++        // Only once locked: until then this layer is over the desktop, and the field
++        // still awake from the last unlock showed there as the lock was asked for.
++        fieldShown: root.fieldShown && sessionLock.secure
++        liveBorderGradient: root.liveBorders[modelData.name] || root.liveBorder
 +        loadBackground: false
 +        fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
 +        fingerprintUnavailable: root.fingerprintUnavailable
@@ -236,10 +305,10 @@
 +        failedAttempts: root.failedAttempts
 +        inputEnabled: false
 +        passwordText: root.enteredPassword
-+      }
+       }
 +    }
 +  }
-+
+ 
 +  // Omasim: a backdrop between the live wallpaper and the field. It darkens the
 +  // wallpaper while the field shows, so the field stands out even over the brightest
 +  // formation, coming and going with it at once (a fade's first frame, waking from a
@@ -265,14 +334,30 @@
 +        color: "black"
 +        opacity: root.fieldShown ? 0.85 : 0
 +      }
-+    }
+     }
+   }
+ 
++  // Omasim: says the lock surface is up, by opening (an invisible layer, below the lock,
++  // that Omasim hears of through Hyprland): only then does Omasim lift the wallpaper over
++  // the lock. Lifted earlier, Hyprland left it out of the desktop it draws until the
++  // lock's first frame, and the wallpaper went missing for that frame.
++  PanelWindow {
++    visible: sessionLock.secure && root.omasimDrawing
++    implicitWidth: 1
++    implicitHeight: 1
++    color: "transparent"
++    WlrLayershell.namespace: "omasim-lock-ready"
++    WlrLayershell.layer: WlrLayer.Background
++    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
++    exclusionMode: ExclusionMode.Ignore
++    mask: Region {}
 +  }
 +
    PanelWindow {
      id: previewWindow
      // Right-to-left languages read this window mirrored.
-@@ -766,7 +897,9 @@
-
+@@ -766,7 +954,9 @@
+ 
    Timer {
      id: idleBlankTimer
 -    readonly property int idleMs: 5000
@@ -282,13 +367,34 @@
      // A resume reaches this as soon as the kernel thaws, seconds before the
      // panel lights (on NVIDIA it waits out a VT switch and a modeset), so the
      // idle run-up blanked the lock just as it appeared.
-@@ -911,6 +1044,11 @@
+@@ -911,6 +1101,32 @@
        return "ok"
      }
-
+ 
 +    // Omasim: the field border's live colours (see liveBorder).
 +    function omasimBorder(spec: string): string {
 +      return root.takeLiveBorder(spec)
++    }
++
++    // Omasim: one screen's field border colours (see liveBorders).
++    function omasimBorderOn(screen: string, spec: string): string {
++      return root.takeLiveBorderOn(screen, spec)
++    }
++
++    // Omasim: a screen's still for the lock (see omasimStills).
++    function omasimStill(screen: string, url: string): string {
++      var next = Object.assign({}, root.omasimStills)
++      next[screen] = url
++      root.omasimStills = next
++      return "ok"
++    }
++
++    // Omasim: it draws the lock screen ("1") or not ("0"; see omasimDrawing).
++    function omasimDrawing(on: string): string {
++      root.omasimDrawing = on === "1"
++      if (root.omasimDrawing) omasimDrawingTimer.restart()
++      else omasimDrawingTimer.stop()
++      return "ok"
 +    }
 +
      function hidePreview(): string {

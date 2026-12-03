@@ -338,6 +338,13 @@ pub struct State {
     /// its config).
     locked: bool,
     above_lock: Option<bool>,
+    /// The patched lock's surface is up (its omasim-lock-ready layer opened): see
+    /// `lock_rule_wanted`. Cleared with `lock_field_seen`.
+    lock_up: bool,
+    /// Each screen makes a still of its frame for the lock (see `lock_still_wanted`):
+    /// asked for as the lock's field opens, numbered so each screen makes it once.
+    lock_still_seq: u64,
+    lock_still_at: Option<Instant>,
     /// How many of the lock screen plugin's field panels are open, one per monitor: a
     /// lock is starting or on, with the displays on (they open as a lock is asked for and
     /// as the lock screen wakes, and close as the displays blank and on unlocking).
@@ -529,6 +536,9 @@ impl State {
             lock_field_seen: false,
             lock_plugin_ok: false,
             lock_plugin_asked: None,
+            lock_up: false,
+            lock_still_seq: 0,
+            lock_still_at: None,
             lock_woke: None,
             owe_fast_until: None,
             loaded_at: Instant::now(),
@@ -1125,16 +1135,16 @@ impl State {
     /// that failed to load after an update) it never opens, so the wallpaper stays under
     /// the lock and its own password field shows: the lock never goes fieldless.
     fn sync_lock_screen(&mut self) {
-        // Asked every 30 s while unlocked (a socket call; the answer doesn't change while
-        // locked): an Omarchy update or the lock screen switched off shows up within that.
-        if self.config.lock_screen
-            && self.active()
-            && !self.locked
-            && !cfg!(test)
-            && self.lock_plugin_asked.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
-        {
+        // Every 5 s (a socket call; a restarted shell has forgotten), the patched lock is told Omasim draws the lock
+        // screen, so its own surface shows a plain background rather than its picture:
+        // Hyprland draws the first frame of a lock before the layers above it, and that
+        // frame showed the picture. It lapses 90 s after the last call. Only the patched
+        // lock answers the call, which also says whether the lock is it.
+        let refresh = self.lock_plugin_asked.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+        if self.config.lock_screen && !cfg!(test) && refresh {
             self.lock_plugin_asked = Some(Instant::now());
-            self.lock_plugin_ok = crate::colors::shell_call(&["lock", "omasimBorder", ""]);
+            let on = if self.active() { "1" } else { "0" };
+            self.lock_plugin_ok = crate::colors::shell_call(&["lock", "omasimDrawing", on]);
         }
         let want = self.lock_rule_wanted();
         if self.above_lock == Some(want) || cfg!(test) {
@@ -1145,12 +1155,42 @@ impl State {
         }
     }
 
-    /// The wallpaper goes over the lock with the patched lock: already, when the shell's
-    /// lock is known to be it, so locking shows it from the first frame (lifted only as
-    /// the field opened, the stock lock and its field flashed first); otherwise once its
-    /// field has opened. A lock that's neither never has the wallpaper over it.
+    /// The wallpaper goes over the lock once the patched lock's surface is up, showing the
+    /// still of the wallpaper made as it locked (see `lock_still_wanted`). Not before:
+    /// between the session locking and the lock surface's first frame, Hyprland draws the
+    /// desktop without the layers lifted over the lock, so lifted early the wallpaper went
+    /// missing for that frame (the background, or black, flashed); not lifted, it's drawn
+    /// as ever. A patched lock that never says it's up (an older patch) has it 1.5 s after
+    /// its field opened; a lock without that field (the stock one) never.
     fn lock_rule_wanted(&self) -> bool {
-        self.config.lock_screen && self.active() && (self.lock_plugin_ok || self.lock_field_seen)
+        self.config.lock_screen
+            && self.active()
+            && (self.lock_up
+                || (self.lock_field_seen
+                    && self.lock_woke.is_none_or(|t| t.elapsed() >= Duration::from_millis(1500))))
+    }
+
+    /// The patched lock's surface is up: the wallpaper goes over it.
+    pub fn lock_surface_up(&mut self) {
+        if self.lock_field_seen {
+            self.lock_up = true;
+            self.sync_lock_screen();
+        }
+    }
+
+    /// Whether a screen, having made still `made` last, should make one of this frame for
+    /// the lock, and its number. The field opens about half a second before the lock takes
+    /// hold, and Hyprland draws the lock's first frame with only the lock surface (none of
+    /// the layers lifted above it): the patched lock shows this still there, so that frame
+    /// is the wallpaper as it was rather than a flash of the plain background. Asked for 2 s,
+    /// so a screen that comes back later doesn't make one for a lock long taken.
+    pub fn lock_still_wanted(&self, _screen: &str, made: u64) -> Option<u64> {
+        (self.lock_plugin_ok
+            && self.config.lock_screen
+            && self.active()
+            && made != self.lock_still_seq
+            && self.lock_still_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)))
+        .then_some(self.lock_still_seq)
     }
 
     /// One of the lock screen plugin's field panels opened or closed (see `lock_fields`). Opening:
@@ -1163,6 +1203,10 @@ impl State {
         if open {
             // The wallpaper goes over the lock with the field, and stays until unlocked.
             self.lock_field_seen = true;
+            if first {
+                self.lock_still_seq += 1;
+                self.lock_still_at = Some(Instant::now());
+            }
             self.sync_lock_screen();
         }
         self.owe_fast_until = Some(Instant::now() + Duration::from_secs(4));
@@ -3828,6 +3872,7 @@ impl State {
         if !self.locked && fields_gone {
             self.lock_fields = 0;
             self.lock_field_seen = false;
+            self.lock_up = false;
             self.sync_lock_screen();
         }
         let waking = fresh && owe_locked;
@@ -4595,11 +4640,14 @@ mod tests {
         s.config.lock_screen = true;
         assert!(s.active());
         assert!(!s.lock_rule_wanted(), "no field panel: Omarchy's lock as it is");
-        // Two monitors: a field each.
+        // Two monitors: a field each, as the lock is asked for. Not over the lock yet: its
+        // surface isn't up, and lifted now the wallpaper would go missing for a frame.
         s.lock_panel_changed(true);
         s.lock_panel_changed(true);
-        assert!(s.lock_rule_wanted(), "the field is there: the wallpaper goes over the lock");
         assert_eq!(s.lock_fields, 2);
+        assert!(!s.lock_rule_wanted(), "not before the lock surface is up");
+        s.lock_surface_up();
+        assert!(s.lock_rule_wanted(), "the lock is up: the wallpaper goes over it");
         // One monitor dropping off (asleep) or the displays blanking: still over the lock,
         // so waking shows no flash of the stock background.
         s.lock_panel_changed(false);
@@ -4608,12 +4656,17 @@ mod tests {
         assert_eq!(s.lock_fields, 0, "never below zero");
         assert!(s.lock_rule_wanted(), "kept until unlocked");
         s.lock_field_seen = false; // what owe seeing the unlock does
+        s.lock_up = false;
         assert!(!s.lock_rule_wanted());
-        // Known to be the patched lock: over the lock before any field opens, no flash.
-        s.lock_plugin_ok = true;
-        assert!(s.lock_rule_wanted());
-        s.config.lock_screen = false;
+        // Up, with no field seen (a stray layer): nothing.
+        s.lock_surface_up();
+        assert!(!s.lock_rule_wanted());
+        // A patched lock too old to say it's up: 1.5 s after its field opened.
         s.lock_panel_changed(true);
+        assert!(!s.lock_rule_wanted());
+        s.lock_woke = Some(Instant::now() - Duration::from_secs(2));
+        assert!(s.lock_rule_wanted(), "an older patch still gets the wallpaper");
+        s.config.lock_screen = false;
         assert!(!s.lock_rule_wanted(), "lock_screen off: never");
     }
 
@@ -5294,4 +5347,30 @@ mod tests {
         assert!(s.command(&format!("screen HDMI-A-2 {}", f)).contains("no monitor called"));
     }
 
+}
+
+/// Writes a screen's lock still (RGBA8, see `State::lock_still_wanted`) to the session's
+/// runtime folder and hands it to the patched lock. Runs on its own thread.
+pub fn send_lock_still(screen: &str, seq: u64, px: &[u8], w: u32, h: u32) {
+    let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(|d| std::path::PathBuf::from(d).join("omasim")) else {
+        return;
+    };
+    let safe: String = screen.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let path = dir.join(format!("lock-{}.png", safe));
+    let tmp = dir.join(format!(".lock-{}.png.tmp", safe));
+    let written = std::fs::create_dir_all(&dir).is_ok()
+        && std::fs::File::create(&tmp).ok().is_some_and(|f| {
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            enc.write_header().and_then(|mut wr| wr.write_image_data(px)).is_ok()
+        })
+        && std::fs::rename(&tmp, &path).is_ok();
+    if written {
+        let url = format!("file://{}?v={}", path.display(), seq);
+        crate::colors::shell_call(&["lock", "omasimStill", screen, &url]);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

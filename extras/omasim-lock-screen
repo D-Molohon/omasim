@@ -32,7 +32,9 @@ ID=omasim.lock             # the patched lock's plugin id (and its folder's name
 say() { echo "omasim-lock-screen: $*"; }
 fail() { say "$*" >&2; exit 1; }
 notify() { command -v notify-send >/dev/null && notify-send -a Omasim "Omasim lock screen" "$1" 2>/dev/null; true; }
-stock_sums() { (cd "$STOCK" && sha256sum LockView.qml Service.qml); }
+# What a clone was built from: Omarchy's lock files and the patch. Either changing (an
+# Omarchy or an Omasim update) means a rebuild.
+stock_sums() { (cd "$STOCK" && sha256sum LockView.qml Service.qml); sha256sum <"$PATCH" | sed 's/-$/patch/'; }
 
 # The installed clone of Omarchy's lock, if any: its folder.
 clone_dir() {
@@ -184,7 +186,7 @@ check)
     restore_stock
     build_clone
     case $? in
-    0) set_lock_screen "$was"; say "rebuilt on Omarchy's updated lock" ;;
+    0) set_lock_screen "$was"; say "rebuilt on the updated lock" ;;
     *) restore_stock
        notify "Omarchy's lock screen changed and Omasim's patch no longer fits it, so Omarchy's own lock is back. An Omasim update will bring it back."
        fail "Omarchy's lock changed and the patch doesn't fit: Omarchy's own lock is back" ;;
@@ -198,7 +200,7 @@ check)
 status)
   if dir=$(clone_dir) && ours "$dir"; then
     echo "installed: $(clone_id "$dir") ($dir)"
-    [[ $(stock_sums) == "$(cat "$dir/$MARK")" ]] && echo "base: matches Omarchy's lock" || echo "base: Omarchy's lock has changed (run: omasim-lock-screen check)"
+    [[ $(stock_sums) == "$(cat "$dir/$MARK")" ]] && echo "base: matches Omarchy's lock and this Omasim" || echo "base: Omarchy's lock or Omasim's patch has changed (run: omasim-lock-screen check)"
     lock_alive && echo "loaded: yes" || echo "loaded: no"
   else
     echo "not installed (Omarchy's own lock)"

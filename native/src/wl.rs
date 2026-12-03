@@ -150,6 +150,8 @@ struct Head {
     renderer: Option<Renderer>,
     /// What the probe on its way was asked for: the bar's palette, the window borders.
     probe_for: (bool, bool),
+    /// The lock still this screen last made (`State::lock_still_wanted`).
+    still_seq: u64,
     loaded_gen: u64,
     /// The formation showing (its name), so reloading it (a setting changed) keeps the
     /// camera where it had turned to and the formation's clock.
@@ -446,12 +448,14 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
                     }
                     let mut reloaded = false;
                     let mut lock_panel = None;
+                    let mut lock_up = false;
                     while let Some(end) = pending.find('\n') {
                         let line = &pending[..end];
                         // The lock screen plugin's field panel (see daemon.rs).
                         match line {
                             "openlayer>>omasim-lock-field" => lock_panel = Some(true),
                             "closelayer>>omasim-lock-field" => lock_panel = Some(false),
+                            "openlayer>>omasim-lock-ready" => lock_up = true,
                             _ => {}
                         }
                         let event = line.split(">>").next().unwrap_or("");
@@ -473,6 +477,9 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
                     if reloaded {
                         crate::windows::forget_rounding();
                         app.state.hyprland_reloaded();
+                    }
+                    if lock_up {
+                        app.state.lock_surface_up();
                     }
                     if let Some(open) = lock_panel {
                         app.state.lock_panel_changed(open);
@@ -701,6 +708,7 @@ impl App {
                     logical: (0, 0),
                     cb_pending: false,
                     probe_for: (false, false),
+                    still_seq: 0,
                     shown_at: None,
                     intended: None,
                     timer: None,
@@ -1417,6 +1425,21 @@ impl App {
         let mut slow = crate::vk::SLOW.swap(0, std::sync::atomic::Ordering::Relaxed);
         if slow == 0 && started.elapsed() >= crate::vk::SLOW_WAIT {
             slow = 1;
+        }
+        // A still of this frame for the lock to show as it takes hold (see
+        // `State::lock_still_wanted`): drawn again offscreen without moving the simulation
+        // on, and written out on a thread so no frame waits for the encoding.
+        let name = self.heads[i].name.clone();
+        if let Some(seq) = self.state.lock_still_wanted(&name, self.heads[i].still_seq) {
+            self.heads[i].still_seq = seq;
+            let q = FrameParams { time: p.time, dt: 0.0, step_hz: p.step_hz, view_proj: p.view_proj, gain: p.gain, k: p.k };
+            match r.snapshot(&q) {
+                Ok(px) => {
+                    let (w, hgt) = r.size();
+                    std::thread::spawn(move || crate::daemon::send_lock_still(&name, seq, &px, w, hgt));
+                }
+                Err(e) => eprintln!("omasim: lock still for {}: {}", name, e),
+            }
         }
         let px = r.take_probe();
         self.heads[i].renderer = Some(r);

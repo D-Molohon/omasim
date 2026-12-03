@@ -2250,6 +2250,11 @@ impl Renderer {
         )
     }
 
+    /// The size frames are drawn at (`snapshot`'s pixels).
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     /// Draws a frame offscreen and returns it as RGBA8 pixels (screenshots and tests).
     pub fn snapshot(&mut self, p: &FrameParams) -> Result<Vec<u8>, String> {
         let (w, h) = (self.width, self.height);

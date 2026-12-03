@@ -158,8 +158,8 @@ impl Worker {
 struct State {
     /// Per window address: the last fit (for smoothing) and the Lua last sent.
     windows: HashMap<String, WinBorder>,
-    /// The lock screen field's border, and when the plugin last heard.
-    lock: Option<(Border, Instant)>,
+    /// Per screen: the lock screen field's border, and when the plugin last heard.
+    lock: HashMap<String, (Border, Instant)>,
     /// Hyprland's monitors and windows, when they were asked for, at which event count.
     layout: Option<(Instant, u64, Layout)>,
     trace: Option<bool>,
@@ -963,21 +963,20 @@ impl State {
         let (sx, sy) = (w as f64 / mon.w, h as f64 / mon.h);
         let (x0, y0) = ((mon.w - fw) / 2.0, (mon.h - fh) / 2.0);
         let rect = [x0 * sx, y0 * sy, (x0 + fw) * sx, (y0 + fh) * sy];
-        let line = match fit_keeping(px, w, h, rect, self.lock.as_ref().map(|(b, _)| b.fit.angle)) {
+        let prev = self.lock.get(head);
+        let line = match fit_keeping(px, w, h, rect, prev.map(|(b, _)| b.fit.angle)) {
             Some(f) => {
-                let mut b = Border::update(self.lock.as_ref().map(|(b, _)| b), f, now);
+                let mut b = Border::update(prev.map(|(b, _)| b), f, now);
                 let stops = b.fit.vivid_stops();
-                let beat = self
-                    .lock
-                    .as_ref()
-                    .is_none_or(|(_, t)| now.duration_since(*t) >= LOCK_BEAT);
+                let heard = prev.map(|(_, t)| *t);
+                let beat = heard.is_none_or(|t| now.duration_since(t) >= LOCK_BEAT);
                 if !b.changed(b.fit.angle, &stops, now) && !beat {
-                    self.lock = Some((b, self.lock.as_ref().map_or(now, |(_, t)| *t)));
+                    self.lock.insert(head.to_string(), (b, heard.unwrap_or(now)));
                     return;
                 }
                 let line = b.fit.vivid();
                 b.sent = Some((b.fit.angle, stops, now));
-                self.lock = Some((b, now));
+                self.lock.insert(head.to_string(), (b, now));
                 line
             }
             // Nothing drawn behind the field (the dark heart of a tunnel): the
@@ -1001,7 +1000,7 @@ impl State {
                 None => return,
             },
         };
-        send_lock_border(&line);
+        send_lock_border(head, &line);
     }
 
     fn reset(&mut self) {
@@ -1056,13 +1055,19 @@ fn palette_prop(p: &crate::colors::Palette) -> Option<String> {
 
 /// One call per reading, changed or not: the plugin goes back to the theme's border
 /// when they stop. Runs on the border thread; the socket call gives up after 2 s.
-fn send_lock_border(line: &str) {
-    crate::colors::shell_call(&["lock", "omasimBorder", line]);
+/// Each screen's field takes its own screen's colours: with one border for every
+/// screen, the fields took each screen's in turn. A lock patched before that takes one.
+fn send_lock_border(screen: &str, line: &str) {
+    if !crate::colors::shell_call(&["lock", "omasimBorderOn", screen, line]) {
+        crate::colors::shell_call(&["lock", "omasimBorder", line]);
+    }
 }
 
 /// The lock screen's field back to the theme's border (Omasim stopping).
 pub fn clear_lock_border() {
     crate::colors::shell_call(&["lock", "omasimBorder", ""]);
+    // Omasim no longer draws: the lock shows its picture, the desktop its background.
+    crate::colors::shell_call(&["lock", "omasimDrawing", "0"]);
 }
 
 /// Hyprland's global gradient for a colour option, as `set_prop` takes it.
