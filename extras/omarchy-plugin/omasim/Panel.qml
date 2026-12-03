@@ -233,6 +233,16 @@ Panel {
     return s && s.own && s.palette && s.palette.border && s.palette.border.length ? s.palette : null
   }
   readonly property color accent: root.ownPalette ? root.ownPalette.accent : Commons.Color.accent
+  // Tooltips' borders: the panel's own colour (a screen's formation's), or the theme's.
+  readonly property color tipBorder: root.ownPalette ? root.ownPalette.border[0] : Commons.Color.tooltip.border
+  // A PanelActionButton's tooltip is a child of its own with no colour passed in: it's
+  // found and given the panel's.
+  function tintTip(button) {
+    for (var i = 0; i < button.children.length; i++) {
+      var c = button.children[i]
+      if (c.panelBorder !== undefined) c.panelBorder = Qt.binding(function() { return root.tipBorder })
+    }
+  }
   function shellBorder() {
     return Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, Style.space(2)))
   }
@@ -741,6 +751,7 @@ Panel {
               readonly property bool arrows: root.view !== "apps" && !root.performance && root.status.count > 1
               PanelActionButton {
                 iconText: "󰒮"
+                Component.onCompleted: root.tintTip(this)
                 tooltipText: root.screenTarget !== "" ? strings.t("Previous formation on %1").arg(root.screenTarget) : strings.t("Previous formation")
                 foreground: root.dim
                 hoverColor: root.fg
@@ -750,6 +761,7 @@ Panel {
               }
               PanelActionButton {
                 iconText: "󰒭"
+                Component.onCompleted: root.tintTip(this)
                 tooltipText: root.screenTarget !== "" ? strings.t("Next formation on %1").arg(root.screenTarget) : strings.t("Next formation")
                 foreground: root.dim
                 hoverColor: root.fg
@@ -760,6 +772,7 @@ Panel {
               // Which apps turn performance mode on by themselves.
               PanelActionButton {
                 iconText: "󰁨"
+                Component.onCompleted: root.tintTip(this)
                 tooltipText: strings.t("Auto performance mode: the apps and the low battery that turn it on")
                 foreground: root.view === "apps" || root.status.performance_auto ? root.accent : root.dim
                 hoverColor: root.view === "apps" ? root.accent : root.fg
@@ -768,6 +781,7 @@ Panel {
               // Performance mode: a lighter (or frozen) wallpaper while gaming.
               PanelActionButton {
                 iconText: "󰓅"
+                Component.onCompleted: root.tintTip(this)
                 tooltipText: (root.performance ? strings.t("Leave performance mode: back to the full wallpaper") : strings.t("Performance mode: a lighter or frozen wallpaper, to stay out of a game's way"))
                   + (root.hasBattery ? "\nShift-click: " + (root.performance ? "and never on low battery" : "and always on low battery") : "")
                 foreground: root.performance ? root.accent : root.dim
@@ -949,6 +963,7 @@ Panel {
                   anchors.rightMargin: Style.space(6)
                   anchors.verticalCenter: parent.verticalCenter
                   iconText: armed ? "󰗨" : "󰆴"
+                  Component.onCompleted: root.tintTip(this)
                   tooltipText: armed ? strings.t("Click again to remove %1").arg(modelData.name) : strings.t("Remove from the list")
                   foreground: armed ? Commons.Color.urgent : root.dim
                   hoverColor: armed ? Commons.Color.urgent : root.fg
@@ -1205,6 +1220,7 @@ Panel {
                   spacing: Style.space(2)
                   PanelActionButton {
                     iconText: "󰏫"
+                    Component.onCompleted: root.tintTip(this)
                     tooltipText: strings.t("Rename")
                     foreground: root.renaming === modelData.name ? root.fg : root.dim
                     hoverColor: root.fg
@@ -1212,6 +1228,7 @@ Panel {
                   }
                   PanelActionButton {
                     iconText: "󰆏"
+                    Component.onCompleted: root.tintTip(this)
                     tooltipText: strings.t("Duplicate")
                     foreground: root.dim
                     hoverColor: root.fg
@@ -1219,6 +1236,7 @@ Panel {
                   }
                   PanelActionButton {
                     iconText: "󰁝"
+                    Component.onCompleted: root.tintTip(this)
                     tooltipText: strings.t("Earlier in the rotation")
                     foreground: root.fg
                     hoverColor: root.fg
@@ -1227,6 +1245,7 @@ Panel {
                   }
                   PanelActionButton {
                     iconText: "󰁅"
+                    Component.onCompleted: root.tintTip(this)
                     tooltipText: strings.t("Later in the rotation")
                     foreground: root.fg
                     hoverColor: root.fg
@@ -1236,6 +1255,7 @@ Panel {
                   PanelActionButton {
                     readonly property bool armed: root.armedDelete === modelData.name
                     iconText: armed ? "󰗨" : "󰆴"
+                    Component.onCompleted: root.tintTip(this)
                     tooltipText: armed ? strings.t("Click again to delete %1 (it goes to the trash)").arg(root.titleFor(modelData.name)) : strings.t("Delete this formation")
                     foreground: armed ? Commons.Color.urgent : root.dim
                     hoverColor: armed ? Commons.Color.urgent : root.fg
@@ -1293,6 +1313,7 @@ Panel {
                 foreground: root.fg
                 fontFamily: root.bar.fontFamily
                 bordered: true
+                tooltipBorder: root.tipBorder
                 tooltipText: strings.t("Choose a picture or GIF to turn into a formation")
                 onClicked: if (!parent.busy) { root.importMessage = ""; pickProc.running = true }
               }
@@ -1304,6 +1325,7 @@ Panel {
                 foreground: root.fg
                 fontFamily: root.bar.fontFamily
                 bordered: true
+                tooltipBorder: root.tipBorder
                 tooltipText: strings.t("Copy formation code, a .formation.js file, or a picture or GIF, then click here")
                 onClicked: if (!parent.busy) { root.importMessage = ""; importProc.running = true }
               }
@@ -1814,6 +1836,32 @@ Panel {
               onToggled: root.run(["set", "match_window_colors", checked ? "false" : "true"])
             }
           }
+          // Live: each window's border follows the wallpaper moving behind it, every few
+          // seconds. Off: the colours of the formation on its monitor, as it starts.
+          Item {
+            visible: root.live && !!root.status.match_window_colors
+            width: parent.width
+            implicitHeight: Math.max(liveColorsLabel.implicitHeight, liveColorsSwitch.implicitHeight)
+            Column {
+              id: liveColorsLabel
+              anchors.left: parent.left
+              anchors.right: liveColorsSwitch.left
+              anchors.verticalCenter: parent.verticalCenter
+              PanelSectionHeader {
+                text: strings.t("Live window colours")
+                foreground: root.fg
+                fontFamily: root.bar.fontFamily
+              }
+            }
+            RowSwitch {
+              id: liveColorsSwitch
+              checked: !!root.status.live_colors
+              foreground: root.fg
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              onToggled: root.run(["set", "live_colors", checked ? "false" : "true"])
+            }
+          }
 
           // Which GPU draws, with more than one to choose from. Automatic picks the one the
           // monitors are plugged into (integrated first among those); choosing one switches
@@ -1845,6 +1893,7 @@ Panel {
                 foreground: chosen ? root.accent : root.dim
                 fontFamily: root.bar.fontFamily
                 bordered: chosen
+                tooltipBorder: root.tipBorder
                 tooltipText: strings.t("The GPU your monitors are plugged into; an integrated one first, to save power")
                 onClicked: if (!chosen) root.run(["gpu", "auto"])
               }
@@ -1857,6 +1906,7 @@ Panel {
                   foreground: chosen ? root.accent : root.dim
                   fontFamily: root.bar.fontFamily
                   bordered: chosen
+                  tooltipBorder: root.tipBorder
                   tooltipText: strings.t("%1 · %2").arg(modelData.type).arg(modelData.id) + (modelData.displays ? " · " + strings.t("monitors plugged in") : "")
                   onClicked: if (!chosen) root.run(["gpu", modelData.id])
                 }
@@ -1964,6 +2014,7 @@ Panel {
               bordered: true
               active: !!root.status.unsaved
               opacity: root.status.unsaved ? 1 : 0.4
+              tooltipBorder: root.tipBorder
               tooltipText: strings.t("Write these settings into the theme's live/omasim.toml")
               onClicked: if (root.status.unsaved) root.run(["save"])
             }
@@ -1973,6 +2024,7 @@ Panel {
               foreground: root.fg
               fontFamily: root.bar.fontFamily
               bordered: true
+              tooltipBorder: root.tipBorder
               tooltipText: strings.t("Every formation and setting at its defaults (until you save)")
               onClicked: root.wholeTheme(column, ["defaults"])
             }
@@ -1985,6 +2037,7 @@ Panel {
               fontFamily: root.bar.fontFamily
               bordered: true
               opacity: root.status.unsaved ? 1 : 0.4
+              tooltipBorder: root.tipBorder
               tooltipText: strings.t("Drop every unsaved change: the whole theme as saved")
               onClicked: if (root.status.unsaved) root.wholeTheme(column, ["reset", "all"])
             }
@@ -1995,6 +2048,7 @@ Panel {
               foreground: root.accent
               fontFamily: root.bar.fontFamily
               bordered: true
+              tooltipBorder: root.tipBorder
               tooltipText: strings.t("Leave performance mode: back to the full wallpaper")
               onClicked: root.run(["performance", "off"])
             }

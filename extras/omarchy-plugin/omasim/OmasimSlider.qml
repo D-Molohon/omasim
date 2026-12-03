@@ -214,5 +214,25 @@ Item {
     value: Math.max(row.minimum, Math.min(row.maximum, row.current))
     onMoved: function(v) { if (valueField.activeFocus) valueField.focus = false; row.stepped = NaN; row.moved(v) }
     onReleased: function(v) { row.released(v) }
+    // A drag always ends when the button goes up, wherever the pointer is. The shell's
+    // slider ends one only on its release event: when the panel's scrolling took the
+    // drag (a cancel), or the release was lost, it kept following the pointer. Its mouse
+    // area is told not to give the drag away, and a cancel, or the pointer moving with
+    // the button up, ends it as a release would.
+    function endDrag() {
+      if (!slider.dragging) return
+      slider.dragging = false
+      slider.released(slider.liveValue)
+      slider.liveValue = slider.value
+    }
+    Component.onCompleted: {
+      for (var i = 0; i < slider.children.length; i++) {
+        var a = slider.children[i]
+        if (a.preventStealing === undefined || a.canceled === undefined) continue
+        a.preventStealing = true
+        a.canceled.connect(slider.endDrag)
+        a.positionChanged.connect(function(mouse) { if (!(mouse.buttons & Qt.LeftButton)) slider.endDrag() })
+      }
+    }
   }
 }
