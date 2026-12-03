@@ -197,7 +197,8 @@ const W = {w};             // the dots across the frames hold
 const H = {h};             // and down
 const spacing = {spacing:.4};  // world units between neighbouring dots, with all of them
 const hold = 24;          // seconds for each turn
-const turning = 1;        // 1 turns the picture; 0 keeps it face-on (the panel's Turn)
+const turning = 1;        // 1 turns the picture; 0 holds it where it is (the panel's Turn)
+const turn_clock = 0;     // the turn's own clock: turning, the time it counts from; held, where it holds (Turn sets it)
 const rest = 0.4;         // the share of each turn it rests face-on, first
 const layers = {layers};        // copies of the picture, one behind another: its thickness
 const gap = 3;            // between layers, in dots
@@ -249,9 +250,11 @@ const dim = layers > 1 ? 1 - shade * layer / (layers - 1) : 1;
 
 // Face-on for a while (from the moment it's shown), then one slow turn, easing in and
 // out, every hold seconds. (`omasim still` takes an image formation at hold seconds,
-// face-on after one turn.)
-const phase = (time % hold) / hold;
-const turn = turning * ease((phase - rest) / (1 - rest)) * Math.PI * 2;
+// face-on after one turn.) The turn keeps its own time: held (Turn off), it stops where
+// it is while the picture's frames play on, and carries on from there when it turns again.
+const turned = turning * (time - turn_clock) + (1 - turning) * turn_clock;
+const phase = (((turned % hold) + hold) % hold) / hold;
+const turn = ease((phase - rest) / (1 - rest)) * Math.PI * 2;
 target.set(px * Math.cos(turn) + pz * Math.sin(turn), py, pz * Math.cos(turn) - px * Math.sin(turn));
 
 // Each dot is its pixels: the colour, and clear where the picture is (a cut-out GIF keeps
@@ -264,23 +267,30 @@ size(ca * shown * Math.max(sx, sy) / 0.3 * (layer > 0 ? gap : 1));
     )
 }
 
-/// A picture formation made before it could stop turning, given the switch: `turning`,
-/// which omasim.toml's `const.turning` (the panel's Turn) sets to 0 to keep it face-on.
-/// Only the code read is changed; the file stays as it was. Anything else comes back as is.
+/// The lines that turn a picture, in each form a picture has been made with: the first
+/// (always turning), then with `turning` (Turn), and now with its own clock as well.
+const PHASE: &str = "const phase = (time % hold) / hold;\n";
+const TURN_FIRST: &str = "const turn = ease((phase - rest) / (1 - rest)) * Math.PI * 2;";
+const TURN_SWITCH: &str = "const turn = turning * ease((phase - rest) / (1 - rest)) * Math.PI * 2;";
+const TURN_CLOCK: &str = "const turned = turning * (time - turn_clock) + (1 - turning) * turn_clock;\nconst phase = (((turned % hold) + hold) % hold) / hold;\nconst turn = ease((phase - rest) / (1 - rest)) * Math.PI * 2;";
+
+/// A picture formation made in an earlier form, given today's turn: `turning` (the panel's
+/// Turn, 0 holds it) and `turn_clock`, its own clock, so a held picture stops where it is
+/// and turns on from there. Only the code read is changed; the file stays as it was.
+/// Anything else comes back as is.
 pub fn upgrade(code: &str) -> std::borrow::Cow<'_, str> {
-    const OLD: &str = "const turn = ease((phase - rest) / (1 - rest)) * Math.PI * 2;";
-    if !code.contains("Made by `omasim image`")
-        || code.contains("const turning = ")
-        || code.matches(OLD).count() != 1
-    {
+    if !code.contains("Made by `omasim image`") || code.contains("const turn_clock = ") {
         return code.into();
     }
-    code.replacen(
-        OLD,
-        "const turning = 1;\nconst turn = turning * ease((phase - rest) / (1 - rest)) * Math.PI * 2;",
-        1,
-    )
-    .into()
+    let (old, decl) = if code.contains("const turning = ") {
+        (format!("{}{}", PHASE, TURN_SWITCH), "const turn_clock = 0;\n")
+    } else {
+        (format!("{}{}", PHASE, TURN_FIRST), "const turning = 1;\nconst turn_clock = 0;\n")
+    };
+    if code.matches(old.as_str()).count() != 1 {
+        return code.into();
+    }
+    code.replacen(&old, &format!("{}{}", decl, TURN_CLOCK), 1).into()
 }
 
 #[cfg(test)]
@@ -292,10 +302,25 @@ mod tests {
         let new = template("t", FRAMES_FILE, 100, 50, picture::Kind::Png, 1, &Options::default());
         assert!(new.contains("const turning = 1;"));
         assert_eq!(upgrade(&new), new.as_str(), "new pictures need nothing");
-        // One made before the switch gets it when it loads, and only once.
-        let old = new.replace("const turning = 1;        // 1 turns the picture; 0 keeps it face-on (the panel's Turn)\n", "")
-            .replace("const turn = turning * ease(", "const turn = ease(");
+        // Ones made in the earlier forms get today's turn when they load, and only once.
+        let switch = new
+            .replace("const turn_clock = 0;     // the turn's own clock: turning, the time it counts from; held, where it holds (Turn sets it)\n", "")
+            .replace(TURN_CLOCK, &format!("{}{}", PHASE, TURN_SWITCH));
+        assert!(!switch.contains("turn_clock") && switch.contains(TURN_SWITCH));
+        let old = switch.replace("const turning = 1;        // 1 turns the picture; 0 holds it where it is (the panel's Turn)\n", "")
+            .replace(TURN_SWITCH, TURN_FIRST);
         assert!(!old.contains("const turning") && !old.contains("turning * "));
+        // Held at a moment of its turn, a picture is the same whenever it's drawn.
+        let at = |code: &str, consts: &[(&str, f64)]| {
+            let consts = consts.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+            crate::export::load(code, &consts).map(|e| e.compiled.wgsl).ok()
+        };
+        for code in [&new, &switch, &old] {
+            let up = upgrade(code);
+            assert!(up.contains(TURN_CLOCK), "today's turn");
+            assert_eq!(upgrade(&up), up);
+            assert_ne!(at(code, &[("turning", 0.0), ("turn_clock", 5.0)]), at(code, &[("turning", 0.0), ("turn_clock", 15.0)]), "held where the clock says");
+        }
         // Through the loader, as the daemon reads a picture: the switch reaches the shader.
         let shader = |code: &str, turning: f64| {
             let consts = [("turning".to_string(), turning)].into_iter().collect();
@@ -305,15 +330,13 @@ mod tests {
             let (on, off) = (shader(code, 1.0), shader(code, 0.0));
             assert!(on.is_some() && on != off, "Turn changes the picture's shader");
         }
-        let up = upgrade(&old);
-        assert!(up.contains("const turning = 1;\nconst turn = turning * ease("));
-        assert_eq!(upgrade(&up), up);
+
         // Both load, and const.turning = 0 reaches either.
         let off = std::collections::HashMap::from([("turning".to_string(), 0.0)]);
         for code in [new.as_str(), old.as_str()] {
             assert!(crate::export::load(code, &off).is_ok());
         }
-        assert_eq!(upgrade("const turn = ease((phase - rest) / (1 - rest)) * Math.PI * 2;"), "const turn = ease((phase - rest) / (1 - rest)) * Math.PI * 2;", "not a picture: untouched");
+        assert_eq!(upgrade(TURN_FIRST), TURN_FIRST, "not a picture: untouched");
     }
 
     #[test]

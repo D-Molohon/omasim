@@ -1011,6 +1011,9 @@ impl App {
             };
             self.state.anim_ms = h.anim * 1000.0;
         }
+        for h in &self.heads {
+            self.state.screen_anim.insert(h.name.clone(), h.anim);
+        }
     }
 
     fn request_frame(&mut self, qh: &QueueHandle<Self>, i: usize) {

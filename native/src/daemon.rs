@@ -306,6 +306,9 @@ pub struct State {
     still: String,
     children: Vec<std::process::Child>,
     pub anim_ms: f64,
+    /// Each monitor's formation clock, in seconds (the `time` its formation is drawn at):
+    /// the renderer keeps it, for Turn's clock (see `turn_clock`).
+    pub screen_anim: HashMap<String, f64>,
     pub cadence: Cadence,
     /// Performance mode: nothing drawn, the GPU renderer released, housekeeping at a minimum.
     pub performance: bool,
@@ -497,6 +500,7 @@ impl State {
             still: String::new(),
             children: vec![],
             anim_ms: 0.0,
+            screen_anim: HashMap::new(),
             cadence: Cadence::default(),
             performance: false,
             colors_applied: None,
@@ -834,7 +838,21 @@ impl State {
         let v = config::screen_value(key, value, drawing)
             .ok_or_else(|| format!("{} can't be {}", key, value))?;
         let shown = self.shown_on(screen);
+        // A constant the formation on it declares, or it would change nothing.
+        if let Some(c) = key.strip_prefix("const.") {
+            let code = self
+                .resolve(&shown)
+                .and_then(|f| export::read_theme_code(&self.live_dir().join(f)).ok())
+                .unwrap_or_default();
+            if !crate::image::upgrade(&code).contains(&format!("const {} = ", c)) {
+                return Err(format!("{} has no constant {}", shown, c));
+            }
+        }
         let layer = if drawing { screen.to_string() } else { format!("{}.{}", screen, shown) };
+        if key == "const.turning" {
+            let clock = self.turn_clock(&self.config.for_screen(screen, &shown), v, self.anim_on(screen));
+            self.live_screen.entry(layer.clone()).or_default().insert("const.turn_clock".into(), clock);
+        }
         // Constants of its own are compiled into a copy for this monitor (prepare_views,
         // before the next frame); the one it drew before is dropped there once unused.
         self.live_screen.entry(layer).or_default().insert(key.to_string(), v);
@@ -875,6 +893,31 @@ impl State {
         let consts = self.config.for_screen(screen, export::stem(&file)).consts;
         let sig: Vec<String> = consts.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
         Some((format!("{}#{}", file, sig.join(",")), file))
+    }
+
+    /// A monitor's formation clock in seconds: its own while screens are independent, the
+    /// shared simulation's when mirrored.
+    fn anim_on(&self, screen: &str) -> f64 {
+        match self.screen_anim.get(screen) {
+            Some(&t) if !self.config.mirror => t,
+            _ => self.anim_ms / 1000.0,
+        }
+    }
+
+    /// A picture's `turn_clock` for Turn set to `turning` (0 holds), from its settings
+    /// before, at formation time `anim`: the turn holds at the moment it has reached, and
+    /// turning again, carries on from it (it never jumps to where it would have been).
+    fn turn_clock(&self, before: &ExportOptions, turning: f64, anim: f64) -> f64 {
+        let was = before.consts.get("turning").copied().unwrap_or(1.0) != 0.0;
+        let clock = before.consts.get("turn_clock").copied().unwrap_or(0.0);
+        let now = turning != 0.0;
+        // The turn's own time now: counting while it turned, held while it didn't.
+        let reached = if was { anim - clock } else { clock };
+        match (was, now) {
+            (true, true) | (false, false) => clock,
+            (true, false) => reached,
+            (false, true) => anim - reached,
+        }
     }
 
     /// A monitor's particle shape: its own while screens are independent, else the global.
@@ -2875,15 +2918,24 @@ impl State {
                 }
                 // A constant the formation's code declares (`const NAME = …;`), or it
                 // would change nothing.
-                if let Some(name) = key.strip_prefix("const.") {
+                // (The formation named, as it loads: an older picture gains Turn's.)
+                if let Some(c) = key.strip_prefix("const.") {
                     let code = self
-                        .exports
-                        .get(self.index)
+                        .resolve(name)
                         .and_then(|f| export::read_theme_code(&self.live_dir().join(f)).ok())
                         .unwrap_or_default();
-                    if !code.contains(&format!("const {} = ", name)) {
-                        return Err(format!("{} has no constant {}", self.current_name(), name));
+                    if !crate::image::upgrade(&code).contains(&format!("const {} = ", c)) {
+                        return Err(format!("{} has no constant {}", name, c));
                     }
+                }
+                if key == "const.turning" {
+                    // The clock of a monitor showing it, or the rotation's.
+                    let anim = match self.outputs.iter().find(|o| self.shown_on(o) == name) {
+                        Some(o) => self.anim_on(o),
+                        None => self.anim_ms / 1000.0,
+                    };
+                    let clock = self.turn_clock(&self.config.for_export(name), v, anim);
+                    self.live_export.entry(name.to_string()).or_default().insert("const.turn_clock".into(), clock);
                 }
                 self.live_export
                     .entry(name.to_string())
@@ -4385,7 +4437,7 @@ mod tests {
             ("red", "1.4", 1.4),
             ("green", "0.6", 0.6),
             ("blue", "1.85", 1.85),
-            ("const.turning", "0", 0.0),
+            ("const.depth", "180", 180.0),
             ("particle_shape", "square", 1.0),
             ("window_opacity", "0.2", 0.2),
             ("fps", "37", 37.0),
@@ -4408,6 +4460,7 @@ mod tests {
         assert_eq!(s.config.performance_fps, 20.0);
         assert!(cmd(&mut s, "set-screen HDMI-A-9 zoom 1")["error"].as_str().unwrap().contains("no monitor"));
         assert!(cmd(&mut s, "set-screen DP-3 particle_shape hexagon")["error"].is_string());
+        assert!(cmd(&mut s, "set-screen DP-3 const.no_such_thing 1")["error"].as_str().unwrap().contains("no constant"));
 
         // Kept: saved to config.toml's tables, and read back from them.
         assert_eq!(cmd(&mut s, "status")["unsaved"], true);
@@ -4443,6 +4496,36 @@ mod tests {
         assert!(!std::fs::read_to_string(&s.config_path).unwrap().contains("[screen."));
         assert_eq!(get(&s, "DP-3", "particle_shape"), get(&s, "DP-2", "particle_shape"));
         drop(tmp);
+    }
+
+    /// Turn off holds a picture where its turn has got to; on again, it carries on from
+    /// there, whenever that is, never jumping to where it would have been.
+    #[test]
+    fn turn_holds_and_carries_on() {
+        let Some((_tmp, s)) = theme_state() else {
+            return;
+        };
+        let mut o = ExportOptions::default();
+        // The turn's own time, drawn at formation time `t` (the picture's `turned`).
+        let turned = |o: &ExportOptions, t: f64| {
+            let on = o.consts.get("turning").copied().unwrap_or(1.0);
+            let c = o.consts.get("turn_clock").copied().unwrap_or(0.0);
+            on * (t - c) + (1.0 - on) * c
+        };
+        let mut set = |o: &mut ExportOptions, on: f64, t: f64| {
+            let c = s.turn_clock(o, on, t);
+            o.consts.insert("turning".into(), on);
+            o.consts.insert("turn_clock".into(), c);
+        };
+        set(&mut o, 0.0, 30.0);
+        assert_eq!((turned(&o, 30.0), turned(&o, 500.0)), (30.0, 30.0), "held where it was");
+        set(&mut o, 1.0, 100.0);
+        assert_eq!(turned(&o, 100.0), 30.0, "carries on from there, not from 100");
+        assert_eq!(turned(&o, 110.0), 40.0);
+        set(&mut o, 1.0, 120.0);
+        assert_eq!(turned(&o, 120.0), 50.0, "on again changes nothing");
+        set(&mut o, 0.0, 130.0);
+        assert_eq!(turned(&o, 999.0), 60.0);
     }
 
     #[test]
