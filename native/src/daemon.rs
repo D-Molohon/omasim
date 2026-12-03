@@ -1388,6 +1388,10 @@ impl State {
                 ("--speed", o.speed),
                 ("--brightness", o.brightness),
                 ("--highlights", o.highlights),
+                ("--saturation", o.saturation),
+                ("--red", o.rgb[0]),
+                ("--green", o.rgb[1]),
+                ("--blue", o.rgb[2]),
             ] {
                 args.extend([k.to_string(), v.to_string()]);
             }
@@ -2211,6 +2215,10 @@ impl State {
                 ("--speed", o.speed),
                 ("--brightness", o.brightness),
                 ("--highlights", o.highlights),
+                ("--saturation", o.saturation),
+                ("--red", o.rgb[0]),
+                ("--green", o.rgb[1]),
+                ("--blue", o.rgb[2]),
             ] {
                 args.extend([k.to_string(), v.to_string()]);
             }
@@ -3852,6 +3860,7 @@ fn options_json(o: &ExportOptions) -> Value {
         "camera_x": o.eye[0], "camera_y": o.eye[1], "camera_z": o.eye[2],
         "tilt": o.tilt.unwrap_or_else(|| crate::camera::Camera::tilt_of(o.distance, o.height)),
         "roll": o.roll,
+        "saturation": o.saturation, "red": o.rgb[0], "green": o.rgb[1], "blue": o.rgb[2],
     })
 }
 
@@ -4372,6 +4381,10 @@ mod tests {
             ("camera_z", "13", 13.0),
             ("roll", "33", 33.0),
             ("tilt", "55", 55.0),
+            ("saturation", "0.3", 0.3),
+            ("red", "1.4", 1.4),
+            ("green", "0.6", 0.6),
+            ("blue", "1.85", 1.85),
             ("const.turning", "0", 0.0),
             ("particle_shape", "square", 1.0),
             ("window_opacity", "0.2", 0.2),

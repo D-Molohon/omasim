@@ -3,6 +3,7 @@
 struct Frame {
     view_proj: mat4x4f,
     bg: vec4f,            // rgb: background (linear)
+    tint: vec4f,          // colour: x saturation, yzw red, green, blue (1: as drawn)
     time: f32,
     dt: f32,              // physics substep, seconds
     count: u32,

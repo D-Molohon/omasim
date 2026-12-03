@@ -15,6 +15,8 @@ use std::rc::Rc;
 pub struct FrameUniform {
     pub view_proj: [[f32; 4]; 4],
     pub bg: [f32; 4],
+    /// Colour (see `Renderer::set_tint`): saturation, then red, green and blue.
+    pub tint: [f32; 4],
     pub time: f32,
     pub dt: f32,
     pub count: u32,
@@ -354,6 +356,7 @@ pub struct Renderer {
     /// The next frame moves each particle with its target (the count changed).
     shift: bool,
     square: bool,
+    tint: [f32; 4],
     /// Places unsimulated particles on their targets in the next frame that steps (see
     /// physics.wgsl).
     snap: u32,
@@ -913,6 +916,7 @@ impl Renderer {
             capacity: count as u32,
             shift: false,
             square: false,
+            tint: [1.0; 4],
             snap: 0,
             fence,
             state: 0,
@@ -1487,6 +1491,7 @@ impl Renderer {
         FrameUniform {
             view_proj: p.view_proj,
             bg: [e.bg[0] as f32, e.bg[1] as f32, e.bg[2] as f32, 1.0],
+            tint: self.tint,
             time: p.time,
             dt,
             count: self.active,
@@ -1871,6 +1876,13 @@ impl Renderer {
     /// Square particles instead of discs.
     pub fn set_square(&mut self, square: bool) {
         self.square = square;
+    }
+
+    /// The simulation's colour: saturation (0 grey, 1 as drawn, 2 twice as vivid) and how
+    /// much of its red, green and blue shows (1 each: as drawn). Applied to the particles'
+    /// and bloom's light before the theme's background shows through.
+    pub fn set_tint(&mut self, saturation: f64, rgb: [f64; 3]) {
+        self.tint = [saturation as f32, rgb[0] as f32, rgb[1] as f32, rgb[2] as f32];
     }
 
     /// Jitter, 0 (none) to 10, for a camera `distance` away (the formation's framing,

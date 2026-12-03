@@ -192,7 +192,7 @@ the largest, without restarting.
 
 Independent monitors also keep settings of their own. The widget opens on the monitor it
 was clicked on, and its sliders change that monitor only: the formation's view (density,
-jitter, speed, orbit, zoom, tilt, roll, move, camera, brightness, soften highlights, a
+jitter, speed, orbit, zoom, tilt, roll, move, camera, brightness, soften highlights, colour, a
 picture's Turn), the particle shape, window opacity and frame rate. The same formation on
 two monitors can look different on each. **Save** keeps them in `config.toml`, in a table
 per monitor and per formation on it:
@@ -599,6 +599,10 @@ orbit = 0.5             # auto-rotate speed (2 = a turn every 2 min; 0 = still)
 speed = 0.5             # animation speed (0 freezes the formation's motion)
 brightness = 0.9        # gain; < 1 dims for dark themes
 soften_highlights = 0.3 # compresses bright particles (0 = off)
+saturation = 1.2        # colour: 0 grey, 1 as drawn, 2 twice as vivid (the panel's Color)
+red = 1                 # how much red, green and blue light shows: 0 to 2, 1 as drawn
+green = 0.9
+blue = 1.1
 density = 100           # dots each way, percent: 25 to 200 (the panel's Density)
 jitter = 0              # how much the particles shake: 0 (still) to 1 (10 in experimental mode)
 border = "#f2337f #9b4dff"  # window border gradient while this one shows (optional)
@@ -610,6 +614,10 @@ const.SPREAD = 16       # overrides `const SPREAD = <number>;` in the formation 
 step: `out = brightness · x / (1 + highlights · x)` on the brightest channel. Bright,
 dense formations (spheres, planets) can look harsh on a dark desktop; `brightness = 0.3`
 to `0.8` with `soften_highlights` around `0.5` tames them without losing the glow.
+
+`saturation`, `red`, `green` and `blue` (the widget's **Color** group, with its own
+**Randomize** and **Reset**) recolour the simulation's light, the particles and their bloom,
+before the theme's background shows through, so the background keeps its colour.
 
 With `dim_with_brightness` on, Omasim reads the backlight that the Omarchy shell's brightness
 slider and keys set (the device `omarchy-hw-display` picks) twice a second while the
@@ -651,7 +659,7 @@ or the name the panel shows (`"Ocean Grid"`).
 | `omasim restore-colors` | put the theme's own border and accent colours back (the service runs it as it stops) |
 | `omasim status` | JSON: theme, formations, current one, paused and why, next switch |
 | `omasim reload` | re-read `live/` and `omasim.toml` |
-| `omasim set KEY VALUE [--screen MONITOR]` | adjust the running formation now: `density`, `jitter`, `brightness`, `soften_highlights`, `zoom`, `tilt`, `roll`, `move_x`, `move_y`, `camera_x`, `camera_y`, `camera_z`, `distance`, `height`, `orbit`, `speed`, `const.NAME`, and globally `fps`, `interval`, `dim_with_brightness`, `match_window_colors`, `live_colors`, `pause_blur`, `window_opacity`, `brightness_floor` |
+| `omasim set KEY VALUE [--screen MONITOR]` | adjust the running formation now: `density`, `jitter`, `brightness`, `soften_highlights`, `saturation`, `red`, `green`, `blue`, `zoom`, `tilt`, `roll`, `move_x`, `move_y`, `camera_x`, `camera_y`, `camera_z`, `distance`, `height`, `orbit`, `speed`, `const.NAME`, and globally `fps`, `interval`, `dim_with_brightness`, `match_window_colors`, `live_colors`, `pause_blur`, `window_opacity`, `brightness_floor` |
 | `omasim save` | write the adjustments: formation ones to the theme's `live/omasim.toml`, global ones to `~/.config/omasim/config.toml` |
 | `omasim reset` / `omasim reset all` | drop the current formation's unsaved adjustments / every formation's |
 | `omasim defaults` | every formation, the panel's settings (frame rate, window opacity, particle shape, brightness and colour following, performance settings) and the interval at Omasim's defaults (and each formation's own suggestions), until `omasim save`; the lock screen, blur, live colours and brightness floor stay as they are |

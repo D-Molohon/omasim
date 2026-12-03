@@ -1226,6 +1226,7 @@ impl App {
         h.camera.rotate(Camera::orbit_rate(orbit) * dt);
         if let Some(r) = h.renderer.as_mut() {
             r.set_jitter(opts.jitter, opts.framing());
+            r.set_tint(opts.saturation, opts.rgb);
             // Density and the particle share (performance mode's) are live too: the
             // renderer draws that many, growing its room when it needs more.
             let n = r.export.count_for(opts.density, share);

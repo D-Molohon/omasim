@@ -85,13 +85,14 @@ Panel {
     root.run(args)
   }
 
-  function eachSlider(from, all, act) {
+  function eachSlider(from, all, act, group) {
+    var only = group || "camera"
     function walk(item) {
       var kids = item.children || []
       for (var i = 0; i < kids.length; i++) {
         var k = kids[i]
         if (k.randomize !== undefined && k.setTo !== undefined) {
-          if (k.visible && (all || k.group === "camera")) act(k)
+          if (k.visible && (all || k.group === only)) act(k)
         } else {
           walk(k)
         }
@@ -129,6 +130,7 @@ Panel {
   property bool openSimulation: true
   property bool openCamera: false
   property bool openSystem: true
+  property bool openColor: false
 
   // A titled group of settings that opens and shuts when its title is clicked. Shut, it
   // folds to nothing (its rows stay, so Shift+Randomize still reaches them).
@@ -1594,6 +1596,103 @@ Panel {
             }
           }
 
+          }
+
+          // ---------- Color: the simulation's saturation and its red, green and blue ----------
+          // The particles' and bloom's light; the theme's background keeps its colour. Like
+          // the other settings, the formation's own (the targeted monitor's, independent).
+          SettingsGroup {
+            id: colorGroup
+            title: strings.t("Color")
+            open: root.openColor
+            onToggled: root.openColor = !root.openColor
+
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            accent: root.accent
+            // 0%: grey, 100%: as drawn, 200%: twice as vivid.
+            label: strings.t("Saturation")
+            minimum: 0; maximum: 2; step: 0.05
+            group: "color"
+            value: root.opts.saturation !== undefined ? root.opts.saturation : 1
+            format: function(v) { return Math.round(v * 100) + "%" }
+            // Typed as a percentage ("80" or "80%"); 2 or less reads as a share.
+            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 2 ? n / 100 : n }
+            onMoved: function(v) { root.send("saturation", v.toFixed(2)) }
+            onReleased: function(v) { root.send("saturation", v.toFixed(2)) }
+          }
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            accent: root.accent
+            // How much of each colour's light shows: 100% as drawn.
+            label: strings.t("Red")
+            minimum: 0; maximum: 2; step: 0.05
+            group: "color"
+            value: root.opts.red !== undefined ? root.opts.red : 1
+            format: function(v) { return Math.round(v * 100) + "%" }
+            // Typed as a percentage ("80" or "80%"); 2 or less reads as a share.
+            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 2 ? n / 100 : n }
+            onMoved: function(v) { root.send("red", v.toFixed(2)) }
+            onReleased: function(v) { root.send("red", v.toFixed(2)) }
+          }
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            accent: root.accent
+            // 
+            label: strings.t("Green")
+            minimum: 0; maximum: 2; step: 0.05
+            group: "color"
+            value: root.opts.green !== undefined ? root.opts.green : 1
+            format: function(v) { return Math.round(v * 100) + "%" }
+            // Typed as a percentage ("80" or "80%"); 2 or less reads as a share.
+            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 2 ? n / 100 : n }
+            onMoved: function(v) { root.send("green", v.toFixed(2)) }
+            onReleased: function(v) { root.send("green", v.toFixed(2)) }
+          }
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            accent: root.accent
+            // 
+            label: strings.t("Blue")
+            minimum: 0; maximum: 2; step: 0.05
+            group: "color"
+            value: root.opts.blue !== undefined ? root.opts.blue : 1
+            format: function(v) { return Math.round(v * 100) + "%" }
+            // Typed as a percentage ("80" or "80%"); 2 or less reads as a share.
+            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 2 ? n / 100 : n }
+            onMoved: function(v) { root.send("blue", v.toFixed(2)) }
+            onReleased: function(v) { root.send("blue", v.toFixed(2)) }
+          }
+          Item {
+            visible: root.live
+            width: parent.width
+            implicitHeight: colorRandom.implicitHeight
+            Row {
+              anchors.left: parent.left
+              spacing: Style.space(8)
+              Button {
+                id: colorRandom
+                text: strings.t("Randomize")
+                iconText: "󰒝"
+                foreground: root.fg
+                fontFamily: root.bar.fontFamily
+                bordered: true
+                onClicked: root.eachSlider(colorGroup, false, function(s) { s.randomize() }, "color")
+              }
+              Button {
+                text: strings.t("Reset")
+                iconText: "󰑓"
+                foreground: root.fg
+                fontFamily: root.bar.fontFamily
+                bordered: true
+                onClicked: root.eachSlider(colorGroup, false, function(s) { s.setTo(1) }, "color")
+              }
+            }
+          }
           }
 
           // ---------- System: light, the window colours, frame rate ----------

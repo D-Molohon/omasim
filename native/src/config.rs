@@ -37,6 +37,11 @@ pub struct ExportOptions {
     /// takes the one distance and height make.
     pub tilt: Option<f64>,
     pub roll: f64,
+    /// Colour: the simulation's saturation (0 grey, 1 as drawn, 2 twice as vivid) and how
+    /// much of its red, green and blue light shows (0 to 2, 1 as drawn). The theme's
+    /// background stays as it is.
+    pub saturation: f64,
+    pub rgb: [f64; 3],
     pub consts: BTreeMap<String, f64>,
 }
 
@@ -56,6 +61,8 @@ impl Default for ExportOptions {
             eye: [0.0; 3],
             tilt: None,
             roll: 0.0,
+            saturation: 1.0,
+            rgb: [1.0; 3],
             consts: BTreeMap::new(),
         }
     }
@@ -108,6 +115,10 @@ impl ExportOptions {
             ("camera_y", self.eye[1]),
             ("camera_z", self.eye[2]),
             ("roll", self.roll),
+            ("saturation", self.saturation),
+            ("red", self.rgb[0]),
+            ("green", self.rgb[1]),
+            ("blue", self.rgb[2]),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
@@ -140,6 +151,10 @@ impl ExportOptions {
             "camera_z" => self.eye[2] = v.clamp(-MOVE, MOVE),
             "tilt" => self.tilt = Some(v.clamp(-180.0, 180.0)),
             "roll" => self.roll = v.clamp(-180.0, 180.0),
+            "saturation" => self.saturation = v.clamp(0.0, 2.0),
+            "red" => self.rgb[0] = v.clamp(0.0, 2.0),
+            "green" => self.rgb[1] = v.clamp(0.0, 2.0),
+            "blue" => self.rgb[2] = v.clamp(0.0, 2.0),
             _ => match key.strip_prefix("const.") {
                 // A JavaScript name, which is also a bare TOML key: written to omasim.toml
                 // as `const.NAME = …`, a quote or bracket would break the file.

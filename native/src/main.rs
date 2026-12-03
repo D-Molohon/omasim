@@ -637,6 +637,7 @@ fn shot(file: &str, out: &str, args: &[String]) -> Result<(), String> {
 
 /// Renders a formation offscreen with its omasim.toml settings, given as flags:
 /// [--distance D] [--height H] [--speed S] [--brightness B] [--highlights K]
+/// [--saturation S] [--red|--green|--blue X]
 /// [--const NAME=V]... [--size WxH] [--seconds T]. Returns RGBA pixels and the size.
 /// Renders a formation offscreen and returns the last frame as RGBA pixels, or with
 /// `probe`, the colour probe's pixels (what the daemon samples live), so palettes worked
@@ -655,6 +656,7 @@ fn render_formation(
     let (mut size, mut secs) = (default_size, default_secs);
     let (mut shift, mut eye, mut tilt, mut roll, mut zoom) =
         ([0.0f64; 2], [0.0f64; 3], None, 0.0f64, 0.0f64);
+    let (mut saturation, mut rgb) = (1.0f64, [1.0f64; 3]);
     let mut consts = HashMap::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -679,6 +681,10 @@ fn render_formation(
             "--speed" => speed = num(),
             "--brightness" => gain = num() as f32,
             "--highlights" => k = num() as f32,
+            "--saturation" => saturation = num().clamp(0.0, 2.0),
+            "--red" => rgb[0] = num().clamp(0.0, 2.0),
+            "--green" => rgb[1] = num().clamp(0.0, 2.0),
+            "--blue" => rgb[2] = num().clamp(0.0, 2.0),
             "--seconds" => secs = num().clamp(0.5, 120.0),
             "--size" => size = picture_size(v),
             "--const" => {
@@ -699,6 +705,7 @@ fn render_formation(
     cam.set_view(distance * f, height * f, tilt);
     cam.roll = roll.to_radians();
     let mut r = gpu::Renderer::new(gpu, ex, w, h)?;
+    r.set_tint(saturation, rgb);
     let target = r.offscreen(w, h)?;
     let frames = (secs / dt as f64).round() as u32;
     let mut params = gpu::FrameParams {

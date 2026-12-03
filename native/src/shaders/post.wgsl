@@ -82,7 +82,10 @@ fn bloom_factor(f: f32) -> f32 { return mix(f, 1.2 - f, F.bloom_radius); }
 @group(1) @binding(7) var history: texture_2d<f32>;
 
 fn finish(c0: vec3f, uv: vec2f, px: vec2f) -> vec4f {
-    var c = c0;
+    // Colour: the simulation's saturation, around each pixel's luminance, then its red,
+    // green and blue; before the background, which keeps the theme's colour.
+    let lum = dot(c0, vec3f(0.2126, 0.7152, 0.0722));
+    var c = max(mix(vec3f(lum), c0, F.tint.x), vec3f(0.0)) * F.tint.yzw;
     // The background shows through where the scene is dark: how much of it a pixel hides
     // rises smoothly with the pixel's brightness.
     let cover = 1.0 - exp(-4.0 * dot(c, vec3f(0.2126, 0.7152, 0.0722)));
