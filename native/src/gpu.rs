@@ -881,7 +881,7 @@ impl Renderer {
         self.wait();
         let read = |b: &Buffer| -> Vec<[f32; 4]> {
             let out =
-                Buffer::mapped(&self.gpu, b.size, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+                Buffer::readback(&self.gpu, b.size, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
             self.gpu
                 .one_time(|cmd| unsafe {
                     self.gpu.device.cmd_copy_buffer(
@@ -907,7 +907,7 @@ impl Renderer {
     fn read_positions(&self) -> [Vec<[f32; 4]>; 2] {
         let swap = |r: &Renderer, a: usize| {
             let b = &r._storage[a];
-            let out = Buffer::mapped(&r.gpu, b.size, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+            let out = Buffer::readback(&r.gpu, b.size, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
             r.gpu
                 .one_time(|cmd| unsafe {
                     r.gpu.device.cmd_copy_buffer(
@@ -2115,7 +2115,7 @@ impl Renderer {
         let img = self.offscreen(w, h)?;
         self.frame_offscreen(&img, p)?;
         self.wait();
-        let buf = Buffer::mapped(
+        let buf = Buffer::readback(
             &self.gpu,
             (w * h * 4) as u64,
             vk::BufferUsageFlags::TRANSFER_DST,
@@ -2240,7 +2240,7 @@ impl Renderer {
         ) else {
             return false;
         };
-        let Ok(buf) = Buffer::mapped(
+        let Ok(buf) = Buffer::readback(
             &self.gpu,
             (lw * lh * 4) as u64,
             vk::BufferUsageFlags::TRANSFER_DST,
@@ -2425,7 +2425,10 @@ fn record_probe(
 /// format is BGRA, unencoded: the final pass writes display values), with its size.
 fn read_probe(p: &Probe) -> (Vec<u8>, u32, u32) {
     let (w, h) = p.image.extent;
-    let px = p.buf.read();
+    // One bulk copy out of the mapped memory, then the swizzle: picking bytes out of it
+    // one at a time costs a read each wherever the memory isn't cached (see
+    // Buffer::readback).
+    let px = p.buf.read().to_vec();
     let mut out = vec![255u8; px.len() / 4 * 4];
     for (o, i) in out
         .as_chunks_mut::<4>()
@@ -3280,7 +3283,7 @@ mod tests {
             r.frame_offscreen(&img, &FrameParams { dt: 0.0, ..p })
                 .unwrap();
             r.wait();
-            let buf = Buffer::mapped(
+            let buf = Buffer::readback(
                 &r.gpu,
                 (w * h * 4) as u64,
                 vk::BufferUsageFlags::TRANSFER_DST,

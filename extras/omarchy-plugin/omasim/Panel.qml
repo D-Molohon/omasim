@@ -22,7 +22,11 @@ Panel {
   property var status: ({})
   property bool available: false
   property real wheelAccumulator: 0
-  readonly property var opts: status.options || ({})
+  // The settings the sliders show and change: those of the formation a screen shows when
+  // the panel is set to a screen with its own, otherwise the rotation's.
+  readonly property var targetScreen: root.screenTarget !== "" ? root.screenShows(root.screenTarget) : null
+  readonly property string editing: root.targetScreen && root.targetScreen.own ? root.targetScreen.formation : ""
+  readonly property var opts: root.editing !== "" && root.targetScreen.options ? root.targetScreen.options : (status.options || ({}))
   readonly property bool live: available && !!status.active
   readonly property bool performance: available && !!status.performance
   // A desktop reports no battery (null): its low-battery controls stay hidden.
@@ -49,7 +53,8 @@ Panel {
   function flush() {
     var p = root.pending
     root.pending = ({})
-    for (var key in p) root.run(["set", key, String(p[key])])
+    // Named, so a screen's own formation gets them (global settings ignore the name).
+    for (var key in p) root.run(root.editing !== "" ? ["set", key, String(p[key]), root.editing] : ["set", key, String(p[key])])
   }
 
   // The formation whose delete button has been clicked once (a second click deletes).
@@ -186,7 +191,7 @@ Panel {
     root.showError(on ? strings.t("Experimental mode on: zoom and camera moves reach 255 each way, jitter 10")
                       : strings.t("Experimental mode off: zoom and camera moves reach 100 each way, jitter 1"))
   }
-  readonly property var picture: status.picture || null
+  readonly property var picture: (root.editing !== "" ? root.targetScreen.picture : status.picture) || null
   Timer { id: disarmTimer; interval: 3000; onTriggered: root.armedDelete = "" }
 
   // Commands run one at a time, so each one's answer can be read: the daemon replies
@@ -198,8 +203,79 @@ Panel {
   readonly property var screenList: root.status.screens || []
   readonly property bool manyScreens: screenList.length > 1
   readonly property bool independent: root.status.screens_mode === "independent"
-  // A screen that's been unplugged can't be picked any more.
-  onScreenListChanged: if (root.screenTarget !== "" && !root.screenShows(root.screenTarget)) root.screenTarget = ""
+  // The monitor this panel's bar is on: independent, the panel starts out acting on it
+  // (the formation clicked, previous and next), not on the rotation, until another target
+  // is picked.
+  // `bar` is the shell's one bar, drawn on every monitor, so the monitor is the one whose
+  // bar window this widget is in (as the shell's Workspaces widget finds it). Read when the
+  // panel opens: the widget is in the bar that was clicked then.
+  property string barScreen: ""
+  function myScreen() {
+    var w = root.QsWindow.window
+    return w && w.screen ? w.screen : null
+  }
+  property bool targetPicked: false
+  // Opened on a screen showing a formation of its own, the panel wears that formation's
+  // colours (its border and accents), as that screen's windows do; the shell's theme,
+  // shared by every screen, follows the rotation's.
+  readonly property var ownPalette: {
+    var s = root.screenShows(root.barScreen)
+    return s && s.own && s.palette && s.palette.border && s.palette.border.length ? s.palette : null
+  }
+  readonly property color accent: root.ownPalette ? root.ownPalette.accent : Commons.Color.accent
+  function shellBorder() {
+    return Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, Style.space(2)))
+  }
+  function panelBorder() {
+    var base = root.shellBorder()
+    if (!root.ownPalette) return base
+    var g = Border.resolvedGradient(root.ownPalette.border.join(" ") + " 45deg", base.color, 1)
+    return { color: g.colors[0], widths: base.widths, gradient: g }
+  }
+  function homeTarget() {
+    return root.independent && root.screenShows(root.barScreen) ? root.barScreen : ""
+  }
+  function pickTarget(name) {
+    root.targetPicked = true
+    root.screenTarget = name
+  }
+  // Status arrives after the panel opens, and the mode or the monitors can change while
+  // it's open: until a target is picked, it follows this monitor.
+  onIndependentChanged: if (!root.targetPicked) root.screenTarget = root.homeTarget()
+  onScreenListChanged: {
+    // A screen that's been unplugged can't be picked any more.
+    if (root.screenTarget !== "" && !root.screenShows(root.screenTarget)) { root.targetPicked = false; root.screenTarget = "" }
+    if (!root.targetPicked) root.screenTarget = root.homeTarget()
+  }
+  // The formation on the target screen, or the rotation's.
+  function shownName() {
+    var s = root.screenTarget !== "" ? root.screenShows(root.screenTarget) : null
+    return s && s.formation ? s.formation : root.status.current
+  }
+  // The formations the rotation steps through, in its order.
+  function rotationNames() {
+    return (root.status.formations || []).filter(function(f) { return f.enabled && f.supported }).map(function(f) { return f.name })
+  }
+  // Previous or next: the target screen's formation, else the rotation.
+  function step(by) {
+    if (root.screenTarget === "") { root.run([by > 0 ? "next" : "prev"]); return }
+    var names = root.rotationNames()
+    if (!names.length) return
+    var at = names.indexOf(root.shownName())
+    var to = at < 0 ? (by > 0 ? 0 : names.length - 1) : (at + by + names.length) % names.length
+    root.run(["screen", root.screenTarget, names[to]])
+  }
+  // The GPUs Omasim can draw with, and the one it does.
+  readonly property var gpuList: root.status.gpus || []
+  readonly property var gpuInUse: {
+    for (var i = 0; i < gpuList.length; i++) if (gpuList[i].current) return gpuList[i]
+    return null
+  }
+  // "Intel(R) UHD Graphics 770 (RPL-S)" reads as "Intel UHD Graphics 770".
+  function gpuLabel(g) {
+    return String(g.name || g.id).replace(/\((R|TM)\)/gi, "").replace(/\s*\([^)]*\)\s*$/, "").replace(/\s+/g, " ").trim()
+  }
+
   function screenShows(name) {
     for (var i = 0; i < root.screenList.length; i++) if (root.screenList[i].name === name) return root.screenList[i]
     return null
@@ -258,15 +334,15 @@ Panel {
     }
   }
 
-  // Refresh rate of the screen the bar is on, rounded (59.95 Hz counts as 60).
-  function refreshRate() {
-    var screen = root.bar && root.bar.screen ? root.bar.screen : (Quickshell.screens.length ? Quickshell.screens[0] : null)
-    var hz = 60
-    for (var i = 0; i < Hyprland.monitors.values.length; i++) {
-      var m = Hyprland.monitors.values[i]
-      if (!screen || m.name === screen.name) { hz = m.lastIpcObject && m.lastIpcObject.refreshRate ? m.lastIpcObject.refreshRate : hz; break }
+  // Every monitor's refresh rate, rounded (59.95 Hz counts as 60).
+  function refreshRates() {
+    var out = []
+    var ms = Hyprland.monitors.values
+    for (var i = 0; i < ms.length; i++) {
+      var hz = ms[i].lastIpcObject && ms[i].lastIpcObject.refreshRate ? Math.round(ms[i].lastIpcObject.refreshRate) : 0
+      if (hz > 0 && out.indexOf(hz) < 0) out.push(hz)
     }
-    return Math.round(hz)
+    return out.length ? out : [60]
   }
 
   // The first number in typed text ("×1.5" -> 1.5), or NaN.
@@ -296,7 +372,9 @@ Panel {
   function subtitle() {
     if (!root.available) return strings.t("OMASIM ISN'T RUNNING")
     if (!root.status.active) return strings.t("THIS THEME ISN'T LIVE")
-    var parts = [(root.status.index + 1) + " / " + root.status.count]
+    var at = root.screenTarget !== "" ? root.rotationNames().indexOf(root.shownName()) : -1
+    var parts = [(root.screenTarget !== "" && at >= 0 ? (at + 1) + " / " + root.rotationNames().length : (root.status.index + 1) + " / " + root.status.count)
+                 + (root.screenTarget !== "" ? " · " + root.screenTarget : "")]
     if (root.view === "apps") {
       if (root.status.performance_battery) return strings.t("ON · LOW BATTERY")
       if (!root.status.auto_performance) return strings.t("OFF")
@@ -339,7 +417,7 @@ Panel {
   implicitHeight: button.implicitHeight
 
   Component.onCompleted: refresh()
-  onOpenedChanged: if (opened) { view = "main"; renaming = ""; refresh() }
+  onOpenedChanged: if (opened) { view = "main"; renaming = ""; barScreen = myScreen() ? myScreen().name : ""; targetPicked = false; screenTarget = homeTarget(); refresh() }
 
   Timer {
     interval: 1000
@@ -443,6 +521,7 @@ Panel {
     anchorItem: button
     owner: root
     bar: root.bar
+    borderSpec: root.panelBorder()
     open: root.opened
     focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(360))
@@ -526,7 +605,7 @@ Panel {
                 spacing: Style.space(6)
                 Text {
                   id: heroName
-                  text: root.view === "apps" ? strings.t("Auto performance") : root.live ? root.titleFor(root.status.current) : "Omasim"
+                  text: root.view === "apps" ? strings.t("Auto performance") : root.live ? root.titleFor(root.shownName()) : "Omasim"
                   textFormat: Text.PlainText
                   color: root.fg
                   font.family: root.bar.fontFamily
@@ -647,28 +726,28 @@ Panel {
               readonly property bool arrows: root.view !== "apps" && !root.performance && root.status.count > 1
               PanelActionButton {
                 iconText: "󰒮"
-                tooltipText: strings.t("Previous formation")
+                tooltipText: root.screenTarget !== "" ? strings.t("Previous formation on %1").arg(root.screenTarget) : strings.t("Previous formation")
                 foreground: root.dim
                 hoverColor: root.fg
                 opacity: navButtons.arrows ? 1 : 0
                 enabled: navButtons.arrows
-                onClicked: root.run(["prev"])
+                onClicked: root.step(-1)
               }
               PanelActionButton {
                 iconText: "󰒭"
-                tooltipText: strings.t("Next formation")
+                tooltipText: root.screenTarget !== "" ? strings.t("Next formation on %1").arg(root.screenTarget) : strings.t("Next formation")
                 foreground: root.dim
                 hoverColor: root.fg
                 opacity: navButtons.arrows ? 1 : 0
                 enabled: navButtons.arrows
-                onClicked: root.run(["next"])
+                onClicked: root.step(1)
               }
               // Which apps turn performance mode on by themselves.
               PanelActionButton {
                 iconText: "󰁨"
                 tooltipText: strings.t("Auto performance mode: the apps and the low battery that turn it on")
-                foreground: root.view === "apps" || root.status.performance_auto ? Commons.Color.accent : root.dim
-                hoverColor: root.view === "apps" ? Commons.Color.accent : root.fg
+                foreground: root.view === "apps" || root.status.performance_auto ? root.accent : root.dim
+                hoverColor: root.view === "apps" ? root.accent : root.fg
                 onClicked: root.view = root.view === "apps" ? "main" : "apps"
               }
               // Performance mode: a lighter (or frozen) wallpaper while gaming.
@@ -676,8 +755,8 @@ Panel {
                 iconText: "󰓅"
                 tooltipText: (root.performance ? strings.t("Leave performance mode: back to the full wallpaper") : strings.t("Performance mode: a lighter or frozen wallpaper, to stay out of a game's way"))
                   + (root.hasBattery ? "\nShift-click: " + (root.performance ? "and never on low battery" : "and always on low battery") : "")
-                foreground: root.performance ? Commons.Color.accent : root.dim
-                hoverColor: root.performance ? Commons.Color.accent : root.fg
+                foreground: root.performance ? root.accent : root.dim
+                hoverColor: root.performance ? root.accent : root.fg
                 onClicked: root.run(["performance", "toggle"])
                 // Shift-click makes the choice stick for low battery too (--always). The
                 // button's own click carries no modifiers, so this reads them.
@@ -805,6 +884,7 @@ Panel {
             OmasimSlider {
               visible: !!root.status.low_battery && root.hasBattery
               bar: root.bar
+              accent: root.accent
               label: strings.t("Level")
               minimum: 5; maximum: 50; step: 1
               typedMinimum: 1; typedMaximum: 99
@@ -842,7 +922,7 @@ Panel {
                     visible: !!modelData.running
                     text: modelData.on ? "● " + strings.t("Running") : strings.t("Running, ignored")
                     textFormat: Text.PlainText
-                    color: modelData.on ? Commons.Color.accent : root.dim
+                    color: modelData.on ? root.accent : root.dim
                     font.family: root.bar.fontFamily
                     font.pixelSize: Style.font.caption
                   }
@@ -979,7 +1059,7 @@ Panel {
                 foreground: root.fg
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                onToggled: { root.screenTarget = ""; root.run(["screens", checked ? "independent" : "mirror"]) }
+                onToggled: { root.targetPicked = false; root.screenTarget = checked && root.screenShows(root.barScreen) ? root.barScreen : ""; root.run(["screens", checked ? "independent" : "mirror"]) }
               }
             }
             Flow {
@@ -988,20 +1068,20 @@ Panel {
               spacing: Style.space(6)
               Button {
                 text: strings.t("Rotation")
-                foreground: root.screenTarget === "" ? Commons.Color.accent : root.dim
+                foreground: root.screenTarget === "" ? root.accent : root.dim
                 fontFamily: root.bar.fontFamily
                 bordered: root.screenTarget === ""
-                onClicked: root.screenTarget = ""
+                onClicked: root.pickTarget("")
               }
               Repeater {
                 model: root.independent ? root.screenList : []
                 delegate: Button {
                   required property var modelData
                   text: modelData.name + (modelData.own ? " · " + strings.t("own") : "")
-                  foreground: root.screenTarget === modelData.name ? Commons.Color.accent : root.dim
+                  foreground: root.screenTarget === modelData.name ? root.accent : root.dim
                   fontFamily: root.bar.fontFamily
                   bordered: root.screenTarget === modelData.name
-                  onClicked: root.screenTarget = modelData.name
+                  onClicked: root.pickTarget(modelData.name)
                 }
               }
               Button {
@@ -1240,7 +1320,7 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               PanelSectionHeader {
                 text: strings.t("Keep it moving")
-                foreground: Commons.Color.accent
+                foreground: root.accent
                 fontFamily: root.bar.fontFamily
               }
             }
@@ -1260,12 +1340,40 @@ Panel {
             open: root.openSimulation
             onToggled: root.openSimulation = !root.openSimulation
 
+          // A picture or GIF turns once round every 24 s; off keeps it face-on
+          // (`const.turning = 0` in omasim.toml, saved with the formation's settings).
+          Item {
+            visible: root.live && !!root.picture
+            width: parent.width
+            implicitHeight: Math.max(turnLabel.implicitHeight, turnSwitch.implicitHeight)
+            Column {
+              id: turnLabel
+              anchors.left: parent.left
+              anchors.right: turnSwitch.left
+              anchors.verticalCenter: parent.verticalCenter
+              PanelSectionHeader {
+                text: strings.t("Turn")
+                foreground: root.fg
+                fontFamily: root.bar.fontFamily
+              }
+            }
+            RowSwitch {
+              id: turnSwitch
+              checked: !(root.opts.consts && root.opts.consts.turning === 0)
+              foreground: root.fg
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              onToggled: root.send("const.turning", checked ? "0" : "1")
+            }
+          }
+
           // The formation showing, drawn with more or fewer particles and shaken, both as
           // the sliders move (the renderer grows its room for more as it needs it).
           OmasimSlider {
             // A picture goes as far as its frames hold; a tiny one is all there already.
             visible: root.live && !(root.picture && root.picture.full <= 25)
             bar: root.bar
+            accent: root.accent
             // The formation's density (`density`): its dots each way.
             label: strings.t("Density")
             minimum: 25
@@ -1280,6 +1388,7 @@ Panel {
           OmasimSlider {
             visible: root.live
             bar: root.bar
+            accent: root.accent
             label: strings.t("Jitter")
             // 0 to 1, or in experimental mode, 0 to 10.
             minimum: 0; maximum: root.experimental ? 10 : 1; step: root.experimental ? 0.1 : 0.05
@@ -1293,6 +1402,7 @@ Panel {
           OmasimSlider {
             visible: root.live
             bar: root.bar
+            accent: root.accent
             label: strings.t("Speed")
             minimum: 0; maximum: 3; step: 0.05
             value: root.opts.speed !== undefined ? root.opts.speed : 1
@@ -1305,6 +1415,7 @@ Panel {
           OmasimSlider {
             visible: root.live
             bar: root.bar
+            accent: root.accent
             label: strings.t("Orbit")
             minimum: 0; maximum: 10; step: 0.1
             value: root.opts.orbit >= 0 ? root.opts.orbit : 2
@@ -1326,6 +1437,7 @@ Panel {
           OmasimSlider {
             visible: root.live
             bar: root.bar
+            accent: root.accent
             // From the formation's own framing (0): in to 100 (a quarter of the distance),
             // out to -100 (four times it); in experimental mode, 255 each way.
             label: strings.t("Zoom")
@@ -1340,6 +1452,7 @@ Panel {
           OmasimSlider {
             visible: root.live
             bar: root.bar
+            accent: root.accent
             // Degrees round the formation: 0 level, 90 from straight above, on over the top
             // to 180 (or -180) from the far side, upside down.
             label: strings.t("Tilt")
@@ -1354,6 +1467,7 @@ Panel {
           OmasimSlider {
             visible: root.live
             bar: root.bar
+            accent: root.accent
             // Degrees the picture turns about the line of sight.
             label: strings.t("Roll")
             minimum: -180; maximum: 180; step: 1
@@ -1369,6 +1483,7 @@ Panel {
           OmasimSlider {
             visible: root.live
             bar: root.bar
+            accent: root.accent
             label: strings.t("Move X")
             minimum: -root.moveReach; maximum: root.moveReach; step: 1
             stepButtons: true
@@ -1381,6 +1496,7 @@ Panel {
           OmasimSlider {
             visible: root.live
             bar: root.bar
+            accent: root.accent
             label: strings.t("Move Y")
             minimum: -root.moveReach; maximum: root.moveReach; step: 1
             stepButtons: true
@@ -1393,6 +1509,7 @@ Panel {
           OmasimSlider {
             visible: root.live
             bar: root.bar
+            accent: root.accent
             label: strings.t("Camera X")
             minimum: -root.moveReach; maximum: root.moveReach; step: 1
             stepButtons: true
@@ -1405,6 +1522,7 @@ Panel {
           OmasimSlider {
             visible: root.live
             bar: root.bar
+            accent: root.accent
             label: strings.t("Camera Y")
             minimum: -root.moveReach; maximum: root.moveReach; step: 1
             stepButtons: true
@@ -1417,6 +1535,7 @@ Panel {
           OmasimSlider {
             visible: root.live
             bar: root.bar
+            accent: root.accent
             label: strings.t("Camera Z")
             minimum: -root.moveReach; maximum: root.moveReach; step: 1
             stepButtons: true
@@ -1473,6 +1592,7 @@ Panel {
           OmasimSlider {
             visible: root.live
             bar: root.bar
+            accent: root.accent
             label: strings.t("Brightness")
             minimum: 0.05; maximum: 2; step: 0.05
             value: root.opts.brightness !== undefined ? root.opts.brightness : 1
@@ -1485,6 +1605,7 @@ Panel {
           OmasimSlider {
             visible: root.live
             bar: root.bar
+            accent: root.accent
             label: strings.t("Soften highlights")
             minimum: 0; maximum: 2; step: 0.05
             value: root.opts.soften_highlights || 0
@@ -1499,6 +1620,7 @@ Panel {
           OmasimSlider {
             visible: root.live
             bar: root.bar
+            accent: root.accent
             label: strings.t("Window opacity")
             minimum: 0; maximum: 1; step: 0.05
             value: root.status.window_opacity !== undefined ? root.status.window_opacity : 0.5
@@ -1581,6 +1703,55 @@ Panel {
             }
           }
 
+          // Which GPU draws, with more than one to choose from. Automatic picks the one the
+          // monitors are plugged into (integrated first among those); choosing one switches
+          // at once (the wallpaper fades back in) and is kept in config.toml.
+          Column {
+            visible: root.live && root.gpuList.length > 1
+            width: parent.width
+            spacing: Style.space(4)
+            PanelSectionHeader {
+              text: strings.t("GPU")
+              foreground: root.fg
+              fontFamily: root.bar.fontFamily
+            }
+            Text {
+              width: parent.width
+              wrapMode: Text.Wrap
+              text: root.gpuInUse ? (root.status.gpu === "auto" ? strings.t("Drawing with %1, chosen automatically").arg(root.gpuLabel(root.gpuInUse)) : strings.t("Drawing with %1").arg(root.gpuLabel(root.gpuInUse))) : strings.t("Opens when the wallpaper draws again")
+              textFormat: Text.PlainText
+              color: root.dim
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+            Flow {
+              width: parent.width
+              spacing: Style.space(6)
+              Button {
+                readonly property bool chosen: !root.status.gpu || root.status.gpu === "auto"
+                text: strings.t("Automatic")
+                foreground: chosen ? root.accent : root.dim
+                fontFamily: root.bar.fontFamily
+                bordered: chosen
+                tooltipText: strings.t("The GPU your monitors are plugged into; an integrated one first, to save power")
+                onClicked: if (!chosen) root.run(["gpu", "auto"])
+              }
+              Repeater {
+                model: root.gpuList
+                delegate: Button {
+                  required property var modelData
+                  readonly property bool chosen: root.status.gpu === modelData.id
+                  text: root.gpuLabel(modelData)
+                  foreground: chosen ? root.accent : root.dim
+                  fontFamily: root.bar.fontFamily
+                  bordered: chosen
+                  tooltipText: strings.t("%1 · %2").arg(modelData.type).arg(modelData.id) + (modelData.displays ? " · " + strings.t("monitors plugged in") : "")
+                  onClicked: if (!chosen) root.run(["gpu", modelData.id])
+                }
+              }
+            }
+          }
+
           // ---------- Performance ----------
 
           // How much of each formation is drawn: fewer particles, less GPU work. In
@@ -1589,6 +1760,7 @@ Panel {
             visible: root.live && settingsColumn.lightened
             highlighted: true
             bar: root.bar
+            accent: root.accent
             label: strings.t("Particles")
             minimum: 0.05; maximum: 1; step: 0.05
             typedMinimum: 0.02
@@ -1602,6 +1774,7 @@ Panel {
             visible: root.live && settingsColumn.lightened
             highlighted: true
             bar: root.bar
+            accent: root.accent
             // The share of the screen's resolution drawn (performance mode), not the
             // formation's Density under Motion.
             label: strings.t("Sharpness")
@@ -1617,6 +1790,7 @@ Panel {
             visible: root.live && settingsColumn.lightened
             highlighted: true
             bar: root.bar
+            accent: root.accent
             label: strings.t("Frame rate")
             minimum: 5; maximum: 30; step: 1
             typedMinimum: 1; typedMaximum: 60
@@ -1626,15 +1800,24 @@ Panel {
             onReleased: function(v) { root.send("performance_fps", Math.round(v)) }
           }
 
-          // Only rates that divide the display's refresh give evenly spaced frames, so the
-          // slider steps through those: 60 Hz gives 15, 20, 30 and 60. Below 15 the camera's
-          // motion visibly strobes, so it stops there.
+          // Only rates that divide a display's refresh give evenly spaced frames, so the
+          // slider steps through those, for every monitor (one setting drives them all; each
+          // draws on every Nth of its own refreshes): 60 Hz gives 15, 20, 30 and 60, and a
+          // 100 Hz monitor beside it adds 25, 33, 50 and 100. Below 15 the camera's motion
+          // visibly strobes, so it stops there; it tops out at 120, which every monitor
+          // takes as its own full rate if it can't go that fast (a monitor never draws more
+          // than once a refresh).
           OmasimSlider {
-            readonly property real refresh: root.refreshRate()
+            readonly property int topRate: 120
             readonly property var rates: {
-              var out = []
-              for (var n = Math.floor(refresh / 15); n >= 1; n--) out.push(Math.round(refresh / n))
-              return out
+              var out = [topRate]
+              var all = root.refreshRates()
+              for (var k = 0; k < all.length; k++)
+                for (var n = Math.floor(all[k] / 15); n >= 1; n--) {
+                  var r = Math.round(all[k] / n)
+                  if (r <= topRate && out.indexOf(r) < 0) out.push(r)
+                }
+              return out.sort(function(a, b) { return a - b })
             }
             function nearest(v) {
               var best = 0
@@ -1643,6 +1826,7 @@ Panel {
             }
             visible: root.live && !settingsColumn.lightened
             bar: root.bar
+            accent: root.accent
             label: strings.t("Frame rate")
             minimum: 0; maximum: rates.length - 1; step: 1
             value: nearest(root.status.fps || 30)
@@ -1701,7 +1885,7 @@ Panel {
               visible: root.performance
               text: strings.t("Leave")
               iconText: "󰐊"
-              foreground: Commons.Color.accent
+              foreground: root.accent
               fontFamily: root.bar.fontFamily
               bordered: true
               tooltipText: strings.t("Leave performance mode: back to the full wallpaper")

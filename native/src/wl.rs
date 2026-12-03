@@ -206,6 +206,9 @@ struct App {
     /// The Vulkan device: closed whenever nothing is drawn (performance mode, a theme that
     /// isn't live) so it holds no GPU memory, and opened again when drawing starts.
     gpu: Option<Rc<Gpu>>,
+    /// The `gpu` setting `gpu` was opened for: when the setting changes, the device is
+    /// closed and opened again on the GPU it now names.
+    gpu_for: String,
     heads: Vec<Head>,
     tracker: Option<(Window, bool)>,
     pool: Option<SlotPool>,
@@ -289,7 +292,8 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
         .insert(event_loop.handle())
         .map_err(|e| e.error.to_string())?;
 
-    let gpu = Gpu::new(Some(conn.backend().display_ptr() as *mut c_void))?;
+    let gpu_for = daemon::configured_gpu();
+    let gpu = Gpu::with_choice(Some(conn.backend().display_ptr() as *mut c_void), &gpu_for)?;
 
     // The control socket. A second daemon refuses to start rather than steal it.
     // It lives in a folder only this user can enter, and is itself 0600.
@@ -369,6 +373,7 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
                         {
                             app.windows_stale = true;
                             crate::behind::layout_changed();
+                            app.state.windows_changed();
                         }
                         pending.drain(..=end);
                     }
@@ -421,13 +426,15 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
         viewporter: globals
             .bind::<WpViewporter, _, _>(&qh, 1..=1, NoEvents)
             .ok(),
+        // Used only for timed frames, so only with a device that has present timing
+        // (see `timed` in frame()); bound regardless, since another GPU may be chosen.
         presentation: globals
             .bind::<WpPresentation, _, _>(&qh, 1..=2, NoEvents)
-            .ok()
-            .filter(|_| gpu.present_timing.is_some()),
+            .ok(),
 
         handle: event_loop.handle(),
         gpu: Some(gpu),
+        gpu_for,
         heads: vec![],
         tracker: None,
         pool: None,
@@ -438,6 +445,7 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
         windows: Default::default(),
         windows_stale: true,
     };
+    app.note_gpu();
     loop {
         event_loop
             .dispatch(None, &mut app)
@@ -448,6 +456,15 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
 }
 
 impl App {
+    /// Tells the daemon's state which GPU is open, and which others there are.
+    fn note_gpu(&mut self) {
+        if let Some(g) = &self.gpu {
+            self.state.gpus = g.all.clone();
+            self.state.gpu_in_use = Some(g.info.id.clone());
+            eprintln!("omasim: drawing with {} ({}, {})", g.info.name, g.info.kind, g.info.id);
+        }
+    }
+
     fn make_surf(
         &self,
         qh: &QueueHandle<Self>,
@@ -597,11 +614,35 @@ impl App {
                 });
             }
         }
+        // Another GPU chosen: everything drawn with this one goes (surfaces, swapchains,
+        // renderers), then the device; it opens below on the new one, and the wallpaper
+        // fades back in.
+        if self.gpu.is_some() && self.state.config.gpu != self.gpu_for {
+            for h in self.heads.iter_mut() {
+                h.over = None;
+                h.wall = None;
+                h.renderer = None;
+                h.cb_pending = false;
+                h.shown_at = None;
+                h.intended = None;
+                h.untimed = None;
+                h.timed_since = None;
+                if let Some(t) = h.timer.take() {
+                    self.handle.remove(t);
+                }
+            }
+            self.gpu = None;
+        }
         if active && self.gpu.is_none() {
-            match Gpu::new(Some(self.conn.backend().display_ptr() as *mut c_void)) {
-                Ok(g) => self.gpu = Some(g),
+            let choice = self.state.config.gpu.clone();
+            match Gpu::with_choice(Some(self.conn.backend().display_ptr() as *mut c_void), &choice) {
+                Ok(g) => {
+                    self.gpu = Some(g);
+                    self.note_gpu();
+                }
                 Err(e) => eprintln!("omasim: {}", e),
             }
+            self.gpu_for = choice;
         }
         let saver = self.state.saver.is_some();
         let fps = self.state.fps();

@@ -465,7 +465,7 @@ fn load_native(
     code: &str,
     consts: &HashMap<String, f64>,
 ) -> Result<Export, Unsupported> {
-    let code = with_consts(code, consts);
+    let code = with_consts(&crate::image::upgrade(code), consts);
     let stmts = js::parse(&code).map_err(|e| Unsupported(format!("formation code: {}", e)))?;
     let params: HashMap<String, f64> = h.params.iter().cloned().collect();
     let names = HashMap::from([("COUNT".to_string(), h.count as f64)]);

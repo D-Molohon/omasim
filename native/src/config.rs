@@ -88,6 +88,39 @@ impl ExportOptions {
         self.distance.hypot(self.height).max(0.5)
     }
 
+    /// Every option as omasim.toml names it, with its value: what a formation's table
+    /// holds when all of them are written (a duplicate's copy, say). The tilt only when
+    /// it's set (otherwise distance and height make it).
+    pub fn pairs(&self) -> Vec<(String, f64)> {
+        let mut out: Vec<(String, f64)> = [
+            ("brightness", self.brightness),
+            ("soften_highlights", self.highlights),
+            ("distance", self.distance),
+            ("zoom", self.zoom),
+            ("height", self.height),
+            ("orbit", self.orbit),
+            ("speed", self.speed),
+            ("density", self.density),
+            ("jitter", self.jitter),
+            ("move_x", self.shift[0]),
+            ("move_y", self.shift[1]),
+            ("camera_x", self.eye[0]),
+            ("camera_y", self.eye[1]),
+            ("camera_z", self.eye[2]),
+            ("roll", self.roll),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        if let Some(t) = self.tilt {
+            out.push(("tilt".into(), t));
+        }
+        for (k, v) in &self.consts {
+            out.push((format!("const.{}", k), *v));
+        }
+        out
+    }
+
     /// Sets one option, clamped to its range. False for an unknown key.
     pub fn set(&mut self, key: &str, v: f64) -> bool {
         match canonical(key) {
@@ -179,6 +212,19 @@ pub struct Config {
     /// listed follows the rotation.
     pub mirror: bool,
     pub screen_formations: Vec<(String, String)>,
+    /// The GPU to draw with (`gpu = "0000:01:00.0"`, an id from `omasim gpu`), or "auto"
+    /// (see vk::choose).
+    pub gpu: String,
+}
+
+/// A `gpu` value, if it can be one: "auto", or an id as vk::GpuInfo gives them (a PCI
+/// address or vendor:device, hex digits, colons and dots).
+pub fn valid_gpu(s: &str) -> Option<String> {
+    let s = s.trim();
+    let id = !s.is_empty()
+        && s.len() <= 32
+        && s.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
+    (s == crate::vk::AUTO || id).then(|| s.to_ascii_lowercase())
 }
 
 /// `screen_formations` in, and back out.
@@ -270,6 +316,7 @@ impl Default for Config {
             experimental: false,
             mirror: true,
             screen_formations: vec![],
+            gpu: crate::vk::AUTO.into(),
         }
     }
 }
@@ -419,6 +466,13 @@ impl Config {
                         c.screen_formations = parse_screens(value.trim_matches('"'))
                     }
                     ("hold_left", Some(v)) => c.hold_left = v.max(0.0).trunc(),
+                    ("gpu", _) => match valid_gpu(value.trim_matches('"')) {
+                        Some(g) => c.gpu = g,
+                        None => warnings.push(format!(
+                            "line {}: gpu is \"auto\" or an id from `omasim gpu`",
+                            n + 1
+                        )),
+                    },
                     _ => warnings.push(format!("line {}: unknown setting {}", n + 1, key)),
                 },
                 Some(s) if key == "enabled" && s != "defaults" => match value {
@@ -671,6 +725,17 @@ pub fn number(s: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn gpu_setting() {
+        let mut w = vec![];
+        assert_eq!(Config::parse("", &mut w).gpu, "auto");
+        assert_eq!(Config::parse("gpu = \"0000:01:00.0\"\n", &mut w).gpu, "0000:01:00.0");
+        assert_eq!(Config::parse("gpu = \"10DE:2C02\"\n", &mut w).gpu, "10de:2c02");
+        assert!(w.is_empty());
+        assert_eq!(Config::parse("gpu = \"rm -rf\"\n", &mut w).gpu, "auto");
+        assert_eq!(w.len(), 1);
+    }
 
     #[test]
     fn screens_round_trip() {

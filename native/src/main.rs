@@ -27,13 +27,87 @@ use std::io::{BufRead, BufReader, Write};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim reset all   (every unsaved change, every formation: the theme as saved)\n       omasim defaults   (every formation and the panel's settings at their defaults, until saved)\n       omasim set KEY VALUE\n       omasim enable|disable|goto|delete|duplicate FORMATION   (duplicate: a copy named Name_1)\n       omasim rename FORMATION NEW NAME   (up to 20 characters)\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation)\n       omasim init [THEME]   (make a theme live with Omasim's own formations)\n       omasim restore-colors\n       omasim import FILE|- [picture flags]   (a .formation.js file, formation code, or a picture or video)\n       omasim image FILE|- [--name NAME] [picture flags]   (a picture or GIF as a turning formation of dots)\n       omasim pick [picture flags]   (choose a picture or GIF in the file picker, and import it)\n         picture flags: --dots N, --layers 1-4, --force (an animation past 7200 frames, at your peril), --density 25-200 (percent) and --jitter 0-1 to start at (both live later, for any formation: omasim set density|jitter N)\n       omasim shot <formation> <out.png> [--time S] [--size WxH] [--fps N] [--distance D] [--height H] [--shape circle|square]\n       omasim still <formation> <out.png> [--size WxH] [--distance D] [--height H] [--move-x|y N] [--camera-x|y|z N] [--tilt|--roll DEG] [--zoom N]   (a theme background)\n       omasim clip <formation> <outdir> [--from S] [flags as still]   (frames ending on the still, for an intro video)"
+        "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim reset all   (every unsaved change, every formation: the theme as saved)\n       omasim defaults   (every formation and the panel's settings at their defaults, until saved)\n       omasim set KEY VALUE\n       omasim enable|disable|goto|delete|duplicate FORMATION   (duplicate: a copy named Name_1)\n       omasim rename FORMATION NEW NAME   (up to 20 characters)\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim gpu [auto|ID]   (list the GPUs, or draw with one: an ID from the list, or auto)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation)\n       omasim init [THEME]   (make a theme live with Omasim's own formations)\n       omasim restore-colors\n       omasim import FILE|- [picture flags]   (a .formation.js file, formation code, or a picture or video)\n       omasim image FILE|- [--name NAME] [picture flags]   (a picture or GIF as a turning formation of dots)\n       omasim pick [picture flags]   (choose a picture or GIF in the file picker, and import it)\n         picture flags: --dots N, --layers 1-4, --force (an animation past 7200 frames, at your peril), --density 25-200 (percent) and --jitter 0-1 to start at (both live later, for any formation: omasim set density|jitter N)\n       omasim shot <formation> <out.png> [--time S] [--size WxH] [--fps N] [--distance D] [--height H] [--shape circle|square]\n       omasim still <formation> <out.png> [--size WxH] [--distance D] [--height H] [--move-x|y N] [--camera-x|y|z N] [--tilt|--roll DEG] [--zoom N]   (a theme background)\n       omasim clip <formation> <outdir> [--from S] [flags as still]   (frames ending on the still, for an intro video)"
     );
     std::process::exit(2);
 }
 
 /// Sends one command to the running daemon and prints its reply. Exits 1 if no daemon
 /// answered or the reply is an error.
+/// The daemon's status, if it's running (quietly: None otherwise).
+fn daemon_status() -> Option<serde_json::Value> {
+    let path = daemon::socket_path();
+    if !path.parent().is_some_and(daemon::is_private) {
+        return None;
+    }
+    let mut s = std::os::unix::net::UnixStream::connect(&path).ok()?;
+    s.write_all(b"status\n").ok()?;
+    let mut line = String::new();
+    BufReader::new(&s).read_line(&mut line).ok()?;
+    serde_json::from_str(line.trim()).ok()
+}
+
+/// `omasim gpu`: the GPUs to choose from, the one drawing, and the setting. From the
+/// daemon when it runs (it lists those that can draw to this desktop), else from Vulkan.
+fn list_gpus() -> i32 {
+    struct Row {
+        id: String,
+        name: String,
+        kind: String,
+        displays: bool,
+        current: bool,
+    }
+    let status = daemon_status();
+    let from_daemon = status
+        .as_ref()
+        .and_then(|s| s.get("gpus")?.as_array().cloned())
+        .filter(|a| !a.is_empty());
+    let rows: Vec<Row> = match from_daemon {
+        Some(list) => list
+            .iter()
+            .map(|g| Row {
+                id: g["id"].as_str().unwrap_or("").into(),
+                name: g["name"].as_str().unwrap_or("").into(),
+                kind: g["type"].as_str().unwrap_or("").into(),
+                displays: g["displays"].as_bool().unwrap_or(false),
+                current: g["current"].as_bool().unwrap_or(false),
+            })
+            .collect(),
+        None => match vk::list() {
+            Ok(list) => list
+                .into_iter()
+                .map(|g| Row {
+                    id: g.id,
+                    name: g.name,
+                    kind: g.kind.into(),
+                    displays: g.displays,
+                    current: false,
+                })
+                .collect(),
+            Err(e) => {
+                eprintln!("omasim: {}", e);
+                return 1;
+            }
+        },
+    };
+    if rows.is_empty() {
+        eprintln!("omasim: no Vulkan 1.3 GPU");
+        return 1;
+    }
+    let width = rows.iter().map(|r| r.id.len()).max().unwrap_or(0);
+    for r in &rows {
+        let monitors = if r.displays { ", monitors" } else { "" };
+        let mark = if r.current { "   <- drawing" } else { "" };
+        println!("  {:width$}  {}  ({}{}){}", r.id, r.name, r.kind, monitors, mark);
+    }
+    let setting = status
+        .as_ref()
+        .and_then(|s| s["gpu"].as_str().map(String::from))
+        .unwrap_or_else(daemon::configured_gpu);
+    println!("gpu = \"{}\"   (omasim gpu ID to choose one, omasim gpu auto to let Omasim)", setting);
+    0
+}
+
 fn client(cmd: &str) -> i32 {
     // A command is one line to the daemon: a new line (or any control character) in an
     // argument would end it early and start another.
@@ -988,6 +1062,27 @@ fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
         }
     }
 
+    // Glassy windows: terminals with a see-through (65%) background, so the wallpaper shows
+    // behind them and the panel's Window opacity slider has something to work on. With
+    // Omarchy's default (transparent) they're 96-98.5% opaque and the wallpaper barely
+    // shows. Only the default is changed: opaque is a choice the user made.
+    let mode = |out: Option<String>| out.map(|s| s.trim().to_string());
+    match mode(output("omarchy-hyprland-window-transparency", &[])).as_deref() {
+        None => notes.push("Windows: skipped (not an Omarchy desktop)".into()),
+        Some("glassy") => notes.push("Windows: already glassy".into()),
+        Some("transparent") => notes.push(
+            if quiet("omarchy-hyprland-window-transparency", &["glassy"]) {
+                "Windows: glassy, so the wallpaper shows behind terminals (omarchy hyprland window transparency transparent undoes it)".into()
+            } else {
+                "Windows: couldn't make them glassy; run omarchy hyprland window transparency glassy".into()
+            },
+        ),
+        Some(m) => notes.push(format!(
+            "Windows: left {} (omarchy hyprland window transparency glassy shows the wallpaper behind terminals)",
+            m
+        )),
+    }
+
     // The wallpaper itself.
     let unit = "omasim.service";
     if !quiet("systemctl", &["--user", "cat", unit]) {
@@ -1201,6 +1296,8 @@ fn main() {
         ["hold"] => client("hold toggle"),
         ["hold", arg @ ("on" | "off" | "toggle")] => client(&format!("hold {}", arg)),
         ["screens", m @ ("mirror" | "independent")] => client(&format!("screens {}", m)),
+        ["gpu"] | ["gpus"] => list_gpus(),
+        ["gpu", choice] => client(&format!("gpu {}", choice)),
         ["screen", screen, formation] => client(&format!("screen {} {}", screen, formation)),
         ["performance", arg @ ("on" | "off" | "toggle")] => client(&format!("performance {}", arg)),
         ["performance", arg @ ("on" | "off" | "toggle"), "--always"]

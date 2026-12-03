@@ -216,6 +216,169 @@ fn err(what: &str) -> impl Fn(vk::Result) -> String + '_ {
     move |e| format!("{}: {}", what, e)
 }
 
+/// A GPU Omasim can draw with, as `omasim gpu` and the panel list it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuInfo {
+    /// What `gpu = "..."` names it by, the same from one start to the next: its PCI
+    /// address ("0000:01:00.0", as /dev/dri/by-path has it) where the driver gives one,
+    /// else its vendor and device ("10de:2c02").
+    pub id: String,
+    pub name: String,
+    /// "integrated", "discrete", "virtual" or "other".
+    pub kind: &'static str,
+    /// Vendor and device ("10de:2c02"): `gpu` takes this too.
+    pub model: String,
+    /// A monitor is plugged into it.
+    pub displays: bool,
+}
+
+/// The `gpu` setting's value for "pick one".
+pub const AUTO: &str = "auto";
+
+/// Which of `gpus` to draw with for the `gpu` setting: the one it names (by id or by
+/// vendor:device), else, and for "auto", the one the monitors are plugged into, because a
+/// frame drawn on one GPU and shown by another is copied between them every frame, and
+/// on some pairs (an Intel iGPU drawing for an NVIDIA card's screens) it arrives black.
+/// Among those, or without knowing where the monitors are, an integrated GPU first: it
+/// draws a wallpaper for a fraction of a discrete one's power.
+pub fn choose(gpus: &[GpuInfo], choice: &str) -> Option<usize> {
+    if choice != AUTO
+        && let Some(i) = gpus.iter().position(|g| g.id == choice || g.model == choice)
+    {
+        return Some(i);
+    }
+    let rank = |g: &GpuInfo| {
+        let kind = match g.kind {
+            "integrated" => 3,
+            "discrete" => 2,
+            "virtual" => 1,
+            _ => 0,
+        };
+        (g.displays as i32, kind)
+    };
+    // The first of the best, in the driver's order.
+    (0..gpus.len()).fold(None, |best: Option<usize>, i| match best {
+        Some(b) if rank(&gpus[b]) >= rank(&gpus[i]) => Some(b),
+        _ => Some(i),
+    })
+}
+
+/// The PCI addresses of GPUs with a monitor plugged in, from /sys/class/drm: each
+/// connector ("card1-DP-2") has a status, and its card a PCI device.
+fn gpus_with_displays() -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let Ok(dir) = std::fs::read_dir("/sys/class/drm") else {
+        return out;
+    };
+    for e in dir.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some((card, _connector)) = name.split_once('-') else {
+            continue;
+        };
+        if !card.starts_with("card") {
+            continue;
+        }
+        let connected = std::fs::read_to_string(e.path().join("status"))
+            .is_ok_and(|s| s.trim() == "connected");
+        if !connected {
+            continue;
+        }
+        if let Some(pci) = std::fs::canonicalize(format!("/sys/class/drm/{}/device", card))
+            .ok()
+            .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+        {
+            out.insert(pci);
+        }
+    }
+    out
+}
+
+/// Every GPU that can run Omasim, without opening one (`omasim gpu` with no daemon to ask).
+/// Whether each can present to the desktop isn't checked: that needs its Wayland display.
+pub fn list() -> Result<Vec<GpuInfo>> {
+    unsafe {
+        let entry = ash::Entry::load().map_err(|e| format!("can't load Vulkan: {}", e))?;
+        let app = vk::ApplicationInfo::default()
+            .application_name(c"omasim")
+            .api_version(vk::API_VERSION_1_3);
+        let instance = entry
+            .create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
+            .map_err(err("vkCreateInstance"))?;
+        let found = candidates(&instance, None, None);
+        instance.destroy_instance(None);
+        Ok(found?.into_iter().map(|(g, _, _)| g).collect())
+    }
+}
+
+/// Every device that can run Omasim (Vulkan 1.3, a graphics and compute queue that can
+/// present to `display` when there is one), in the driver's order, with that queue.
+unsafe fn candidates(
+    instance: &ash::Instance,
+    display: Option<*mut c_void>,
+    wayland_i: Option<&khr::wayland_surface::Instance>,
+) -> Result<Vec<(GpuInfo, vk::PhysicalDevice, u32)>> {
+    let shown = gpus_with_displays();
+    let mut out = vec![];
+    unsafe {
+        for pdev in instance
+            .enumerate_physical_devices()
+            .map_err(err("vkEnumeratePhysicalDevices"))?
+        {
+            let props = instance.get_physical_device_properties(pdev);
+            if props.api_version < vk::API_VERSION_1_3 {
+                continue;
+            }
+            let fams = instance.get_physical_device_queue_family_properties(pdev);
+            let Some(q) = fams.iter().enumerate().position(|(i, f)| {
+                f.queue_flags
+                    .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                    && match (display, wayland_i) {
+                        (Some(d), Some(w)) => w.get_physical_device_wayland_presentation_support(
+                            pdev,
+                            i as u32,
+                            &mut *(d as *mut vk::wl_display),
+                        ),
+                        _ => true,
+                    }
+            }) else {
+                continue;
+            };
+            let model = format!("{:04x}:{:04x}", props.vendor_id, props.device_id);
+            let has_pci = instance
+                .enumerate_device_extension_properties(pdev)
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::pci_bus_info::NAME));
+            let pci = has_pci.then(|| {
+                let mut bus = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut bus);
+                instance.get_physical_device_properties2(pdev, &mut p2);
+                format!(
+                    "{:04x}:{:02x}:{:02x}.{:x}",
+                    bus.pci_domain, bus.pci_bus, bus.pci_device, bus.pci_function
+                )
+            });
+            let info = GpuInfo {
+                displays: pci.as_ref().is_some_and(|p| shown.contains(p)),
+                id: pci.unwrap_or_else(|| model.clone()),
+                name: props
+                    .device_name_as_c_str()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| model.clone()),
+                kind: match props.device_type {
+                    vk::PhysicalDeviceType::INTEGRATED_GPU => "integrated",
+                    vk::PhysicalDeviceType::DISCRETE_GPU => "discrete",
+                    vk::PhysicalDeviceType::VIRTUAL_GPU => "virtual",
+                    _ => "other",
+                },
+                model,
+            };
+            out.push((info, pdev, q as u32));
+        }
+    }
+    Ok(out)
+}
+
 pub struct Gpu {
     _entry: ash::Entry,
     pub instance: ash::Instance,
@@ -236,12 +399,21 @@ pub struct Gpu {
     pub ts_period: f64,
     /// VK_EXT_present_timing is on: presents can say the earliest time to show them.
     pub present_timing: Option<present_timing::Fns>,
+    /// The device this is, and every one that could have been chosen.
+    pub info: GpuInfo,
+    pub all: Vec<GpuInfo>,
 }
 
 impl Gpu {
     /// With a Wayland display, the device must be able to present to it; without one
     /// (screenshots, benchmarks) any device will do.
     pub fn new(display: Option<*mut c_void>) -> Result<Rc<Gpu>> {
+        Gpu::with_choice(display, AUTO)
+    }
+
+    /// The device the `gpu` setting names (see `choose`); one that isn't there any more
+    /// (unplugged, its driver gone) falls back to "auto", with a warning.
+    pub fn with_choice(display: Option<*mut c_void>, choice: &str) -> Result<Rc<Gpu>> {
         unsafe {
             let entry = ash::Entry::load().map_err(|e| format!("can't load Vulkan: {}", e))?;
             let app = vk::ApplicationInfo::default()
@@ -263,43 +435,13 @@ impl Gpu {
             let surface_i = display.map(|_| khr::surface::Instance::new(&entry, &instance));
             let wayland_i = display.map(|_| khr::wayland_surface::Instance::new(&entry, &instance));
 
-            // An integrated GPU draws a wallpaper for a fraction of a discrete one's power.
-            let mut best: Option<(i32, vk::PhysicalDevice, u32)> = None;
-            for pdev in instance
-                .enumerate_physical_devices()
-                .map_err(err("vkEnumeratePhysicalDevices"))?
-            {
-                let props = instance.get_physical_device_properties(pdev);
-                if props.api_version < vk::API_VERSION_1_3 {
-                    continue;
-                }
-                let fams = instance.get_physical_device_queue_family_properties(pdev);
-                let Some(q) = fams.iter().enumerate().position(|(i, f)| {
-                    f.queue_flags
-                        .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
-                        && match (display, &wayland_i) {
-                            (Some(d), Some(w)) => w
-                                .get_physical_device_wayland_presentation_support(
-                                    pdev,
-                                    i as u32,
-                                    &mut *(d as *mut vk::wl_display),
-                                ),
-                            _ => true,
-                        }
-                }) else {
-                    continue;
-                };
-                let score = match props.device_type {
-                    vk::PhysicalDeviceType::INTEGRATED_GPU => 3,
-                    vk::PhysicalDeviceType::DISCRETE_GPU => 2,
-                    vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
-                    _ => 0,
-                };
-                if best.is_none_or(|b| score > b.0) {
-                    best = Some((score, pdev, q as u32));
-                }
+            let found = candidates(&instance, display, wayland_i.as_ref())?;
+            let all: Vec<GpuInfo> = found.iter().map(|(g, _, _)| g.clone()).collect();
+            if choice != AUTO && !all.iter().any(|g| g.id == choice || g.model == choice) {
+                eprintln!("omasim: no GPU {} here; choosing one automatically", choice);
             }
-            let (_, pdev, qfam) = best.ok_or("no Vulkan 1.3 GPU that can draw to this display")?;
+            let k = choose(&all, choice).ok_or("no Vulkan 1.3 GPU that can draw to this display")?;
+            let (info, pdev, qfam) = found[k].clone();
 
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
                 .dynamic_rendering(true)
@@ -392,6 +534,8 @@ impl Gpu {
                         })
                     })
                     .flatten(),
+                info,
+                all,
                 _entry: entry,
                 instance,
                 pdev,
@@ -587,6 +731,18 @@ impl Buffer {
             &[hv | vk::MemoryPropertyFlags::DEVICE_LOCAL, hv],
         )?
         .0)
+    }
+
+    /// A buffer the GPU writes and the CPU reads back (the probe, screenshots): in cached
+    /// system memory where the GPU offers it. `mapped` puts it in the GPU's own memory
+    /// when that's host-visible, which on a discrete card (an NVIDIA one with Resizable
+    /// BAR) is VRAM read across PCIe, uncached: the probe's 320 pixels wide took about
+    /// 100 ms to read there, a stalled frame each time. Integrated GPUs' memory is cached
+    /// system memory either way.
+    pub fn readback(gpu: &Rc<Gpu>, size: u64, usage: vk::BufferUsageFlags) -> Result<Buffer> {
+        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let cached = hv | vk::MemoryPropertyFlags::HOST_CACHED;
+        Ok(Self::raw(gpu, size, usage, &[cached, hv])?.0)
     }
 
     /// A GPU buffer filled with `data`: written directly when the GPU's memory is
@@ -1016,4 +1172,47 @@ impl Drop for Swapchain {
 
 pub fn cstring(s: &str) -> CString {
     CString::new(s).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gpu(id: &str, kind: &'static str, displays: bool) -> GpuInfo {
+        GpuInfo {
+            id: id.into(),
+            name: id.into(),
+            kind,
+            model: format!("m-{}", id),
+            displays,
+        }
+    }
+
+    #[test]
+    fn auto_prefers_the_gpu_with_the_monitors() {
+        // This machine: monitors on the discrete card, an idle iGPU listed second.
+        let g = [gpu("nv", "discrete", true), gpu("intel", "integrated", false)];
+        assert_eq!(choose(&g, AUTO), Some(0));
+    }
+
+    #[test]
+    fn auto_prefers_integrated_otherwise() {
+        // A laptop with screens on both, or no monitor information at all.
+        let both = [gpu("nv", "discrete", true), gpu("intel", "integrated", true)];
+        assert_eq!(choose(&both, AUTO), Some(1));
+        let none = [gpu("nv", "discrete", false), gpu("intel", "integrated", false)];
+        assert_eq!(choose(&none, AUTO), Some(1));
+        // Ties keep the driver's order.
+        let two = [gpu("a", "discrete", false), gpu("b", "discrete", false)];
+        assert_eq!(choose(&two, AUTO), Some(0));
+        assert_eq!(choose(&[], AUTO), None);
+    }
+
+    #[test]
+    fn a_named_gpu_wins_and_a_missing_one_falls_back() {
+        let g = [gpu("nv", "discrete", true), gpu("intel", "integrated", false)];
+        assert_eq!(choose(&g, "intel"), Some(1));
+        assert_eq!(choose(&g, "m-intel"), Some(1));
+        assert_eq!(choose(&g, "gone"), Some(0));
+    }
 }

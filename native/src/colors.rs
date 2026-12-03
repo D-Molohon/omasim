@@ -32,7 +32,7 @@ pub fn parse_hex(s: &str) -> Option<[u8; 3]> {
     Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
 
-fn hex(c: [u8; 3]) -> String {
+pub(crate) fn hex(c: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
 }
 
@@ -213,9 +213,22 @@ impl Theme {
 
     /// Applies a palette, or the theme's own colours for None, without waiting: the
     /// requests go out on a thread, so a busy shell never holds up a frame.
-    pub fn apply(&self, p: Option<&Palette>) {
+    ///
+    /// With `windows`, every open window's own border colours follow too, as
+    /// behind::paint_windows gives them (monitors with a formation of their own take its
+    /// palette). A window that was ever given colours of its own (live colours,
+    /// `restore-colors`, a daemon that stopped without restoring them) keeps them over the
+    /// global ones, and Hyprland can't take them away again ("unset" leaves the border
+    /// empty), so the new colours go to each window as well. None while live colours
+    /// colour each window themselves.
+    pub fn apply(&self, p: Option<&Palette>, windows: Option<Vec<(String, Palette)>>) {
         let (hypr, shell) = self.requests(p);
-        std::thread::spawn(move || send_all(hypr, shell));
+        std::thread::spawn(move || {
+            send_all(hypr, shell);
+            if let Some(own) = windows {
+                crate::behind::paint_windows(&own);
+            }
+        });
     }
 
     /// Applies colours and returns once both have been taken (for `omasim restore-colors`,

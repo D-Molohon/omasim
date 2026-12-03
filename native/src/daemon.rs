@@ -106,6 +106,10 @@ pub struct State {
     held: Option<f64>,
     /// ~/.config/omasim/config.toml: the global settings.
     config_path: PathBuf,
+    /// The GPUs Omasim could draw with, and the one it does (its id), as the renderer
+    /// last opened the device: kept while performance mode has it closed.
+    pub gpus: Vec<crate::vk::GpuInfo>,
+    pub gpu_in_use: Option<String>,
     owe_reason: String,
     pub saver: Option<Saver>,
     pub saver_started: Option<Instant>,
@@ -127,6 +131,11 @@ pub struct State {
     /// What Omasim last sent to Hyprland and the shell: None while the theme's own colours
     /// are untouched, Some(None) after restoring them, Some(Some(p)) for a palette.
     colors_applied: Option<Option<crate::colors::Palette>>,
+    /// Monitors whose windows were given their own formation's palette (independent
+    /// screens), as last painted; a window event since (`windows_changed`) repaints.
+    screen_colors: Vec<(String, crate::colors::Palette)>,
+    windows_dirty: bool,
+    last_paint: Instant,
     /// Palettes sampled from formations that have none in omasim.toml (None: no colour
     /// worth using, keep the theme's).
     sampled: HashMap<String, Option<crate::colors::Palette>>,
@@ -235,6 +244,13 @@ fn pick_backlight() -> Option<PathBuf> {
     all.into_iter().next()
 }
 
+/// The `gpu` setting as config.toml has it, for opening the first device before the
+/// daemon's state (and its theme) is read.
+pub fn configured_gpu() -> String {
+    let text = export::read_code(&global_config_path()).unwrap_or_default();
+    Config::default().with_global(&text, &mut vec![]).gpu
+}
+
 /// ~/.config/omasim/config.toml, or under $XDG_CONFIG_HOME.
 fn global_config_path() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -265,6 +281,8 @@ impl State {
             titles: HashMap::new(),
             index: 0,
             file_config: Config::default(),
+            gpus: vec![],
+            gpu_in_use: None,
             config: Config::default(),
             live_global: BTreeMap::new(),
             defaulted: false,
@@ -295,6 +313,9 @@ impl State {
             cadence: Cadence::default(),
             performance: false,
             colors_applied: None,
+            screen_colors: vec![],
+            windows_dirty: false,
+            last_paint: Instant::now(),
             sampled: HashMap::new(),
             live_palette: None,
             live_candidate: None,
@@ -556,7 +577,24 @@ impl State {
                     .clone()
                     .map(|f| export::stem(&f).to_string())
                     .unwrap_or_else(|| self.current_name());
-                json!({ "name": o, "formation": shown, "own": own.is_some() })
+                // The colours this screen's windows take (see screen_palettes), for the
+                // panel to wear the same when it opens there.
+                let hex = crate::colors::hex;
+                let palette = self
+                    .palette_of(&shown)
+                    .flatten()
+                    .filter(|_| self.config.follow_colors)
+                    .map(|p| json!({ "border": p.border.iter().map(|c| hex(*c)).collect::<Vec<_>>(), "accent": hex(p.accent) }));
+                // Its formation's settings, for the panel's sliders when it's set to this
+                // screen.
+                let options = options_json(&self.config.for_export(&shown));
+                // A picture's frames' resolution, as the status's `picture` gives it.
+                let full = match &own {
+                    Some(f) => self.pinned.get(f).and_then(|(_, e)| e.full),
+                    None => self.loaded.as_ref().and_then(|e| e.full),
+                };
+                let picture = full.map(|f| json!({ "full": f }));
+                json!({ "name": o, "formation": shown, "own": own.is_some(), "palette": palette, "options": options, "picture": picture })
             })
             .collect()
     }
@@ -847,6 +885,43 @@ impl State {
         }
     }
 
+    /// A formation's palette as far as it's known: Some(None) for none (the theme's
+    /// colours), None while it's still to be sampled.
+    fn palette_of(&self, name: &str) -> Option<Option<crate::colors::Palette>> {
+        if let Some(p) = self.config.palettes.get(name).and_then(|p| p.palette()) {
+            return Some(Some(p));
+        }
+        if let Some((n, p)) = &self.live_palette
+            && n == name
+        {
+            return Some(Some(p.clone()));
+        }
+        self.sampled.get(name).cloned()
+    }
+
+    /// Independent screens showing a formation of their own: each with that formation's
+    /// palette, for the windows on it (the global colours, the bar's accent and the
+    /// shell follow the rotation). Empty while live colours colour each window.
+    fn screen_palettes(&self) -> Vec<(String, crate::colors::Palette)> {
+        if !self.config.follow_colors || self.loaded.is_none() || self.behind_wanted() {
+            return vec![];
+        }
+        self.outputs
+            .iter()
+            .filter_map(|o| {
+                let file = self.pinned_file(o)?;
+                let p = self.palette_of(export::stem(&file))??;
+                Some((o.clone(), p))
+            })
+            .collect()
+    }
+
+    /// A window opened, closed or moved (Hyprland's events): with monitors coloured on
+    /// their own, its border is painted again at the next tick.
+    pub fn windows_changed(&mut self) {
+        self.windows_dirty = true;
+    }
+
     pub fn wanted_colors(&self) -> Wanted {
         if !self.config.follow_colors || !self.active() || self.loaded.is_none() {
             return Wanted::Theme;
@@ -995,17 +1070,35 @@ impl State {
             (Some(a), w) => a == w,
             _ => false,
         };
-        if unchanged {
+        // Windows take colours one by one unless live colours do it: the monitors with a
+        // formation of their own, painted again when those change or a window moves
+        // (at most four times a second).
+        let windows = !self.behind_wanted();
+        let screens = self.screen_palettes();
+        let repaint = windows
+            && (screens != self.screen_colors
+                || (self.windows_dirty
+                    && !screens.is_empty()
+                    && self.last_paint.elapsed() >= Duration::from_millis(250)));
+        if unchanged && !repaint {
             return;
         }
+        self.windows_dirty = false;
+        self.last_paint = Instant::now();
         if cfg!(test) {
             // Tests never recolour the desktop they run on.
             self.colors_applied = Some(want);
+            self.screen_colors = screens;
             return;
         }
-        if let Some(theme) = crate::colors::Theme::load(&self.theme_dir) {
-            theme.apply(want.as_ref());
+        if unchanged {
+            let own = screens.clone();
+            std::thread::spawn(move || crate::behind::paint_windows(&own));
+            self.screen_colors = screens;
+        } else if let Some(theme) = crate::colors::Theme::load(&self.theme_dir) {
+            theme.apply(want.as_ref(), windows.then(|| screens.clone()));
             self.colors_applied = Some(want);
+            self.screen_colors = screens;
         }
     }
 
@@ -1824,10 +1917,22 @@ impl State {
                 }
             }
         }
-        self.write_toml(|t| Config::copy_section(&t, &stem, &new_stem, &["order"]))?;
-        if let Some(v) = self.live_export.get(&stem).cloned() {
-            self.live_export.insert(new_stem.clone(), v);
-        }
+        // Every setting, as the original has them now: its table (on/off, colours), then
+        // each of its settings written out, unsaved changes and the theme's [defaults]
+        // included, so the copy looks as the original does and stays that way.
+        let now = self
+            .config
+            .exports
+            .get(&stem)
+            .cloned()
+            .unwrap_or_else(|| self.config.defaults.clone());
+        self.write_toml(|t| {
+            let mut t = Config::copy_section(&t, &stem, &new_stem, &["order"]);
+            for (k, v) in now.pairs() {
+                t = Config::update_text(&t, &new_stem, &k, &config::toml_value(&k, v));
+            }
+            t
+        })?;
         if let Some(v) = self.sampled.get(&stem).cloned() {
             self.sampled.insert(new_stem.clone(), v);
         }
@@ -2145,6 +2250,20 @@ impl State {
     }
 
     fn set_option(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let name = self.current_name();
+        self.set_option_on(key, value, &name)
+    }
+
+    /// The formation a command names (`set KEY VALUE FORMATION`, `reset FORMATION`): the
+    /// panel names the one a screen shows when it's set to that screen.
+    fn formation_named(&self, name: &str) -> Result<String, String> {
+        self.resolve(name)
+            .map(|f| export::stem(&f).to_string())
+            .ok_or_else(|| format!("no formation called {}", name))
+    }
+
+    /// Sets one setting: a global one, or one of formation `name`'s.
+    fn set_option_on(&mut self, key: &str, value: &str, name: &str) -> Result<(), String> {
         let key = config::canonical(key);
         if !self.active() {
             return Err("the current theme isn't live".into());
@@ -2173,7 +2292,7 @@ impl State {
             ) => 0.0,
             _ => config::number(value).ok_or_else(|| format!("not a number: {}", value))?,
         };
-        let consts_before = self.current_options().consts;
+        let consts_before = self.config.for_export(name).consts;
         match key {
             "fps" => {
                 self.live_global.insert(key.into(), v.clamp(1.0, 240.0));
@@ -2214,13 +2333,13 @@ impl State {
                     return Err(format!("unknown setting: {}", key));
                 }
                 self.live_export
-                    .entry(self.current_name())
+                    .entry(name.to_string())
                     .or_default()
                     .insert(key.into(), v);
             }
         }
         self.apply_overrides();
-        if self.current_options().consts != consts_before {
+        if self.config.for_export(name).consts != consts_before {
             // Constants are compiled into the formation's shader.
             self.reload_formations();
         }
@@ -2293,11 +2412,17 @@ impl State {
     }
 
     fn reset(&mut self) {
-        let before = self.current_options();
+        let name = self.current_name();
+        self.reset_on(&name);
+    }
+
+    /// Drops the unsaved global settings and formation `name`'s.
+    fn reset_on(&mut self, name: &str) {
+        let before = self.config.for_export(name);
         self.live_global.clear();
-        self.live_export.remove(&self.current_name());
+        self.live_export.remove(name);
         self.apply_overrides();
-        let now = self.current_options();
+        let now = self.config.for_export(name);
         if now.consts != before.consts {
             self.reload_formations();
         }
@@ -2500,18 +2625,16 @@ impl State {
             "unsaved": self.defaulted || !self.live_global.is_empty() || !self.live_export.is_empty(),
             "cadence": { "refresh": refresh, "every": every, "effectiveFps": refresh / every as f64 },
             "renderer": "native",
+            "gpu": self.config.gpu,
+            "gpus": self.gpus.iter().map(|g| json!({
+                "id": g.id, "name": g.name, "type": g.kind, "model": g.model,
+                "displays": g.displays,
+                "current": self.gpu_in_use.as_deref() == Some(g.id.as_str()),
+            })).collect::<Vec<_>>(),
             // A picture's frames' resolution: the most its resolution reaches.
             "picture": self.loaded.as_ref().and_then(|e| e.full).map(|f| json!({"full": f})),
             "unsupported": self.unsupported.iter().map(|(f, e)| json!({"file": f, "reason": e})).collect::<Vec<_>>(),
-            "options": {
-                "brightness": o.brightness, "soften_highlights": o.highlights, "distance": o.distance, "zoom": o.zoom,
-                "height": o.height, "orbit": o.orbit, "speed": o.speed,
-                "density": o.density, "jitter": o.jitter,
-                "move_x": o.shift[0], "move_y": o.shift[1],
-                "camera_x": o.eye[0], "camera_y": o.eye[1], "camera_z": o.eye[2],
-                "tilt": o.tilt.unwrap_or_else(|| crate::camera::Camera::tilt_of(o.distance, o.height)),
-                "roll": o.roll,
-            },
+            "options": options_json(&o),
         })
     }
 
@@ -2546,6 +2669,20 @@ impl State {
                 let r = self.write_global(|t| {
                     Config::update_text(&t, "", "screens", &format!("\"{}\"", m))
                 });
+                result(r, self)
+            }
+            ["gpu", choice] => {
+                // Kept at once, like the screens: it's this machine's, not the theme's.
+                let Some(g) = config::valid_gpu(choice) else {
+                    return json!({ "error": format!("not a GPU: {}", choice) }).to_string();
+                };
+                if g != crate::vk::AUTO
+                    && !self.gpus.is_empty()
+                    && !self.gpus.iter().any(|x| x.id == g || x.model == g)
+                {
+                    return json!({ "error": format!("no GPU {} here (omasim gpu lists them)", g) }).to_string();
+                }
+                let r = self.write_global(|t| Config::update_text(&t, "", "gpu", &format!("\"{}\"", g)));
                 result(r, self)
             }
             ["screen", screen, "follow"] => {
@@ -2618,6 +2755,12 @@ impl State {
                 let r = self.set_option(k, v);
                 result(r, self)
             }
+            ["set", k, v, name] => {
+                let r = self
+                    .formation_named(name)
+                    .and_then(|n| self.set_option_on(k, v, &n));
+                result(r, self)
+            }
             ["save"] => {
                 let r = self.save();
                 result(r, self)
@@ -2630,6 +2773,13 @@ impl State {
                 self.reset_all(false);
                 self.status().to_string()
             }
+            ["reset", name] => match self.formation_named(name) {
+                Ok(n) => {
+                    self.reset_on(&n);
+                    self.status().to_string()
+                }
+                Err(e) => json!({ "error": e }).to_string(),
+            },
             ["defaults"] => {
                 self.reset_all(true);
                 self.status().to_string()
@@ -3003,6 +3153,19 @@ fn behind_interval() -> Duration {
             .filter(|ms| (20..=10_000).contains(ms))
             .unwrap_or(50)
     }))
+}
+
+/// A formation's settings as the panel reads them.
+fn options_json(o: &ExportOptions) -> Value {
+    json!({
+        "brightness": o.brightness, "soften_highlights": o.highlights, "distance": o.distance, "zoom": o.zoom,
+        "height": o.height, "orbit": o.orbit, "speed": o.speed, "consts": o.consts,
+        "density": o.density, "jitter": o.jitter,
+        "move_x": o.shift[0], "move_y": o.shift[1],
+        "camera_x": o.eye[0], "camera_y": o.eye[1], "camera_z": o.eye[2],
+        "tilt": o.tilt.unwrap_or_else(|| crate::camera::Camera::tilt_of(o.distance, o.height)),
+        "roll": o.roll,
+    })
 }
 
 #[cfg(test)]
@@ -3386,6 +3549,80 @@ mod tests {
         assert_eq!(st["screensaver"], true, "{}", st);
         s.dismiss_screensaver();
         assert!(matches!(s.saver, Some(Saver::Out { .. })));
+    }
+
+    #[test]
+    fn windows_take_their_own_screens_palette() {
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        let p = |c: u8| crate::colors::Palette { border: vec![[c, 0, 0], [0, c, 0]], accent: [c, c, c] };
+        s.outputs = vec!["DP-2".into(), "DP-3".into()];
+        s.config.live_colors = false;
+        for (i, f) in s.exports.clone().iter().enumerate() {
+            s.sampled.insert(export::stem(f).to_string(), Some(p(i as u8 + 1)));
+        }
+        let current = s.current_name();
+        let other = s
+            .exports
+            .iter()
+            .map(|f| export::stem(f).to_string())
+            .find(|n| *n != current)
+            .unwrap();
+        // Mirrored, or nothing of their own: the rotation's colours everywhere.
+        assert!(s.screen_palettes().is_empty());
+        s.command("screens independent");
+        s.config.live_colors = false;
+        assert!(s.screen_palettes().is_empty());
+        s.command(&format!("screen DP-3 {}", other));
+        s.config.live_colors = false;
+        let own = s.screen_palettes();
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].0, "DP-3");
+        assert_eq!(Some(Some(own[0].1.clone())), s.palette_of(&other));
+        // Painted once; a window event paints again, nothing else does.
+        s.sync_colors();
+        assert_eq!(s.screen_colors, own);
+        // Live colours colour every window themselves.
+        s.config.live_colors = true;
+        assert!(s.screen_palettes().is_empty());
+        s.config.live_colors = false;
+        s.command("screens mirror");
+        s.config.live_colors = false;
+        assert!(s.screen_palettes().is_empty());
+    }
+
+    #[test]
+    fn choosing_a_gpu() {
+        let Some((tmp, mut s)) = theme_state() else {
+            return;
+        };
+        let global = tmp.0.join("omasim-config.toml");
+        let gpu = |id: &str, kind: &'static str| crate::vk::GpuInfo {
+            id: id.into(),
+            name: format!("GPU {}", id),
+            kind,
+            model: "10de:2c02".into(),
+            displays: kind == "discrete",
+        };
+        s.gpus = vec![gpu("0000:01:00.0", "discrete"), gpu("0000:00:02.0", "integrated")];
+        s.gpu_in_use = Some("0000:01:00.0".into());
+        let st: Value = serde_json::from_str(&s.command("status")).unwrap();
+        assert_eq!(st["gpu"], "auto");
+        assert_eq!(st["gpus"][0]["current"], true);
+        assert_eq!(st["gpus"][1]["type"], "integrated");
+        // Kept at once in config.toml, no Save needed.
+        let st: Value = serde_json::from_str(&s.command("gpu 0000:00:02.0")).unwrap();
+        assert_eq!(st["gpu"], "0000:00:02.0");
+        assert!(std::fs::read_to_string(&global).unwrap().contains("gpu = \"0000:00:02.0\""));
+        // One that isn't here, or isn't an id at all, is refused and changes nothing.
+        let r: Value = serde_json::from_str(&s.command("gpu 0000:09:00.0")).unwrap();
+        assert!(r["error"].is_string());
+        let r: Value = serde_json::from_str(&s.command("gpu ../x")).unwrap();
+        assert!(r["error"].is_string());
+        assert_eq!(s.config.gpu, "0000:00:02.0");
+        s.command("gpu auto");
+        assert_eq!(s.config.gpu, "auto");
     }
 
     #[test]
@@ -3852,6 +4089,33 @@ mod tests {
             "Picture_1 and _2 are taken: {}",
             st
         );
+        // Adjustments not saved yet come along too: the copy looks as the original did.
+        s.command(&format!("goto {}", pic));
+        s.command("set zoom 30");
+        s.command("set speed 2.5");
+        let st: Value = serde_json::from_str(&s.command(&format!("duplicate {}", pic))).unwrap();
+        let tuned = st["duplicated"].as_str().unwrap_or_else(|| panic!("{}", st)).to_string();
+        s.command(&format!("goto {}", tuned));
+        let o = s.current_options();
+        assert_eq!((o.zoom, o.speed, o.distance), (30.0, 2.5, 41.0), "unsaved settings came with it");
+        // And they're the copy's own saved settings, all of them: dropping unsaved changes
+        // (or a restart) doesn't take the copy back to the original's saved ones.
+        let toml = std::fs::read_to_string(tmp.0.join("theme/live/omasim.toml")).unwrap();
+        let table = toml.split(&format!("[{}]\n", tuned)).nth(1).unwrap_or("").split("\n[").next().unwrap();
+        for line in ["zoom = 30", "speed = 2.5", "distance = 41", "brightness = ", "roll = ", "jitter = "] {
+            assert!(table.contains(line), "{} missing from [{}]:\n{}", line, tuned, table);
+        }
+        s.command(&format!("reset {}", tuned));
+        assert_eq!(s.current_options().zoom, 30.0, "kept once unsaved changes are dropped");
+        // A formation can be set by name (the panel does, for one a screen shows): the
+        // rotation's own isn't touched.
+        let st: Value = serde_json::from_str(&s.command(&format!("set zoom 12 {}", pic))).unwrap();
+        assert!(st.get("error").is_none(), "{}", st);
+        assert_eq!(s.config.for_export(&pic).zoom, 12.0);
+        assert_eq!(s.current_options().zoom, 30.0, "the one showing keeps its own");
+        s.command(&format!("reset {}", pic));
+        assert_eq!(s.config.for_export(&pic).zoom, 0.0, "back to its saved zoom (its 30 was never saved)");
+        assert!(err(&mut s, "set zoom 12 nothing-here").contains("no formation"));
         assert!(err(&mut s, "duplicate nothing-here").contains("no formation"));
     }
 }

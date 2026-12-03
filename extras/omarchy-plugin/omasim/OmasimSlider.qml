@@ -63,7 +63,9 @@ Item {
   signal released(real value)
 
   readonly property color fg: row.bar ? row.bar.foreground : Commons.Color.foreground
-  readonly property color tint: row.highlighted ? Commons.Color.accent : row.fg
+  // The panel passes its own (a screen's formation colours); the theme's otherwise.
+  property color accent: Commons.Color.accent
+  readonly property color tint: row.highlighted ? row.accent : row.fg
   readonly property real current: isNaN(row.stepped) ? row.value : row.stepped
   readonly property string shown: row.format(slider.dragging ? slider.liveValue : row.current)
 

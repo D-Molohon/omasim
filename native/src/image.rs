@@ -197,6 +197,7 @@ const W = {w};             // the dots across the frames hold
 const H = {h};             // and down
 const spacing = {spacing:.4};  // world units between neighbouring dots, with all of them
 const hold = 24;          // seconds for each turn
+const turning = 1;        // 1 turns the picture; 0 keeps it face-on (the panel's Turn)
 const rest = 0.4;         // the share of each turn it rests face-on, first
 const layers = {layers};        // copies of the picture, one behind another: its thickness
 const gap = 3;            // between layers, in dots
@@ -250,7 +251,7 @@ const dim = layers > 1 ? 1 - shade * layer / (layers - 1) : 1;
 // out, every hold seconds. (`omasim still` takes an image formation at hold seconds,
 // face-on after one turn.)
 const phase = (time % hold) / hold;
-const turn = ease((phase - rest) / (1 - rest)) * Math.PI * 2;
+const turn = turning * ease((phase - rest) / (1 - rest)) * Math.PI * 2;
 target.set(px * Math.cos(turn) + pz * Math.sin(turn), py, pz * Math.cos(turn) - px * Math.sin(turn));
 
 // Each dot is its pixels: the colour, and clear where the picture is (a cut-out GIF keeps
@@ -263,9 +264,48 @@ size(ca * shown * Math.max(sx, sy) / 0.3 * (layer > 0 ? gap : 1));
     )
 }
 
+/// A picture formation made before it could stop turning, given the switch: `turning`,
+/// which omasim.toml's `const.turning` (the panel's Turn) sets to 0 to keep it face-on.
+/// Only the code read is changed; the file stays as it was. Anything else comes back as is.
+pub fn upgrade(code: &str) -> std::borrow::Cow<'_, str> {
+    const OLD: &str = "const turn = ease((phase - rest) / (1 - rest)) * Math.PI * 2;";
+    if !code.contains("Made by `omasim image`")
+        || code.contains("const turning = ")
+        || code.matches(OLD).count() != 1
+    {
+        return code.into();
+    }
+    code.replacen(
+        OLD,
+        "const turning = 1;\nconst turn = turning * ease((phase - rest) / (1 - rest)) * Math.PI * 2;",
+        1,
+    )
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_can_stop_turning_old_or_new() {
+        let new = template("t", FRAMES_FILE, 100, 50, picture::Kind::Png, 1, &Options::default());
+        assert!(new.contains("const turning = 1;"));
+        assert_eq!(upgrade(&new), new.as_str(), "new pictures need nothing");
+        // One made before the switch gets it when it loads, and only once.
+        let old = new.replace("const turning = 1;        // 1 turns the picture; 0 keeps it face-on (the panel's Turn)\n", "")
+            .replace("const turn = turning * ease(", "const turn = ease(");
+        assert!(!old.contains("const turning") && !old.contains("turning * "));
+        let up = upgrade(&old);
+        assert!(up.contains("const turning = 1;\nconst turn = turning * ease("));
+        assert_eq!(upgrade(&up), up);
+        // Both load, and const.turning = 0 reaches either.
+        let off = std::collections::HashMap::from([("turning".to_string(), 0.0)]);
+        for code in [new.as_str(), old.as_str()] {
+            assert!(crate::export::load(code, &off).is_ok());
+        }
+        assert_eq!(upgrade("const turn = ease((phase - rest) / (1 - rest)) * Math.PI * 2;"), "const turn = ease((phase - rest) / (1 - rest)) * Math.PI * 2;", "not a picture: untouched");
+    }
 
     #[test]
     fn resolution_scales_the_dots_each_way() {

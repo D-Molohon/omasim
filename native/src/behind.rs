@@ -1013,7 +1013,15 @@ impl State {
 /// Gives every window Hyprland's global border colours back (for `omasim restore-colors`,
 /// turning live colours off, and theme switches).
 pub fn restore_all() {
-    let Some((_, clients)) = layout() else {
+    paint_windows(&[]);
+}
+
+/// Every window's own border colours: on a monitor listed in `own` (monitor name, its
+/// formation's palette), that palette as the active border; everywhere else Hyprland's
+/// global colours. Inactive borders always take the global one. Windows on a monitor's
+/// other workspaces count as on it, so they're right when that workspace comes up.
+pub fn paint_windows(own: &[(String, crate::colors::Palette)]) {
+    let Some((monitors, clients)) = layout() else {
         return;
     };
     let (Some(active), Some(inactive)) = (
@@ -1024,9 +1032,26 @@ pub fn restore_all() {
     };
     let lua: Vec<String> = clients
         .iter()
-        .map(|c| set_props(&c.address, &active, &inactive))
+        .map(|c| {
+            let mine = monitors
+                .iter()
+                .find(|m| m.id == c.monitor)
+                .and_then(|m| own.iter().find(|(name, _)| *name == m.name))
+                .and_then(|(_, p)| palette_prop(p));
+            set_props(&c.address, mine.as_deref().unwrap_or(&active), &inactive)
+        })
         .collect();
     send(&lua);
+}
+
+/// A palette's border gradient in set_prop's form (see `from_hyprland_gradient`).
+fn palette_prop(p: &crate::colors::Palette) -> Option<String> {
+    let words: Vec<String> = p
+        .border
+        .iter()
+        .map(|c| format!("ee{:02x}{:02x}{:02x}", c[0], c[1], c[2]))
+        .collect();
+    from_hyprland_gradient(&format!("{} 45deg", words.join(" ")))
 }
 
 /// One call per reading, changed or not: the plugin goes back to the theme's border

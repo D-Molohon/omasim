@@ -101,5 +101,16 @@
   "Rename": "Rename",
   "Jitter": "Jitter",
   "Sharpness": "Sharpness",
-  "Density": "Density"
+  "Density": "Density",
+  "GPU": "GPU",
+  "Drawing with %1, chosen automatically": "Drawing with %1, chosen automatically",
+  "Drawing with %1": "Drawing with %1",
+  "Opens when the wallpaper draws again": "Opens when the wallpaper draws again",
+  "Automatic": "Automatic",
+  "The GPU your monitors are plugged into; an integrated one first, to save power": "The GPU your monitors are plugged into; an integrated one first, to save power",
+  "%1 · %2": "%1 · %2",
+  "monitors plugged in": "monitors plugged in",
+  "Previous formation on %1": "Previous formation on %1",
+  "Next formation on %1": "Next formation on %1",
+  "Turn": "Turn"
 }

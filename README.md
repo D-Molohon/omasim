@@ -179,6 +179,31 @@ Window colours follow the rotation's formation. Monitors can be plugged in and o
 time; in mirror mode the simulation moves to whichever monitor is now the largest,
 without restarting.
 
+## Choosing a GPU
+
+With more than one GPU (a desktop with a graphics card beside the processor's own, a
+laptop with two), Omasim draws with the one your monitors are plugged into. A frame drawn
+on one GPU and shown by another is copied between them every frame, and on some pairs (an
+Intel iGPU drawing for screens on an NVIDIA card) it arrives black. Among GPUs with
+monitors, or when that can't be told, it takes an integrated one first, for the power.
+
+To choose one yourself, open **System** in the panel and click a GPU under **GPU**
+(**Automatic** goes back), or from a terminal:
+
+```
+$ omasim gpu
+  0000:01:00.0  NVIDIA GeForce RTX 5080  (discrete, monitors)   <- drawing
+  0000:00:02.0  Intel(R) UHD Graphics 770 (RPL-S)  (integrated)
+gpu = "auto"   (omasim gpu ID to choose one, omasim gpu auto to let Omasim)
+$ omasim gpu 0000:01:00.0
+```
+
+The change applies at once: the wallpaper closes on one GPU and fades back in on the
+other. It's kept in `config.toml` as `gpu = "0000:01:00.0"`, the GPU's PCI address (or
+its vendor and device, `"10de:2c02"`, where the driver doesn't give one); a GPU that
+isn't there any more falls back to automatic. The panel shows the choice only with more
+than one GPU to choose from.
+
 ## Particles
 
 Omasim draws 75% of each formation's particles (outside performance mode; **Density**
@@ -318,6 +343,11 @@ idle plugin (`omarchy plugin clone omarchy.idle`, Omarchy's way of customising a
 plugin) and changes its screensaver command to
 `omasim-screensaver || omarchy-launch-screensaver`, so other themes keep Omarchy's.
 
+It also makes windows glassy (`omarchy hyprland window transparency glassy`), so terminals
+get a see-through background and the wallpaper shows behind them. With Omarchy's default
+window style, terminals are 96–98.5% opaque and the wallpaper barely shows. It only
+changes that default: if you chose opaque windows, they stay opaque.
+
 ### Uninstall
 
 ```sh
@@ -330,6 +360,7 @@ Hyprland's blur, if Omasim had paused it) back. Then undo what `omasim init` set
 ```sh
 omarchy plugin remove omasim --yes           # the bar widget
 omarchy plugin remove "$USER.idle" --yes     # the screensaver: Omarchy's idle plugin comes back
+omarchy hyprland window transparency transparent   # windows as Omarchy has them
 ```
 
 Your themes keep their `live/` folders and `~/.config/omasim/` keeps the settings; delete
@@ -343,7 +374,8 @@ them to remove every trace.
 - A Vulkan 1.3 GPU and driver (Mesa's Intel or AMD drivers, or NVIDIA's). There is no
   OpenGL or software fallback. Present timing (`VK_EXT_present_timing`, in Mesa's Intel
   driver) makes it lighter on power, but isn't required. So far it has been tested on
-  Intel Iris Xe only; reports from AMD and NVIDIA machines are welcome.
+  Intel Iris Xe and an NVIDIA RTX 5080 (beside an Intel iGPU; see
+  [Choosing a GPU](#choosing-a-gpu)); reports from AMD machines are welcome.
 - Not X11, and not other desktops' wallpaper systems.
 - Formations are a subset of JavaScript:
   no strings, objects, classes, `switch`, or code that runs once rather than per particle.
@@ -439,6 +471,7 @@ low_battery = true        # performance mode on by itself when the battery runs 
 low_battery_level = 20    # ...at this percentage or less, on battery
 screens = "mirror"        # "independent": one simulation per monitor
 screen_formations = ""    # independent: "HDMI-A-1=3-breathing-lattice, DP-1=0-star-tunnel"
+gpu = "auto"              # or an id from `omasim gpu`: the GPU that draws (see Choosing a GPU)
 brightness_floor = 0.3    # gain at 0% backlight; 1 at 100%
 hold = false              # the rotation is held (omasim hold); hold_left = seconds left
 auto_performance = true
@@ -499,6 +532,7 @@ expose knobs like `SCALE` or `SPREAD` at the top.
 | `omasim next` / `omasim prev` | switch formation now; restarts the rotation countdown |
 | `omasim screens mirror\|independent` | one simulation on every monitor (the default), or one each |
 | `omasim screen MONITOR FORMATION` / `omasim screen MONITOR follow` | give a monitor its own formation (independent screens), or put it back on the rotation |
+| `omasim gpu` / `omasim gpu ID\|auto` | list the GPUs Omasim can draw with (and the one it does), or choose one; kept at once in `config.toml` |
 | `omasim hold [on\|off\|toggle]` | hold the rotation on the current formation, or resume the countdown where it stopped (also: click NEXT IN in the bar widget). Kept across restarts |
 | `omasim goto NAME` | show a formation now (`4-hydrodynamic` or just `hydrodynamic`) |
 | `omasim enable NAME` / `omasim disable NAME` | put a formation in or out of the rotation (saved to the theme) |
