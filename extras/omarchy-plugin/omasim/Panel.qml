@@ -343,15 +343,19 @@ Panel {
     }
   }
 
-  // Every monitor's refresh rate, rounded (59.95 Hz counts as 60).
-  function refreshRates() {
-    var out = []
+  // The refresh rate the frame-rate slider works to, rounded (59.95 Hz counts as 60):
+  // the targeted monitor's while screens are independent (each draws at its own rate);
+  // shared, the slowest monitor's, since every monitor shows the frames it gets.
+  function frameRefresh() {
+    var slowest = 0
     var ms = Hyprland.monitors.values
     for (var i = 0; i < ms.length; i++) {
       var hz = ms[i].lastIpcObject && ms[i].lastIpcObject.refreshRate ? Math.round(ms[i].lastIpcObject.refreshRate) : 0
-      if (hz > 0 && out.indexOf(hz) < 0) out.push(hz)
+      if (hz <= 0) continue
+      if (root.perScreen && ms[i].name === root.screenTarget) return hz
+      if (!slowest || hz < slowest) slowest = hz
     }
-    return out.length ? out : [60]
+    return slowest || 60
   }
 
   // The first number in typed text ("×1.5" -> 1.5), or NaN.
@@ -1809,26 +1813,22 @@ Panel {
             onReleased: function(v) { root.send("performance_fps", Math.round(v)) }
           }
 
-          // Only rates that divide a display's refresh give evenly spaced frames, so the
-          // slider steps through those, for every monitor (one setting drives them all; each
-          // draws on every Nth of its own refreshes): 60 Hz gives 15, 20, 30 and 60, and a
-          // 100 Hz monitor beside it adds 25, 33, 50 and 100. Below 15 the camera's motion
-          // visibly strobes, so it stops there. 120 is always there, which a monitor that
-          // can't go that fast takes as its own full rate (a monitor never draws more than
-          // once a refresh).
+          // Only rates that divide the display's refresh give evenly spaced frames, so the
+          // slider steps through those, up to that refresh (a monitor never draws more than
+          // once a refresh): 60 Hz gives 15, 20, 30 and 60; 165 Hz 15 ... 55, 83 and 165.
+          // Independent, it's the targeted monitor's; shared, the slowest one's. Below 15 the
+          // camera's motion visibly strobes, so it stops there; above 240 (a 360 or 480 Hz
+          // display), the most Omasim takes.
           OmasimSlider {
-            readonly property int topRate: 120
+            readonly property int refresh: root.frameRefresh()
             readonly property var rates: {
-              // 120 always (as fast as most monitors go), and each monitor's own rates up to
-              // 240, the most Omasim takes (a 360 or 480 Hz display stops there).
-              var out = [topRate]
-              var all = root.refreshRates()
-              for (var k = 0; k < all.length; k++)
-                for (var n = Math.floor(all[k] / 15); n >= 1; n--) {
-                  var r = Math.round(all[k] / n)
-                  if (r <= 240 && out.indexOf(r) < 0) out.push(r)
-                }
-              return out.sort(function(a, b) { return a - b })
+              var out = []
+              for (var n = Math.floor(refresh / 15); n >= 1; n--) {
+                var r = Math.round(refresh / n)
+                if (r <= 240 && out.indexOf(r) < 0) out.push(r)
+              }
+              if (!out.length) out.push(Math.min(240, refresh))
+              return out
             }
             function nearest(v) {
               var best = 0
