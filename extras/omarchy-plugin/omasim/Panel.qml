@@ -1633,7 +1633,9 @@ Panel {
             readonly property real refresh: root.refreshRate()
             readonly property var rates: {
               var out = []
-              for (var n = Math.floor(refresh / 15); n >= 1; n--) out.push(Math.round(refresh / n))
+              // Up to 240, the most Omasim takes (a 360 or 480 Hz display stops there).
+              for (var n = Math.floor(refresh / 15); n >= 1; n--) if (Math.round(refresh / n) <= 240) out.push(Math.round(refresh / n))
+              if (!out.length) out.push(Math.min(240, Math.round(refresh)))
               return out
             }
             function nearest(v) {

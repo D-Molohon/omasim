@@ -167,6 +167,15 @@ fn split_gradient(g: &str) -> Option<(Vec<String>, u32)> {
     (!stops.is_empty()).then_some((stops, angle))
 }
 
+/// The biggest colors.toml or shell.toml recoloured (Omarchy's are about 1 KB).
+const MAX_COLOR_FILE: usize = 256 << 10;
+
+/// `#rgb`, `#rrggbb` or `#rrggbbaa`.
+fn is_hex(s: &str) -> bool {
+    s.strip_prefix('#')
+        .is_some_and(|h| matches!(h.len(), 3 | 6 | 8) && h.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// A quoted value from a theme TOML line: `key = "value"`.
 fn toml_str(text: &str, key: &str) -> Option<String> {
     text.lines().find_map(|l| {
@@ -186,10 +195,19 @@ pub struct Theme {
 
 impl Theme {
     pub fn load(theme_dir: &Path) -> Option<Theme> {
-        let colors = crate::export::read_code(&theme_dir.join("colors.toml")).ok()?;
-        let shell = crate::export::read_code(&theme_dir.join("shell.toml")).unwrap_or_default();
-        let accent = toml_str(&colors, "accent")?;
-        let border = toml_str(&colors, "hyprland_active_border")?;
+        // Never through a link: the text goes to omarchy-shell, so a link could hand it
+        // any of the user's files.
+        let colors = crate::export::read_theme_code(&theme_dir.join("colors.toml")).ok()?;
+        let shell = crate::export::read_theme_code(&theme_dir.join("shell.toml")).unwrap_or_default();
+        // Swapped in by find-and-replace, so each must be a real colour: an empty one
+        // would match between every character (a 64 KB file became 200 MB). And the files
+        // must be the size colour files are, so no swap can grow them without bound.
+        if colors.len() > MAX_COLOR_FILE || shell.len() > MAX_COLOR_FILE {
+            return None;
+        }
+        let accent = toml_str(&colors, "accent").filter(|a| is_hex(a))?;
+        let border = toml_str(&colors, "hyprland_active_border")
+            .filter(|b| b.len() >= 4 && split_gradient(b).is_some())?;
         Some(Theme {
             colors,
             shell,
@@ -264,7 +282,9 @@ fn run(cmd: &str, args: &[&str]) {
 }
 
 pub fn runtime_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
 }
 
 /// One request on a fresh connection (both sockets answer one request and close), and
@@ -442,6 +462,43 @@ pub fn moved(from: &Palette, to: &Palette) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colour_files_are_never_read_through_a_link() {
+        let dir = std::env::temp_dir().join(format!("omasim-colors-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, "CANARY").unwrap();
+        let colors = "accent = \"#9b4dff\"\nhyprland_active_border = \"rgba(f2337fee) rgba(9b4dffee) 45deg\"\n";
+        std::fs::write(dir.join("colors.toml"), colors).unwrap();
+        // shell.toml a link: its target is never read (it would go to omarchy-shell).
+        std::os::unix::fs::symlink(&secret, dir.join("shell.toml")).unwrap();
+        let t = Theme::load(&dir).unwrap();
+        assert!(!t.shell.contains("CANARY"));
+        // colors.toml a link: no colours at all.
+        std::fs::remove_file(dir.join("colors.toml")).unwrap();
+        std::fs::write(&secret, colors).unwrap();
+        std::os::unix::fs::symlink(&secret, dir.join("colors.toml")).unwrap();
+        assert!(Theme::load(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_theme_with_an_empty_or_odd_colour_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("omasim-colors-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let border = "hyprland_active_border = \"rgba(f2337fee) rgba(9b4dffee) 45deg\"\n";
+        for (accent, ok) in [("\"#9b4dff\"", true), ("\"\"", false), ("\"9b4dff\"", false), ("\"#12\"", false)] {
+            std::fs::write(dir.join("colors.toml"), format!("accent = {}\n{}{}", accent, border, "x".repeat(4096))).unwrap();
+            assert_eq!(Theme::load(&dir).is_some(), ok, "{}", accent);
+        }
+        std::fs::write(dir.join("colors.toml"), "accent = \"#9b4dff\"\nhyprland_active_border = \"\"\n").unwrap();
+        assert!(Theme::load(&dir).is_none());
+        std::fs::write(dir.join("colors.toml"), format!("accent = \"#9b4dff\"\n{}{}", border, "x".repeat(MAX_COLOR_FILE))).unwrap();
+        assert!(Theme::load(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn gradients_carry_only_colours_into_lua() {

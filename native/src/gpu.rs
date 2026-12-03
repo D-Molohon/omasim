@@ -310,6 +310,10 @@ pub struct Renderer {
     scene_pl: vk::PipelineLayout,
     post_pl: vk::PipelineLayout,
     formation: vk::Pipeline,
+    /// The next formation's pipeline being made, and ones overtaken by a later switch
+    /// (destroyed once made).
+    compiling: Option<Compiling>,
+    abandoned: Vec<Compiling>,
     physics: vk::Pipeline,
     scene: vk::Pipeline,
     highpass: vk::Pipeline,
@@ -405,13 +409,27 @@ fn compute_pipeline(
     layout: vk::PipelineLayout,
     src: &str,
 ) -> Result<vk::Pipeline, String> {
-    let module = gpu.shader_module(&Gpu::spirv(src)?)?;
+    compute_pipeline_on(&gpu.device, layout, src)
+}
+
+/// A compute pipeline from a device alone, so it can be made on another thread (creating
+/// shader modules and pipelines needs no lock on the device).
+fn compute_pipeline_on(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    src: &str,
+) -> Result<vk::Pipeline, String> {
+    let words = Gpu::spirv(src)?;
+    let module = unsafe {
+        device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+    }
+    .map_err(|e| format!("vkCreateShaderModule: {}", e))?;
     let stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
         .name(c"main");
     let r = unsafe {
-        gpu.device.create_compute_pipelines(
+        device.create_compute_pipelines(
             vk::PipelineCache::null(),
             &[vk::ComputePipelineCreateInfo::default()
                 .stage(stage)
@@ -419,9 +437,56 @@ fn compute_pipeline(
             None,
         )
     };
-    unsafe { gpu.device.destroy_shader_module(module, None) };
+    unsafe { device.destroy_shader_module(module, None) };
     r.map(|p| p[0])
         .map_err(|(_, e)| format!("compute pipeline: {}", e))
+}
+
+/// A formation's pipeline being made on another thread while the last one keeps drawing.
+struct Compiling {
+    generation: u64,
+    export: Export,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<Result<vk::Pipeline, String>>>,
+}
+
+impl Compiling {
+    fn start(device: &ash::Device, layout: vk::PipelineLayout, generation: u64, export: Export) -> Compiling {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (device, flag, src) = (device.clone(), done.clone(), formation_src(&export));
+        let thread = std::thread::Builder::new()
+            .name("omasim-compile".into())
+            .spawn(move || {
+                let r = compute_pipeline_on(&device, layout, &src);
+                flag.store(true, std::sync::atomic::Ordering::Release);
+                r
+            })
+            .ok();
+        if thread.is_none() {
+            done.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Compiling { generation, export, done, thread }
+    }
+
+    fn ready(&self) -> bool {
+        self.done.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The pipeline, waiting for it if it isn't made yet.
+    fn finish(&mut self) -> Result<vk::Pipeline, String> {
+        match self.thread.take() {
+            Some(t) => t.join().unwrap_or_else(|_| Err("the shader compiler failed".into())),
+            None => Err("couldn't start the shader compiler".into()),
+        }
+    }
+}
+
+/// Where switching to a formation has got to.
+pub enum Switch {
+    /// Its shader is still being compiled; the last formation is still drawn.
+    Compiling,
+    /// Switched (true), or it couldn't be (false).
+    Done(bool),
 }
 
 struct GraphicsDesc<'a> {
@@ -819,6 +884,8 @@ impl Renderer {
             scene_pl,
             post_pl,
             formation,
+            compiling: None,
+            abandoned: vec![],
             physics,
             scene,
             highpass,
@@ -867,12 +934,7 @@ impl Renderer {
     }
 
     fn wait(&self) {
-        unsafe {
-            let _ = self
-                .gpu
-                .device
-                .wait_for_fences(&[self.fence], true, u64::MAX);
-        }
+        v::wait_fence(&self.gpu.device, self.fence);
     }
 
     /// Every particle's colour and target (scale in w) as the formation last wrote them.
@@ -931,8 +993,78 @@ impl Renderer {
     /// Switches formation without resetting the particles, so they fly from the old
     /// formation into the new one. Returns false when it can't (a different particle
     /// count, or the shader failed to build); build a new Renderer then.
+    #[cfg(test)]
     pub fn set_export(&mut self, export: Export) -> bool {
+        let Ok(p) = compute_pipeline(&self.gpu, self.formation_pl, &formation_src(&export)) else {
+            return false;
+        };
+        self.apply_export(export, p)
+    }
+
+    /// Switches to a formation without holding up frames: its shader is compiled on another
+    /// thread (the driver's compile can take a good part of a second), and the formation
+    /// drawn until then stays. Call it again (each frame) until it's done; a switch to a
+    /// later `generation` overtakes one still compiling.
+    pub fn switch_export(&mut self, generation: u64, export: &Export) -> Switch {
+        self.reap_abandoned();
+        // One compile at a time: a switch overtaken while its shader compiles finishes
+        // first (its pipeline is destroyed), then only the latest is started, so a burst
+        // of switches (`omasim set const.x N` in a loop) can't start a thread each.
+        if let Some(c) = &self.compiling
+            && c.generation != generation
+        {
+            if !c.ready() {
+                return Switch::Compiling;
+            }
+            if let Some(c) = self.compiling.take() {
+                self.abandoned.push(c);
+            }
+            self.reap_abandoned();
+        }
+        if self.compiling.is_none() {
+            if export.count as u64 * 16 > self.gpu.max_storage {
+                return Switch::Done(false);
+            }
+            self.compiling = Some(Compiling::start(&self.gpu.device, self.formation_pl, generation, export.clone()));
+        }
+        if !self.compiling.as_ref().is_some_and(Compiling::ready) {
+            return Switch::Compiling;
+        }
+        let mut c = self.compiling.take().expect("compiling");
+        match c.finish() {
+            Ok(p) => Switch::Done(self.apply_export(c.export, p)),
+            Err(e) => {
+                eprintln!("omasim: {}", e);
+                Switch::Done(false)
+            }
+        }
+    }
+
+    /// A formation's shader finished compiling, so `switch_export` will finish the switch.
+    pub fn compiled(&self) -> bool {
+        self.compiling.as_ref().is_some_and(Compiling::ready)
+    }
+
+    /// Destroys the pipelines of switches that were overtaken, once they're made.
+    fn reap_abandoned(&mut self) {
+        let mut k = 0;
+        while k < self.abandoned.len() {
+            if self.abandoned[k].ready() {
+                let mut c = self.abandoned.swap_remove(k);
+                if let Ok(p) = c.finish() {
+                    unsafe { self.gpu.device.destroy_pipeline(p, None) };
+                }
+            } else {
+                k += 1;
+            }
+        }
+    }
+
+    /// The switch to `export` with its formation pipeline made: room for its particles, its
+    /// frames, the pipeline. False (and `p` destroyed) if it couldn't be done.
+    fn apply_export(&mut self, export: Export, p: vk::Pipeline) -> bool {
         if export.count > self.capacity && self.grow(export.count).is_err() {
+            unsafe { self.gpu.device.destroy_pipeline(p, None) };
             return false;
         }
         // After a big picture formation, a small one gives back the room it doesn't need
@@ -945,9 +1077,6 @@ impl Renderer {
         {
             eprintln!("omasim: {}", e);
         }
-        let Ok(p) = compute_pipeline(&self.gpu, self.formation_pl, &formation_src(&export)) else {
-            return false;
-        };
         // The frames go with the formation (a placeholder for one without); the old ones
         // stay bound until the GPU is done with them.
         // Unchanged frames (a constant changed) stay on the GPU.
@@ -2460,6 +2589,12 @@ fn barrier(
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        // Compiles in flight finish first: they use the device.
+        for mut c in self.compiling.take().into_iter().chain(std::mem::take(&mut self.abandoned)) {
+            if let Ok(p) = c.finish() {
+                unsafe { self.gpu.device.destroy_pipeline(p, None) };
+            }
+        }
         self.wait();
         self.drop_probe();
         self.targets = None;
@@ -3151,6 +3286,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn formations_switch_without_waiting_for_their_shader() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        let load = |n: u32, k: u32| {
+            let code = format!("// @count {}\ntarget.set(i % {}, 0, 0);\n", n, k);
+            crate::export::load(&code, &Default::default()).unwrap()
+        };
+        let mut r = Renderer::new(gpu, load(1000, 10), 64, 64).unwrap();
+        let img = r.offscreen(64, 64).unwrap();
+        let cam = crate::camera::Camera::new(100.0, 0.0, 1.0);
+        let p = FrameParams { time: 1.0, dt: 1.0 / 30.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+        // A switch overtaken by a later one is dropped (its pipeline destroyed once made);
+        // frames go on being drawn with the old formation meanwhile.
+        let _ = r.switch_export(1, &load(1000, 20));
+        let mut done = None;
+        for _ in 0..2000 {
+            r.frame_offscreen(&img, &p).unwrap();
+            if let Switch::Done(ok) = r.switch_export(2, &load(1200, 30)) {
+                done = Some(ok);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(done, Some(true));
+        assert_eq!(r.export.count, 1200);
+        // A renderer dropped mid-compile waits for it.
+        let _ = r.switch_export(3, &load(900, 40));
+        drop(r);
     }
 
     #[test]

@@ -18,8 +18,10 @@ pub struct Limits {
     pub max_pixels: u64,
     /// Frames in a GIF: two minutes at 60 frames a second.
     pub max_frames: usize,
-    /// Pixels over all frames, which bounds the time spent decoding: at about 6 ns a
-    /// pixel, the most is about 25 s, enough for 7200 frames of up to about 740 x 740.
+    /// Pixels over all frames, which bounds the time spent decoding: 7200 frames of up to
+    /// about 740 x 740. Measured at the cap (2026-12): 25-60 s for an APNG or animated
+    /// WebP, at under 300 MB. Only the import waits; the wallpaper reads the finished
+    /// frames, never the picture.
     pub max_work: u64,
 }
 
@@ -71,6 +73,8 @@ impl Kind {
         }
     }
 }
+
+pub use video::{GIT_BUILD, MIN_FFMPEG, TESTED_FFMPEG, run as run_tool, version as ffmpeg_version};
 
 /// What Omasim reads, for messages.
 pub const READS: &str = "a PNG, JPEG, GIF, WebP, SVG, BMP, ICO, TGA, TIFF, QOI or PNM picture, or an MP4, MOV, WebM or MKV video";
@@ -276,7 +280,7 @@ pub fn size(bytes: &[u8]) -> Result<(u32, u32), String> {
             Ok((dec.width() as u32, dec.height() as u32))
         }
         Some(Kind::Webp) => Ok(webp_decoder(bytes, &LIMITS)?.dimensions()),
-        Some(Kind::Svg) => Ok(svg_tree(bytes)?.1),
+        Some(Kind::Svg) => in_time(bytes, |b| Ok(svg_tree(b)?.1)),
         Some(Kind::Video) => Ok(video::probe(bytes, &LIMITS)?.size),
         Some(k) => std::panic::catch_unwind(|| match k {
             Kind::Bmp => crate::raster::bmp_size(bytes),
@@ -676,14 +680,35 @@ fn svg_tree(bytes: &[u8]) -> Result<(resvg::usvg::Tree, (u32, u32)), String> {
     // Embedded pictures (data: URLs) are decoded by resvg, past Omasim's own decoders,
     // so their size is checked first: a small PNG can claim to be 30000 pixels square,
     // gigabytes once decoded.
+    let text = svg_text_len(bytes);
+    if text > SVG_TEXT_MAX {
+        return Err(format!(
+            "the SVG holds about {} characters of text; the most is {} (convert the text to outlines)",
+            text, SVG_TEXT_MAX
+        ));
+    }
     let embedded = usvg::ImageHrefResolver::default_data_resolver();
+    // Counted over every decode, as each use of a picture decodes it again.
+    let spent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut opt = usvg::Options {
         resources_dir: None,
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_data: Box::new(move |mime, data, opts| {
-                let raster = matches!(kind(&data), Some(Kind::Png | Kind::Jpeg | Kind::Gif | Kind::Webp));
-                if raster && !size(&data).is_ok_and(|(w, h)| check_size(w, h, &LIMITS).is_ok()) {
+                // An SVG inside an SVG would be read with none of these checks on its own
+                // text and pictures (and can nest again): not drawn.
+                if kind(&data) == Some(Kind::Svg) {
                     return None;
+                }
+                let raster = matches!(kind(&data), Some(Kind::Png | Kind::Jpeg | Kind::Gif | Kind::Webp));
+                if raster {
+                    let Ok((w, h)) = size(&data) else { return None };
+                    if check_size(w, h, &LIMITS).is_err() {
+                        return None;
+                    }
+                    let px = w as u64 * h as u64;
+                    if spent.fetch_add(px, std::sync::atomic::Ordering::Relaxed) + px > SVG_EMBEDDED_MAX {
+                        return None;
+                    }
                 }
                 embedded(mime, data, opts)
             }),
@@ -753,14 +778,62 @@ fn svg_filters_ok(g: &resvg::usvg::Group, scale: f32) -> Result<(), String> {
     Ok(())
 }
 
-fn svg_frame(
-    bytes: &[u8],
-    limits: &Limits,
-    mut frame: impl FnMut(&[u8], u32),
-) -> Result<Picture, String> {
+/// How long reading and drawing an SVG may take. resvg's work isn't bounded by the
+/// file's size everywhere (text, nested pictures): past this the picture is refused.
+const SVG_TIME: std::time::Duration = std::time::Duration::from_secs(60);
+/// Characters of text an SVG may hold: each is shaped and outlined with the system's
+/// fonts, at a cost that grows faster than the text (100,000 took 30 s and gigabytes).
+const SVG_TEXT_MAX: usize = 10_000;
+/// Pixels of embedded pictures one SVG may decode, over every use of them (a picture
+/// drawn 300 times by `<use>` is decoded 300 times).
+const SVG_EMBEDDED_MAX: u64 = 200_000_000;
+
+/// Runs `f` on its own thread, giving up after `SVG_TIME`. The thread is left to finish
+/// on its own; the command that asked ends soon after with the error.
+fn in_time<T: Send + 'static>(bytes: &[u8], f: fn(&[u8]) -> Result<T, String>) -> Result<T, String> {
+    let owned = bytes.to_vec();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(f(&owned));
+        })
+        .map_err(|e| format!("{}: {}", SVG_ERR, e))?;
+    rx.recv_timeout(SVG_TIME)
+        .unwrap_or_else(|_| Err(format!("the SVG took over {} s to draw; it may be built never to finish", SVG_TIME.as_secs())))
+}
+
+/// Characters of text an SVG asks to lay out: the text inside its `<text>` elements
+/// (tspans, textPaths, CDATA and entities included, as the parser sees them), times one
+/// more than its `<use>` elements, as each use can lay the same text out again. Style
+/// sheets and titles don't count. A file the parser refuses counts nothing here and is
+/// refused by usvg next.
+fn svg_text_len(bytes: &[u8]) -> usize {
+    use resvg::usvg::roxmltree;
+    let Ok(text) = std::str::from_utf8(bytes) else { return 0 };
+    if !text.contains("text") {
+        return 0;
+    }
+    // No entity resolver: external entities (files) are never read.
+    let opt = roxmltree::ParsingOptions { allow_dtd: true, nodes_limit: 1_000_000, ..Default::default() };
+    let Ok(doc) = roxmltree::Document::parse_with_options(text, opt) else { return 0 };
+    let mut chars = 0usize;
+    let mut uses = 0usize;
+    for n in doc.descendants() {
+        if n.is_element() && n.tag_name().name() == "use" {
+            uses += 1;
+        } else if n.is_text()
+            && n.ancestors().any(|a| a.is_element() && a.tag_name().name() == "text")
+        {
+            chars += n.text().map_or(0, |t| t.chars().filter(|c| !c.is_whitespace()).count());
+        }
+    }
+    chars.saturating_mul(uses + 1)
+}
+
+/// Draws an SVG at `SVG_SIDE` across: straight-alpha RGBA and its size.
+fn svg_render(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     use resvg::tiny_skia;
     let (tree, (w, h)) = svg_tree(bytes)?;
-    check_size(w, h, limits)?;
     let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or("the SVG is too big")?;
     let size = tree.size();
     let t = tiny_skia::Transform::from_scale(w as f32 / size.width(), h as f32 / size.height());
@@ -774,8 +847,18 @@ fn svg_frame(
             [c.red(), c.green(), c.blue(), c.alpha()]
         })
         .collect();
+    Ok((rgba, w, h))
+}
+
+fn svg_frame(
+    bytes: &[u8],
+    limits: &Limits,
+    mut frame: impl FnMut(&[u8], u32),
+) -> Result<Picture, String> {
+    let (rgba, w, h) = in_time(bytes, svg_render)?;
+    check_size(w, h, limits)?;
     if rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
-        return Err("nothing in the SVG is drawn (pictures it links to aren't read: embed them, or export it as a PNG)".into());
+        return Err("nothing in the SVG is drawn (pictures it links to aren't read, nor embedded ones too big to import on their own: embed smaller ones, or export it as a PNG)".into());
     }
     frame(&rgba, 0);
     Ok(Picture { kind: Kind::Svg, width: w, height: h, frames: 1 })
@@ -789,6 +872,7 @@ mod video {
     use super::{Limits, Picture, Kind, check_size};
     use std::io::Read;
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
     /// The longer side the frames are shrunk to: plenty for the dots.
     pub const SIDE: u32 = 640;
@@ -812,12 +896,14 @@ mod video {
                 return Err(format!("the video is over {} MB", MAX_BYTES >> 20));
             }
             use std::os::unix::fs::OpenOptionsExt;
-            let dir = crate::paths::private_dir();
+            let dir = crate::paths::private_dir()?;
             let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
             let p = dir.join(format!("omasim-video-{}-{}", std::process::id(), n));
             let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
-            std::io::Write::write_all(&mut f, bytes).map_err(|e| format!("{}: {}", p.display(), e))?;
-            Ok(Temp(p))
+            // Owned from the moment it exists, so a failed write (a full disk) removes it too.
+            let t = Temp(p);
+            std::io::Write::write_all(&mut f, bytes).map_err(|e| format!("{}: {}", t.0.display(), e))?;
+            Ok(t)
         }
     }
     impl Drop for Temp {
@@ -826,18 +912,121 @@ mod video {
         }
     }
 
-    fn tool(name: &str) -> Command {
-        let mut c = Command::new(name);
+    /// The system's ffmpeg (pacman's `ffmpeg` package, which Omasim's package depends
+    /// on), by its full path: a same-named program earlier on PATH is never run, so the
+    /// version checked is the version used.
+    pub const FFMPEG: &str = "/usr/bin/ffmpeg";
+    pub const FFPROBE: &str = "/usr/bin/ffprobe";
+    /// The oldest ffmpeg Omasim is tested with (its package's `ffmpeg>=` dependency says
+    /// the same), and the newest. A newer one is used, and `omasim version` says it's
+    /// untested; an older one is refused.
+    pub const MIN_FFMPEG: (u32, u32) = (9, 0);
+    pub const TESTED_FFMPEG: &str = "9.0.2";
+    /// What `version` gives for a build from ffmpeg's git.
+    pub const GIT_BUILD: (u32, u32, u32) = (u32::MAX, 0, 0);
+    /// How long ffprobe may take, and ffmpeg for the whole conversion. A crafted file
+    /// can't make either run forever.
+    const PROBE_TIME: Duration = Duration::from_secs(30);
+    const CONVERT_TIME: Duration = Duration::from_secs(600);
+    /// The most of ffprobe's answer (and of either tool's messages) kept.
+    const MAX_ANSWER: usize = 1 << 20;
+
+    fn tool(path: &str) -> Command {
+        let mut c = Command::new(path);
         c.stdin(Stdio::null());
         c
     }
 
-    fn missing(name: &str, e: std::io::Error) -> String {
+    fn missing(path: &str, e: std::io::Error) -> String {
         if e.kind() == std::io::ErrorKind::NotFound {
-            format!("videos need {} (install ffmpeg)", name)
+            format!("videos need {} (install ffmpeg)", path)
         } else {
-            format!("{}: {}", name, e)
+            format!("{}: {}", path, e)
         }
+    }
+
+    /// "ffmpeg version n9.0.2 ..." or "ffmpeg version 9.0.2-1 ...": the numbers.
+    pub fn parse_version(line: &str) -> Option<(u32, u32, u32)> {
+        let v = line.split_whitespace().nth(2)?.trim_start_matches('n');
+        let mut it = v.split(|c: char| !c.is_ascii_digit());
+        let major = it.next()?.parse().ok()?;
+        let minor = it.next().and_then(|m| m.parse().ok()).unwrap_or(0);
+        let patch = it.next().and_then(|m| m.parse().ok()).unwrap_or(0);
+        Some((major, minor, patch))
+    }
+
+    /// The installed ffmpeg's version, asked once.
+    pub fn version() -> Result<(u32, u32, u32), String> {
+        static V: std::sync::OnceLock<Result<(u32, u32, u32), String>> = std::sync::OnceLock::new();
+        V.get_or_init(|| {
+            let (out, _, _) = run(crate::paths::confined(&mut tool(FFMPEG), &[]).arg("-version"), Duration::from_secs(10)).map_err(|e| missing(FFMPEG, e))?;
+            let first = String::from_utf8_lossy(&out).lines().next().unwrap_or("").to_string();
+            // A build from ffmpeg's git ("N-118000-g…") has no release number: newer
+            // than any release, so newer than the oldest tested.
+            if first.split_whitespace().nth(2).is_some_and(|v| v.starts_with("N-")) {
+                return Ok(GIT_BUILD);
+            }
+            parse_version(&first).ok_or_else(|| format!("can't tell which ffmpeg this is: {:?}", first))
+        })
+        .clone()
+    }
+
+    /// Videos need an ffmpeg at least as new as the oldest tested.
+    fn check_version() -> Result<(), String> {
+        let v = version()?;
+        if (v.0, v.1) < MIN_FFMPEG {
+            return Err(format!(
+                "videos need ffmpeg {}.{} or newer (this is {}.{}.{})",
+                MIN_FFMPEG.0, MIN_FFMPEG.1, v.0, v.1, v.2
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads a pipe to its end on its own thread, keeping the first `MAX_ANSWER` bytes and
+    /// throwing the rest away, so the tool never blocks on a full pipe.
+    fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = r.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let room = MAX_ANSWER.saturating_sub(kept.len());
+                kept.extend_from_slice(&buf[..n.min(room)]);
+            }
+            kept
+        })
+    }
+
+    /// Runs a tool to the end with a time limit: (stdout, stderr, whether it finished
+    /// in time). Each output keeps at most `MAX_ANSWER` bytes.
+    pub fn run(c: &mut Command, limit: Duration) -> std::io::Result<(Vec<u8>, Vec<u8>, bool)> {
+        let mut child = crate::paths::own_group(c).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let out = drain(child.stdout.take().expect("piped"));
+        let err = drain(child.stderr.take().expect("piped"));
+        let end = Instant::now() + limit;
+        let finished = loop {
+            if child.try_wait()?.is_some() {
+                break true;
+            }
+            if Instant::now() >= end {
+                crate::paths::kill_group(child.id());
+                let _ = child.wait();
+                break false;
+            }
+            // Quick tools (owe answers in a few ms, on the frame loop) aren't kept waiting
+            // for a long sleep; slow ones are checked less often.
+            let waited = limit.saturating_sub(end.saturating_duration_since(Instant::now()));
+            std::thread::sleep(if waited < Duration::from_millis(50) { Duration::from_millis(1) } else { Duration::from_millis(10) });
+        };
+        // Anything it left running would hold its pipes open: gone with the group. (Its ID
+        // can't name anyone else's group: Linux reuses no ID while a group by it has a
+        // member, and with none left this signal finds nobody; IDs cycle through millions,
+        // so this moment can't see it reused.)
+        crate::paths::kill_group(child.id());
+        Ok((out.join().unwrap_or_default(), err.join().unwrap_or_default(), finished))
     }
 
     /// The one demuxer ffmpeg may use, from the same magic numbers `is_video` checks: the
@@ -855,6 +1044,13 @@ mod video {
         }
     }
 
+    /// Options that keep a container to itself: a MOV/MP4 may name other files to read
+    /// its tracks from ("external data references"); ffmpeg doesn't follow them by
+    /// default, and this says so outright, whatever the default becomes.
+    fn no_links(demuxer: &str) -> &'static [&'static str] {
+        if demuxer == "mov" { &["-enable_drefs", "0"] } else { &[] }
+    }
+
     fn rate(s: &str) -> Option<f64> {
         let (n, d) = s.split_once('/').unwrap_or((s, "1"));
         let r = n.trim().parse::<f64>().ok()? / d.trim().parse::<f64>().ok()?;
@@ -862,16 +1058,24 @@ mod video {
     }
 
     fn probe_file(path: &std::path::Path, demuxer: &str, limits: &Limits) -> Result<Probe, String> {
-        let out = tool("ffprobe")
-            .args(["-v", "error", "-protocol_whitelist", "file", "-f", demuxer, "-select_streams", "v:0", "-show_entries",
-                "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,duration:stream_side_data=rotation:stream_tags=rotate:format=duration",
-                "-of", "json"])
-            .arg(path)
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| missing("ffprobe", e))?;
-        let err = || format!("unreadable video: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("ffprobe found no picture in it"));
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| err())?;
+        check_version()?;
+        let (stdout, stderr, finished) = run(
+            crate::paths::confined(&mut tool(FFPROBE), &[path])
+                .args(["-v", "error", "-protocol_whitelist", "file", "-f", demuxer])
+                .args(no_links(demuxer))
+                .args(["-select_streams", "v:0", "-show_entries",
+                    "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,duration:stream_side_data=rotation:stream_tags=rotate,DURATION:format=duration",
+                    "-of", "json"])
+                .arg(path),
+            PROBE_TIME,
+        )
+        .map_err(|e| missing(FFPROBE, e))?;
+        if !finished {
+            return Err(format!("unreadable video: ffprobe took over {} s", PROBE_TIME.as_secs()));
+        }
+        // ffmpeg names the file it read: the private copy's path means nothing to the user.
+        let err = || format!("unreadable video: {}", String::from_utf8_lossy(&stderr).lines().next().unwrap_or("ffprobe found no picture in it").replace(&path.display().to_string(), "the video").chars().take(300).collect::<String>());
+        let v: serde_json::Value = serde_json::from_slice(&stdout).map_err(|_| err())?;
         let st = v["streams"].get(0).ok_or_else(err)?;
         let (mut w, mut h) = (st["width"].as_u64().unwrap_or(0) as u32, st["height"].as_u64().unwrap_or(0) as u32);
         if w == 0 || h == 0 {
@@ -887,7 +1091,20 @@ mod video {
         }
         let src_fps = st["avg_frame_rate"].as_str().and_then(rate).or_else(|| st["r_frame_rate"].as_str().and_then(rate)).unwrap_or(FPS);
         let fps = src_fps.min(FPS);
-        let secs = st["duration"].as_str().or(v["format"]["duration"].as_str()).and_then(|d| d.parse::<f64>().ok()).filter(|d| d.is_finite() && *d > 0.0);
+        // The video stream's own length: Matroska/WebM keep it in a DURATION tag
+        // ("00:00:02.000000000"), not the stream's duration; the container's (which an
+        // audio track longer than the picture stretches) only when neither is there.
+        let tag_secs = st["tags"]["DURATION"].as_str().and_then(|t| {
+            let mut secs = 0.0;
+            for part in t.split(':') {
+                secs = secs * 60.0 + part.parse::<f64>().ok()?;
+            }
+            Some(secs)
+        });
+        let secs = st["duration"].as_str().and_then(|d| d.parse::<f64>().ok())
+            .or(tag_secs)
+            .or_else(|| v["format"]["duration"].as_str().and_then(|d| d.parse::<f64>().ok()))
+            .filter(|d| d.is_finite() && *d > 0.0);
         let frames = match secs {
             Some(d) => (d * fps).ceil() as usize,
             None => st["nb_frames"].as_str().and_then(|n| n.parse::<usize>().ok()).map(|n| (n as f64 * fps / src_fps).ceil() as usize).unwrap_or(1),
@@ -924,17 +1141,36 @@ mod video {
         if p.frames as u64 * w as u64 * h as u64 > limits.max_work {
             return Err("the video is too long to convert".into());
         }
-        let mut child = tool("ffmpeg")
-            .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-f", d, "-i"])
+        let mut ff = tool(FFMPEG);
+        crate::paths::confined(&mut ff, &[&t.0]);
+        let mut child = crate::paths::own_group(&mut ff)
+            .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-f", d])
+            .args(no_links(d))
+            .arg("-i")
             .arg(&t.0)
-            .args(["-an", "-sn", "-frames:v", &p.frames.to_string(), "-vf",
+            .args(["-an", "-sn", "-dn", "-frames:v", &p.frames.to_string(), "-vf",
                 &format!("fps={},scale={}:{}:flags=area", p.fps, w, h),
                 "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| missing("ffmpeg", e))?;
+            .map_err(|e| missing(FFMPEG, e))?;
         let mut out = child.stdout.take().ok_or("ffmpeg gave no output")?;
+        // Its messages are read alongside, or a file that makes it say a lot would fill
+        // the pipe and stall it (and Omasim with it); and it's stopped if it runs too long.
+        let messages = drain(child.stderr.take().ok_or("ffmpeg gave no output")?);
+        let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let watchdog = {
+            let child = child.clone();
+            std::thread::spawn(move || {
+                let late = wait.recv_timeout(CONVERT_TIME).is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Timeout);
+                if late && let Ok(c) = child.lock() {
+                    crate::paths::kill_group(c.id());
+                }
+                late
+            })
+        };
         let mut buf = vec![0u8; (w * h * 4) as usize];
         let ms = (1000.0 / p.fps).round() as u32;
         let mut n = 0;
@@ -948,15 +1184,93 @@ mod video {
             }
         }
         drop(out);
-        let mut msg = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut msg);
+        let mut status = None;
+        if let Ok(mut c) = child.lock() {
+            // Its output is closed or complete, so it ends by itself in a moment: its exit
+            // status says whether the video was read to the end.
+            let end = Instant::now() + Duration::from_secs(2);
+            while status.is_none() && Instant::now() < end {
+                match c.try_wait() {
+                    Ok(Some(s)) => status = Some(s),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+            // Done: it (and anything it started) gets no more say.
+            crate::paths::kill_group(c.id());
+            let _ = c.wait();
         }
-        let _ = child.wait();
+        let _ = done.send(());
+        let late = watchdog.join().unwrap_or(false);
+        let msg = String::from_utf8_lossy(&messages.join().unwrap_or_default()).into_owned();
+        let said = |or: &str| {
+            msg.lines()
+                .next()
+                .unwrap_or(or)
+                .replace(&t.0.display().to_string(), "the video")
+                .chars()
+                .take(300)
+                .collect::<String>()
+        };
+        if late {
+            return Err(format!("unreadable video: ffmpeg took over {} s", CONVERT_TIME.as_secs()));
+        }
         if n == 0 {
-            return Err(format!("unreadable video: {}", msg.lines().next().unwrap_or("ffmpeg gave no frames")));
+            return Err(format!("unreadable video: {}", said("ffmpeg gave no frames")));
+        }
+        // Stopped partway: an error, or far fewer frames than the video says it has (a
+        // few short is only its frame count being an estimate).
+        // ffmpeg exits 0 on a file cut short ("File ended prematurely"), so anything it
+        // said at -v error counts too.
+        let failed = status.is_none_or(|s| !s.success()) || !msg.trim().is_empty();
+        if n < p.frames && (failed || n < p.frames - p.frames / 10) {
+            return Err(format!(
+                "unreadable video: ffmpeg stopped after {} of its {} frames{}",
+                n,
+                p.frames,
+                if failed { format!(" ({})", said("it failed")) } else { String::new() }
+            ));
         }
         Ok(Picture { kind: Kind::Video, width: w, height: h, frames: n })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn ffmpeg_versions_read() {
+            assert_eq!(parse_version("ffmpeg version n9.0.2 Copyright (c) 2000-2026"), Some((9, 0, 2)));
+            assert_eq!(parse_version("ffmpeg version 7.1.1-1ubuntu1 Copyright"), Some((7, 1, 1)));
+            assert_eq!(parse_version("ffmpeg version 10.0 Copyright"), Some((10, 0, 0)));
+            assert_eq!(parse_version("ffmpeg version N-118000-gdeadbeef"), None);
+            assert_eq!(parse_version(""), None);
+        }
+
+        #[test]
+        fn tools_are_stopped_and_never_stall_on_messages() {
+            // One that runs too long is killed at its limit.
+            let t = Instant::now();
+            let (_, _, finished) = run(Command::new("sleep").arg("20"), Duration::from_millis(200)).unwrap();
+            assert!(!finished && t.elapsed() < Duration::from_secs(5));
+            // So is one whose child keeps its output open: the whole group goes.
+            let t = Instant::now();
+            let (_, _, finished) = run(Command::new("sh").args(["-c", "sleep 30 & sleep 30"]), Duration::from_millis(200)).unwrap();
+            assert!(!finished && t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+            // And one that finishes but leaves a child holding its pipes doesn't hold us.
+            let t = Instant::now();
+            let (out, _, finished) = run(Command::new("sh").args(["-c", "sleep 30 & echo hi"]), Duration::from_secs(10)).unwrap();
+            assert!(finished && out == b"hi\n" && t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+            // One that floods both outputs (far past a pipe's 64 KiB) finishes, keeping
+            // only the first MAX_ANSWER bytes of each.
+            let (out, err, finished) = run(
+                Command::new("sh").args(["-c", "head -c 8000000 /dev/zero; head -c 8000000 /dev/zero >&2"]),
+                Duration::from_secs(20),
+            )
+            .unwrap();
+            assert!(finished);
+            assert_eq!((out.len(), err.len()), (MAX_ANSWER, MAX_ANSWER));
+        }
     }
 }
 
@@ -1430,9 +1744,27 @@ mod tests {
     }
 
     #[test]
+    fn svg_text_is_counted_as_the_parser_sees_it() {
+        let svg = |inner: &str| format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\">{}</svg>", inner);
+        // A logo: short text, then a long style sheet and titled paths, isn't text.
+        let style = format!("<style>{}</style>", ".a{fill:#123456;stroke:none}".repeat(1000));
+        let titles = "<path d=\"M0 0h1v1z\"><title>A described path</title></path>".repeat(400);
+        assert_eq!(svg_text_len(svg(&format!("<text>ACME</text>{}{}", style, titles)).as_bytes()), 4);
+        // Text hidden in CDATA or entities counts.
+        let w = "W".repeat(20_000);
+        assert_eq!(svg_text_len(svg(&format!("<text><![CDATA[{}]]></text>", w)).as_bytes()), 20_000);
+        let ent = format!("<!DOCTYPE svg [<!ENTITY w \"{}\">]>{}", "W".repeat(1000), svg(&format!("<text>{}</text>", "&w;".repeat(20))));
+        assert_eq!(svg_text_len(ent.as_bytes()), 20_000);
+        // Each <use> can lay it out again.
+        let used = svg(&format!("<defs><text id=\"t\">{}</text></defs>{}", "W".repeat(100), "<use href=\"#t\"/>".repeat(200)));
+        assert!(svg_text_len(used.as_bytes()) > SVG_TEXT_MAX);
+        assert!(decode_all(used.as_bytes(), &LIMITS).unwrap_err().contains("characters of text"));
+    }
+
+    #[test]
     fn videos_decode_through_ffmpeg() {
         // 32x16: half a second red then half blue, 10 frames a second (ffmpeg made both).
-        if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+        if video::version().is_err() {
             return;
         }
         for v in [&include_bytes!("testdata/clip.mp4")[..], &include_bytes!("testdata/clip.webm")[..]] {
@@ -1452,6 +1784,11 @@ mod tests {
             assert_eq!(decode_all(v, &forced).unwrap().0.frames, 10);
         }
         assert!(decode(b"\0\0\0\x18ftypisom\0\0\0\0junk", &LIMITS, |_, _| {}).unwrap_err().contains("video"));
+        // A video cut off partway (12 of its 50 frames there) is refused, not imported short.
+        let cut = include_bytes!("testdata/cut.webm");
+        assert!(decode_all(cut, &LIMITS).unwrap_err().contains("stopped after 12 of its 50 frames"));
+        // Sound that outlasts the picture doesn't make a whole video look cut off.
+        assert_eq!(decode_all(include_bytes!("testdata/long-audio.webm"), &LIMITS).unwrap().0.frames, 20);
         // Never a guessed container: a playlist or concat list is refused before ffmpeg
         // runs, whatever ffmpeg's own checks would make of it.
         assert_eq!(video::demuxer(include_bytes!("testdata/clip.webm")), Some("matroska"));

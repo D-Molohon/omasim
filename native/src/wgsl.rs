@@ -40,6 +40,12 @@ pub struct Compiled {
     /// Loop iterations each particle may run a frame: LOOP_BUDGET, or fewer for loops
     /// with long bodies (see `work`).
     pub loop_budget: u32,
+    /// The code's size for the shader compiler (see `work::size`).
+    pub size: u64,
+    /// What one particle's code costs (see `work::cost`), and the most particles it
+    /// may run with, so a frame's work stays within `work::MAX_FRAME_WORK`.
+    pub cost: work::Cost,
+    pub max_particles: u32,
 }
 
 /// An image formation's frames (`// @frames`), read by `frame()` and `pixel()`. The
@@ -336,6 +342,17 @@ pub fn compile(
         counter: 0,
         out: Compiled::default(),
     };
+    // Both limits before any WGSL is written: code past them is refused at once.
+    let cost = work::cost(code);
+    let loop_budget = work::budget_for(cost)?;
+    let size = work::size(code);
+    if size > work::MAX_SIZE {
+        return e(format!(
+            "this formation's code is too long for the GPU's shader compiler ({} thousand operations, at most {})",
+            size / 1000,
+            work::MAX_SIZE / 1000
+        ));
+    }
     let mut body = String::new();
     for s in code {
         g.stmt(s, &mut body, 1)?;
@@ -347,7 +364,10 @@ pub fn compile(
     }
     let _ = write!(wgsl, "fn formation() {{\n{}}}\n", body);
     g.out.wgsl = wgsl;
-    g.out.loop_budget = work::budget(code)?;
+    g.out.loop_budget = loop_budget;
+    g.out.size = size;
+    g.out.cost = cost;
+    g.out.max_particles = work::max_particles(cost);
     Ok(g.out)
 }
 
@@ -374,6 +394,32 @@ pub mod work {
     /// The fewest iterations a particle gets, however long its loop body: code that needs
     /// a loop at all needs a few turns of it.
     pub const MIN_BUDGET: u32 = 16;
+    /// Operations all of a formation's particles may run a frame. `MAX_WORK` bounds one
+    /// particle, but `@count` goes to a million (two at density 200): at the particle
+    /// limit that was a thousand times this. Measured on an Iris Xe (2026-12): 8,000
+    /// particles at `MAX_WORK` each (this much) took 31 ms a frame, 16,000 took 86 ms;
+    /// past that it grows in step with the particles. Omasim's own formations stay
+    /// within it at density 200, Conduits with 553 loop turns of the 4096 (its pictures
+    /// are the same down to 300).
+    pub const MAX_FRAME_WORK: u64 = 64_000_000_000;
+
+    /// The most particles code costing `c` may run with: enough that each still gets
+    /// `MIN_BUDGET` loop turns within `MAX_FRAME_WORK`.
+    pub fn max_particles(c: Cost) -> u32 {
+        let least = c.once.saturating_add(c.per_iteration.saturating_mul(MIN_BUDGET as u64)).max(1);
+        (MAX_FRAME_WORK / least).clamp(1, u32::MAX as u64) as u32
+    }
+
+    /// The loop budget for code costing `c` (whose particle budget is `budget`) when as
+    /// many as `room` particles may run: fewer turns for each when there are many, so the
+    /// frame stays within `MAX_FRAME_WORK` (`room` is at most `max_particles`).
+    pub fn frame_budget(c: Cost, budget: u32, room: u32) -> u32 {
+        if c.per_iteration == 0 {
+            return budget;
+        }
+        let each = (MAX_FRAME_WORK / room.max(1) as u64).saturating_sub(c.once);
+        (each / c.per_iteration).clamp(MIN_BUDGET as u64, budget.max(MIN_BUDGET) as u64) as u32
+    }
 
     /// What code costs: operations run once, and the costliest single iteration of any
     /// loop it contains (a loop's iterations are paid for from the shared budget).
@@ -409,9 +455,9 @@ pub mod work {
         c
     }
 
-    /// The loop budget for the code, or an error if even its straight code is too much.
-    pub fn budget(code: &[Stmt]) -> Result<u32> {
-        let c = cost(code);
+    /// The loop budget for code costing `c`, or an error if even its straight code is too
+    /// much.
+    pub fn budget_for(c: Cost) -> Result<u32> {
         if c.once > MAX_WORK {
             return e(format!(
                 "this formation's code is too much work for the GPU ({} million operations a particle, at most {})",
@@ -428,6 +474,135 @@ pub mod work {
             ));
         }
         Ok((left / c.per_iteration.max(1)).clamp(MIN_BUDGET as u64, LOOP_BUDGET as u64) as u32)
+    }
+
+    /// The most `size` formation code may have. The shader is compiled (naga, then the
+    /// driver) on the thread that draws the wallpaper, whenever the formation is shown,
+    /// and compile time grows faster than the code: on an Iris Xe (anv, 2026-12) a
+    /// size of 7,500 compiled in 0.3 s, 15,000 in 1.4 s, 30,000 in 6.7 s and 60,000 in
+    /// 20 s, the wallpaper frozen meanwhile. Omasim's own formations are under 2,800.
+    pub const MAX_SIZE: u64 = 8_000;
+    /// What one item of an array literal weighs in `size`: a big private array indexed
+    /// at run time costs the compiler about four times an ordinary operation (an
+    /// 8,000-item array took 9.4 s on the Iris Xe, as long as 32,000 operations).
+    pub const ARRAY_WEIGHT: u64 = 4;
+
+    /// The code's size as the shader compiler sees it: every node once (a loop's body
+    /// once, both branches of an `if`), each call to one of the formation's own functions
+    /// costing that function's size (drivers inline every call), and array items
+    /// `ARRAY_WEIGHT` each.
+    pub fn size(code: &[Stmt]) -> u64 {
+        let mut w = Walk { funcs: HashMap::new(), done: HashMap::new(), busy: vec![] };
+        for s in code {
+            w.find_funcs(s);
+        }
+        let mut z = Sizer { funcs: &w.funcs, done: HashMap::new(), busy: vec![], arrays: HashMap::new(), frames: vec![] };
+        // Arrays a function captures are passed to it by value: every inlined call copies them.
+        for s in code {
+            if let Stmt::Decl(_, decls) = s {
+                for (name, init) in decls {
+                    if let Some(Expr::Array(xs)) = init {
+                        z.arrays.insert(name.as_str(), (xs.len() as u64).saturating_mul(ARRAY_WEIGHT));
+                    }
+                }
+            }
+        }
+        code.iter().fold(0, |n: u64, s| n.saturating_add(z.stmt(s)))
+    }
+
+    struct Sizer<'a, 'b> {
+        funcs: &'b HashMap<&'a str, (&'a [String], &'a Stmt)>,
+        done: HashMap<&'a str, u64>,
+        busy: Vec<&'a str>,
+        arrays: HashMap<&'a str, u64>,
+        frames: Vec<std::collections::HashSet<&'a str>>,
+    }
+
+    impl<'a> Sizer<'a, '_> {
+        /// A user function's size, worked out once (recursion adds nothing).
+        fn func(&mut self, name: &'a str) -> u64 {
+            if let Some(n) = self.done.get(name) {
+                return *n;
+            }
+            let Some(&(_, body)) = self.funcs.get(name) else { return 0 };
+            if self.busy.contains(&name) {
+                return 0;
+            }
+            self.busy.push(name);
+            self.frames.push(Default::default());
+            let n = self.stmt(body);
+            self.frames.pop();
+            self.busy.pop();
+            self.done.insert(name, n);
+            n
+        }
+
+        fn stmts(&mut self, ss: impl IntoIterator<Item = &'a Stmt>) -> u64 {
+            ss.into_iter().fold(0, |n: u64, s| n.saturating_add(self.stmt(s)))
+        }
+
+        fn exprs(&mut self, xs: impl IntoIterator<Item = &'a Expr>) -> u64 {
+            xs.into_iter().fold(0, |n: u64, x| n.saturating_add(self.expr(x)))
+        }
+
+        fn items(&mut self, xs: &'a [Expr]) -> u64 {
+            self.exprs(xs).saturating_mul(ARRAY_WEIGHT)
+        }
+
+        fn stmt(&mut self, s: &'a Stmt) -> u64 {
+            1u64.saturating_add(match s {
+                Stmt::Decl(_, decls) => decls.iter().fold(0, |n: u64, (name, init)| {
+                    if let Some(Expr::Array(xs)) = init {
+                        self.arrays.insert(name.as_str(), (xs.len() as u64).saturating_mul(ARRAY_WEIGHT));
+                    }
+                    if let Some(f) = self.frames.last_mut() {
+                        f.insert(name.as_str());
+                    }
+                    n.saturating_add(match init {
+                        // A function's body is counted where it's called.
+                        None | Some(Expr::Arrow(..)) => 1,
+                        Some(x) => self.expr(x),
+                    })
+                }),
+                Stmt::Expr(x) | Stmt::Return(Some(x)) => self.expr(x),
+                Stmt::If(c, t, f) => {
+                    let n = self.expr(c).saturating_add(self.stmt(t));
+                    n.saturating_add(f.as_deref().map_or(0, |f| self.stmt(f)))
+                }
+                Stmt::For(init, c, step, body) => {
+                    let n = init.as_deref().map_or(0, |i| self.stmt(i));
+                    let n = n.saturating_add(self.exprs([c, step].into_iter().flatten()));
+                    n.saturating_add(self.stmt(body))
+                }
+                Stmt::While(c, body) => self.expr(c).saturating_add(self.stmt(body)),
+                Stmt::Block(b) => self.stmts(b),
+                Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Empty => 0,
+            })
+        }
+
+        fn expr(&mut self, x: &'a Expr) -> u64 {
+            1u64.saturating_add(match x {
+                Expr::Ident(name) => match (self.frames.last_mut(), self.arrays.get(name.as_str()).copied()) {
+                    (Some(f), Some(w)) => if f.insert(name.as_str()) { w } else { 0 },
+                    _ => 0,
+                },
+                Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Arrow(..) => 0,
+                Expr::Array(xs) => self.items(xs),
+                Expr::Object(fs) => self.exprs(fs.iter().map(|(_, x)| x)),
+                Expr::Unary(_, a) | Expr::Update(_, _, a) | Expr::Member(a, _) => self.expr(a),
+                Expr::Binary(_, a, b) | Expr::Logical(_, a, b) | Expr::Assign(_, a, b) | Expr::Index(a, b) => {
+                    self.expr(a).saturating_add(self.expr(b))
+                }
+                Expr::Cond(a, b, c) => self.exprs([&**a, &**b, &**c]),
+                Expr::Call(f, args) | Expr::New(f, args) => {
+                    let n = self.exprs(args);
+                    n.saturating_add(match &**f {
+                        Expr::Ident(name) => self.func(name),
+                        other => self.expr(other),
+                    })
+                }
+            })
+        }
     }
 
     impl<'a> Walk<'a> {

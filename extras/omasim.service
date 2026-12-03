@@ -5,6 +5,9 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
+# The folders the sandbox below lets it write must be there before it starts (a fresh
+# account may not have them yet); made outside the sandbox, as nothing else is.
+ExecStartPre=-+/usr/bin/mkdir -p %E/omasim %h/.local/share/Trash/files %h/.local/share/Trash/info
 ExecStart=/usr/bin/omasim daemon
 # A formation's border and accent colours go back to the theme's when the wallpaper stops.
 ExecStopPost=-/usr/bin/omasim restore-colors
@@ -12,6 +15,51 @@ Restart=on-failure
 RestartSec=3
 # Rendering is the lowest-priority work on the machine.
 Nice=10
+
+# Least privilege. The wallpaper needs the GPU, the session's sockets (Wayland, Hyprland,
+# the Omarchy shell, owe), and to write only its settings, the themes it makes live, their
+# active copy, and the trash a deleted formation goes to. The rest of the home folder
+# isn't there at all (not even to read), the system is read-only, and there's no network,
+# so a flaw in reading a theme can't read or change the rest of the account or reach out.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=%E/omasim -%E/omarchy/themes -%S/omarchy -%h/.local/share/Trash
+BindPaths=-%C/mesa_shader_cache -%C/mesa_shader_cache_db
+# Omarchy itself, where it's installed in the home folder (its commands, the shell's
+# files), and the GPU driver's settings: read only.
+BindReadOnlyPaths=-%h/.local/share/omarchy -%h/.drirc
+# The session's runtime folder (Wayland, Hyprland, the shell): ProtectHome= hides all of
+# /run/user, so it's bound back rather than only made writable.
+BindPaths=%t
+PrivateTmp=yes
+UMask=0077
+# No network: the daemon talks only over Unix sockets in the session's runtime folder.
+# (PrivateNetwork= isn't open to a user's own service manager; this refuses every other
+# kind of socket instead.)
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+KeyringMode=private
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @mount @debug @cpu-emulation @obsolete @swap @reboot @module @raw-io
+SystemCallErrorNumber=EPERM
+# Not MemoryDenyWriteExecute: where Vulkan falls back to lavapipe (Mesa's software
+# driver), it compiles shaders to machine code as it runs.
+# Bounded: about 200 MB in use, 550 MB at the worst seen under stress.
+MemoryHigh=1G
+MemoryMax=2G
+TasksMax=256
 
 [Install]
 WantedBy=graphical-session.target

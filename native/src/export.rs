@@ -295,6 +295,8 @@ pub fn native_header(text: &str) -> Option<(Header, usize)> {
         let Some(kv) = c.trim().strip_prefix('@') else {
             continue;
         };
+        // A lone carriage return ends the line too, as editors show it.
+        let kv = kv.split('\r').next().unwrap_or(kv);
         let (key, value) = kv
             .split_once(char::is_whitespace)
             .map(|(k, v)| (k, v.trim()))
@@ -308,7 +310,7 @@ pub fn native_header(text: &str) -> Option<(Header, usize)> {
         let off = value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("none");
         seen = true;
         match key.to_ascii_lowercase().as_str() {
-            "name" => h.name = Some(value.to_string()),
+            "name" => h.name = Some(shorten(&clean_name(value), TITLE_MAX)).filter(|n| !n.is_empty()),
             "description" => h.description = Some(value.to_string()),
             "author" => h.author = Some(value.to_string()),
             "count" => {
@@ -358,12 +360,16 @@ pub fn native_header(text: &str) -> Option<(Header, usize)> {
                 }
             }
             "background" => h.background = value.to_string(),
-            "distance" => h.distance = nums.first().copied(),
-            "jitter" => h.jitter = nums.first().copied().filter(|v| v.is_finite()),
-            "start-density" | "start-resolution" => {
-                h.start_density = nums.first().copied().filter(|v| v.is_finite())
+            // Kept to ranges a camera or slider can use: they're written into omasim.toml
+            // when the formation is added, and 1e300 would go in as a 300-digit number.
+            "distance" => h.distance = nums.first().map(|v| v.clamp(0.0, HEADER_REACH)),
+            "jitter" => {
+                h.jitter = nums.first().copied().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, crate::image::MAX_JITTER))
             }
-            "height" => h.height = nums.first().copied(),
+            "start-density" | "start-resolution" => {
+                h.start_density = nums.first().copied().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, crate::image::MAX_RESOLUTION as f64))
+            }
+            "height" => h.height = nums.first().map(|v| v.clamp(-HEADER_REACH, HEADER_REACH)),
             "compat" => h.compat = value.eq_ignore_ascii_case("casberry"),
             "frames" => h.frames = Some(value.trim().to_string()),
             "resolution" => {
@@ -386,8 +392,24 @@ pub const NATIVE_EXT: &str = ".formation.js";
 
 /// Whether a file in a live folder is a formation: an Omasim formation file, or an export
 /// page.
-pub fn is_formation_file(name: &str) -> bool {
+/// A formation file by its extension alone, whatever the rest of its name.
+pub fn has_formation_ext(name: &str) -> bool {
     !name.starts_with('.') && (name.ends_with(NATIVE_EXT) || name.ends_with(".html"))
+}
+
+pub fn is_formation_file(name: &str) -> bool {
+    // Its stem names its table in omasim.toml (`[8-star-tunnel]`), written as it is: only
+    // letters, digits, - and _ (a TOML bare key), so a name holding a new line or a bracket
+    // can't start a table of its own. Omasim names its files that way.
+    let ext = if name.ends_with(NATIVE_EXT) {
+        NATIVE_EXT
+    } else if name.ends_with(".html") {
+        ".html"
+    } else {
+        return false;
+    };
+    let stem = &name[..name.len() - ext.len()];
+    !stem.is_empty() && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// A formation file's name without its extension ("4-star-tunnel").
@@ -466,7 +488,7 @@ fn load_native(
     consts: &HashMap<String, f64>,
 ) -> Result<Export, Unsupported> {
     let code = with_consts(code, consts);
-    let stmts = js::parse(&code).map_err(|e| Unsupported(format!("formation code: {}", e)))?;
+    let stmts = parse_code(&code)?;
     let params: HashMap<String, f64> = h.params.iter().cloned().collect();
     let names = HashMap::from([("COUNT".to_string(), h.count as f64)]);
     let compiled = wgsl::compile(&stmts, &params, &names, h.compat)
@@ -503,6 +525,23 @@ fn load_native(
     })?;
     ex.count = ex.at_resolution(100.0);
     Ok(ex)
+}
+
+/// The most formation code parsed (an export page's own code, or a formation file's
+/// after its header): 23 times Omasim's longest. Code within `wgsl::work::MAX_SIZE` is a
+/// fraction of this; the rest is room for comments. Parsing is quick, but it happens for
+/// every formation whenever the theme is listed, so megabytes of it would stall that.
+pub const MAX_FORMATION_CODE: usize = 256 << 10;
+
+fn parse_code(code: &str) -> Result<Vec<js::Stmt>, Unsupported> {
+    if code.len() > MAX_FORMATION_CODE {
+        return Err(Unsupported(format!(
+            "formation code: {} KB of it, at most {} KB",
+            code.len() >> 10,
+            MAX_FORMATION_CODE >> 10
+        )));
+    }
+    js::parse(code).map_err(|e| Unsupported(format!("formation code: {}", e)))
 }
 
 /// Constant setEffects() and setPhysics() calls in the formation code apply once, over
@@ -547,6 +586,13 @@ fn with_overrides(mut ex: Export) -> Result<Export, Unsupported> {
             _ => {}
         }
     }
+    // The shader's loop budget is fixed when it's compiled, and the particles change
+    // live (density, up to 200%): it's set for the most there can be.
+    ex.compiled.loop_budget = wgsl::work::frame_budget(
+        ex.compiled.cost,
+        ex.compiled.loop_budget,
+        ex.at_resolution(200.0),
+    );
     Ok(ex)
 }
 
@@ -558,8 +604,7 @@ fn load_page(html: &str, consts: &HashMap<String, f64>) -> Result<Export, Unsupp
             "no formation code (not an omasim formation file or a Three.js export)",
         );
     };
-    let stmts = js::parse(&with_consts(code, consts))
-        .map_err(|e| Unsupported(format!("formation code: {}", e)))?;
+    let stmts = parse_code(&with_consts(code, consts))?;
 
     let count = const_num(html, "COUNT")
         .unwrap_or(20000.0)
@@ -654,7 +699,7 @@ fn load_page(html: &str, consts: &HashMap<String, f64>) -> Result<Export, Unsupp
     let stiffness = const_num(html, "STIFFNESS").unwrap_or(2.0);
     let damping = const_num(html, "DAMPING").unwrap_or(0.08);
     let noise = const_num(html, "NOISE_STRENGTH").unwrap_or(0.0);
-    with_overrides(Export {
+    let mut ex = with_overrides(Export {
         count,
         file_count: count,
         share: 1.0,
@@ -675,7 +720,10 @@ fn load_page(html: &str, consts: &HashMap<String, f64>) -> Result<Export, Unsupp
         frames: None,
         sheet: None,
         full: None,
-    })
+    })?;
+    // As for a formation file: never more particles than its code's work allows.
+    ex.count = ex.at_resolution(100.0);
+    Ok(ex)
 }
 
 /// Image formations this small are never thinned: there's little to save, and sampling
@@ -700,7 +748,12 @@ impl Export {
             Some(f) if f > 0.0 => (file * (100.0 / f).powi(2), file),
             _ => (file, file * 4.0),
         };
-        ((usual * r * r).round().min(most) as u32).clamp(1, MAX_PARTICLES)
+        // Never more than its code's work allows (`wgsl::work::max_particles`).
+        let cap = match self.compiled.max_particles {
+            0 => MAX_PARTICLES,
+            m => m.min(MAX_PARTICLES),
+        };
+        ((usual * r * r).round().min(most) as u32).clamp(1, cap)
     }
 
     /// The particles used at `r` percent resolution, with the `share` the formation was
@@ -734,13 +787,33 @@ pub const MAX_PARTICLES: u32 = 2_000_000;
 /// The longest name a formation may have, so it fits on one line of the bar widget's list.
 pub const NAME_MAX: usize = 20;
 
+/// At most `max` characters of `s`, with … where it was cut: for text from a file that
+/// ends up in a message or the status (a reason, a title), so no file can make either huge.
+pub fn shorten(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max.saturating_sub(1)).chain(['…']).collect()
+    }
+}
+
+/// The farthest a header may put the camera (`@distance`, `@height`): far past any
+/// formation's framing (Omasim's own use 56 to 140).
+pub const HEADER_REACH: f64 = 10_000.0;
+
+/// The longest formation title (`// @name`) shown.
+pub const TITLE_MAX: usize = 64;
+
 /// A name as it may be written into a formation's `// @name` line: control characters
 /// (new lines above all, which would start a line of code) dropped and runs of
 /// whitespace made one space. Empty when nothing printable is left.
 pub fn clean_name(name: &str) -> String {
-    name.split(|c: char| c.is_whitespace() || c.is_control())
+    // Direction overrides and isolates (U+202A-E, U+2066-9) and the marks (U+200E-F)
+    // would show a name reversed or let it reorder the text around it.
+    let hidden = |c: char| c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    name.split(|c: char| c.is_whitespace() || hidden(c))
         .filter(|w| !w.is_empty())
-        .map(|w| w.chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|w| w.chars().filter(|&c| !hidden(c)).collect::<String>())
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -833,7 +906,7 @@ pub fn frames_name(name: &str) -> Result<&str, Unsupported> {
         Err(Unsupported(format!(
             "@frames must name a file beside the formation ending in {} (not {:?})",
             sheet::EXT,
-            name
+            shorten(name, 60)
         )))
     }
 }
@@ -856,7 +929,7 @@ pub fn load_file_reusing(
 ) -> Result<Export, Unsupported> {
     if !reuse.is_empty() {
         let text =
-            read_code(path).map_err(|e| Unsupported(format!("{}: {}", path.display(), e)))?;
+            read_theme_code(path).map_err(|e| Unsupported(format!("{}: {}", path.display(), e)))?;
         if let Some(sheet) = frames_path(path, &text)?.and_then(|f| reuse.get(&f)) {
             let mut ex = load(&text, consts)?;
             ex.sheet = Some(sheet.clone());
@@ -895,17 +968,36 @@ pub const MAX_CODE: u64 = 16 << 20;
 /// The most of a frames file read: the sheet budget, with room for its header.
 pub const MAX_FRAMES: u64 = (sheet::BUDGET as u64) + (1 << 20);
 
+/// Reads standard input, at most `max` bytes: more is an error, not a fill of memory.
+pub fn read_stdin_capped(max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    std::io::stdin().take(max + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("over {} MB", max >> 20),
+        ));
+    }
+    Ok(out)
+}
+
+
 /// A file's bytes, only if it is an ordinary file (after symlinks) of at most `max`
 /// bytes. Files come from themes and downloads, which can hold symlinks: a pipe would
 /// block and a device like /dev/zero never ends, so either would hang the daemon.
 pub fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    read_capped_with(path, max, 0)
+}
+
+fn read_capped_with(path: &Path, max: u64, flags: i32) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind, Read};
     use std::os::unix::fs::OpenOptionsExt;
     // Opening a pipe without O_NONBLOCK waits for a writer; on a file it changes nothing.
     const O_NONBLOCK: i32 = 0o4000;
     let f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(O_NONBLOCK)
+        .custom_flags(O_NONBLOCK | flags)
         .open(path)?;
     let meta = f.metadata()?;
     if !meta.is_file() {
@@ -928,13 +1020,52 @@ pub fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// `read_capped`, for a file in a theme: never through a link. A theme can come from
+/// anywhere (a git clone keeps links), and a link there could point at any of the user's
+/// files, whose text a rename, a duplicate or a save would then copy into the theme.
+pub fn read_theme_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    let link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    // Nor through a live/ folder that is itself a link.
+    let in_linked_live = path
+        .parent()
+        .is_some_and(|d| d.file_name().is_some_and(|n| n == "live") && link(d));
+    if in_linked_live || std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "is a link (files in a theme must be the files themselves)",
+        ));
+    }
+    // And opened so a link put there since the check above still isn't followed.
+    const O_NOFOLLOW: i32 = 0o400000;
+    read_capped_with(path, max, O_NOFOLLOW).map_err(|e| {
+        if e.raw_os_error() == Some(40) {
+            // ELOOP: it became a link.
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "is a link (files in a theme must be the files themselves)")
+        } else {
+            e
+        }
+    })
+}
+
+/// `read_theme_capped` for a theme's text: formation code, omasim.toml.
+pub fn read_theme_code(path: &Path) -> std::io::Result<String> {
+    as_code(read_theme_capped(path, MAX_CODE)?)
+}
+
 /// `read_capped` for formation code, as text.
 pub fn read_code(path: &Path) -> std::io::Result<String> {
-    String::from_utf8(read_capped(path, MAX_CODE)?).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "stream did not contain valid UTF-8",
-        )
+    as_code(read_capped(path, MAX_CODE)?)
+}
+
+/// A file's bytes as formation code, or why they aren't.
+fn as_code(bytes: Vec<u8>) -> std::io::Result<String> {
+    String::from_utf8(bytes).map_err(|e| {
+        let why = if crate::picture::kind(e.as_bytes()).is_some() {
+            "is a picture, not a formation (omasim image FILE makes one of it)"
+        } else {
+            "isn't formation code (it isn't text)"
+        };
+        std::io::Error::new(std::io::ErrorKind::InvalidData, why)
     })
 }
 
@@ -954,7 +1085,7 @@ fn read_file(
     path: &Path,
     consts: &HashMap<String, f64>,
 ) -> Result<(Export, Option<Vec<u8>>), Unsupported> {
-    let text = read_code(path).map_err(|e| Unsupported(format!("{}: {}", path.display(), e)))?;
+    let text = read_theme_code(path).map_err(|e| Unsupported(format!("{}: {}", path.display(), e)))?;
     let ex = load(&text, consts)?;
     let Some(name) = &ex.frames else {
         return Ok((ex, None));
@@ -962,12 +1093,18 @@ fn read_file(
     let name = frames_name(name)?;
     let file = path.parent().unwrap_or(Path::new(".")).join(name);
     let bytes =
-        read_capped(&file, MAX_FRAMES).map_err(|e| Unsupported(format!("{}: {}", name, e)))?;
+        read_theme_capped(&file, MAX_FRAMES).map_err(|e| Unsupported(format!("{}: {}", name, e)))?;
     Ok((ex, Some(bytes)))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_carriage_return_ends_a_header_line() {
+        let (h, _) = native_header("// @name Line1\r// @name Injected\n// @count 4\ntarget.set(i, 0, 0);\n").unwrap();
+        assert_eq!(h.name.as_deref(), Some("Line1"));
+    }
+
     use super::*;
 
     /// Omasim's own formation files.
@@ -1051,17 +1188,130 @@ mod tests {
     }
 
     #[test]
-    fn omasims_formations_keep_the_whole_loop_budget() {
+    fn omasims_formations_keep_the_loop_turns_they_use() {
         for (name, text) in theme_exports() {
             let (_, at) = native_header(&text).unwrap();
             let c = wgsl::work::cost(&crate::js::parse(&text[at..]).unwrap());
             let ex = load(&text, &HashMap::new()).unwrap();
             eprintln!(
-                "{}: once {} per iteration {} budget {}",
-                name, c.once, c.per_iteration, ex.compiled.loop_budget
+                "{}: once {} per iteration {} budget {} room {}",
+                name, c.once, c.per_iteration, ex.compiled.loop_budget, ex.at_resolution(200.0)
             );
-            assert_eq!(ex.compiled.loop_budget, wgsl::LOOP_BUDGET, "{}", name);
+            // Every particle at density 200, none held back by the frame's work.
+            assert_eq!(ex.at_resolution(200.0), (ex.file_count * 4).min(MAX_PARTICLES), "{}", name);
+            if name.starts_with("conduits") {
+                // Its pictures are the same with 300 turns as with 4096 (40 pipes, its
+                // most, over eight rounds), and 200 cut some pipes short: enough to spare.
+                assert!(ex.compiled.loop_budget >= 512, "{}: {}", name, ex.compiled.loop_budget);
+            } else if name.starts_with("omarchy") {
+                // Its loops run 84 turns in all (71 and 13).
+                assert!(ex.compiled.loop_budget >= 1024, "{}: {}", name, ex.compiled.loop_budget);
+            } else {
+                assert_eq!(ex.compiled.loop_budget, wgsl::LOOP_BUDGET, "{}", name);
+            }
         }
+    }
+
+    #[test]
+    fn a_frames_work_is_bounded_whatever_the_count() {
+        // A particle's work at its limit (a 500-line loop body, or 8 million operations
+        // of straight code) times a million particles was minutes a frame on lavapipe and
+        // seconds on an Iris Xe. Now the loop turns, then the particles, give way.
+        let h = |count: u32| format!("// @name T\n// @count {}\n", count);
+        let body: String = (0..500).map(|k| format!("  s = s + Math.sin(s * 1.5 + {}) * 0.5;\n", k)).collect();
+        let looped = |count| format!("{}let s = 0;\nfor (let k = 0; k < 4096; k++) {{\n{}}}\ntarget.set(s, 0, 0);\n", h(count), body);
+        // As much straight code as the size limit lets through (500 lines).
+        let lines: String = (0..500).map(|k| format!("s = s * 0.999 + Math.sin(i * {} + {});\n", k % 97, k)).collect();
+        let straight = format!("let s = 0;\n{}target.set(s, 0, 0);\n", lines);
+        let plain = |count| format!("{}target.set(Math.sin(i), i, 0);\n", h(count));
+        for count in [1, 1000, 8000, 100_000, 1_000_000] {
+            for (what, text) in [
+                ("looped", looped(count)),
+                ("straight", format!("{}{}", h(count), straight)),
+                ("plain", plain(count)),
+            ] {
+                let ex = load(&text, &HashMap::new()).unwrap();
+                let c = ex.compiled.cost;
+                let room = ex.at_resolution(200.0) as u64;
+                let frame = room * (c.once + ex.compiled.loop_budget as u64 * c.per_iteration);
+                eprintln!(
+                    "{} @count {}: room {} (at 100%: {}), budget {}, frame {:.2e}",
+                    what, count, room, ex.count, ex.compiled.loop_budget, frame as f64
+                );
+                assert!(frame <= wgsl::work::MAX_FRAME_WORK, "{} {}: {}", what, count, frame);
+                assert!(ex.compiled.loop_budget >= wgsl::work::MIN_BUDGET || c.per_iteration == 0);
+                if what == "plain" {
+                    // Cheap code keeps every particle it asks for.
+                    assert_eq!(ex.count, count, "{}", what);
+                }
+            }
+        }
+        // Loops are cut before particles: 8,000 particles keep them all, with fewer turns.
+        let ex = load(&looped(8000), &HashMap::new()).unwrap();
+        assert!(ex.count == 8000 && ex.compiled.loop_budget < 888, "{}", ex.compiled.loop_budget);
+    }
+
+    #[test]
+    fn big_code_is_refused_before_the_gpu_compiles_it() {
+        // Omasim's own formations are far inside the size limit.
+        for (name, text) in theme_exports() {
+            let ex = load(&text, &HashMap::new()).unwrap();
+            eprintln!("{}: size {}", name, ex.compiled.size);
+            assert!(ex.compiled.size * 2 < wgsl::work::MAX_SIZE, "{}: {}", name, ex.compiled.size);
+        }
+        let h = "// @name T\n// @count 100\n";
+        let array = |n: usize| {
+            format!("{}const A = [{}];\ntarget.set(A[i], 0, 0);\n", h, (0..n).map(|k| k.to_string()).collect::<Vec<_>>().join(","))
+        };
+        let lines = |n: usize| {
+            let body: String = (0..n).map(|k| format!("s = s * 0.999 + Math.sin(i * {} + {});\n", k % 97, k)).collect();
+            format!("{}let s = 0;\n{}target.set(s, 0, 0);\n", h, body)
+        };
+        // Within the limit: a 1,000-item table, 300 lines of arithmetic.
+        assert!(load(&array(1000), &HashMap::new()).is_ok());
+        assert!(load(&lines(300), &HashMap::new()).is_ok());
+        // Past it, refused at once (each took seconds to tens of seconds in the driver, on
+        // the thread that draws the wallpaper): a 20,000-item table (109 KB, over 60 s on
+        // lavapipe), 2,000 lines (80 KB, 6.7 s on an Iris Xe), calls nested four deep.
+        let mut nested = format!("{}function f0(x) {{ return Math.sin(x * 1.3 + 0.7) * 0.5; }}\n", h);
+        for l in 1..=5 {
+            let calls: Vec<String> = (0..10).map(|k| format!("f{}(x + {})", l - 1, k)).collect();
+            nested += &format!("function f{}(x) {{ return {}; }}\n", l, calls.join(" + "));
+        }
+        nested += "target.set(f5(i), 0, 0);\n";
+        for (what, text) in [("array", array(20_000)), ("lines", lines(2_000)), ("nested", nested)] {
+            let t = std::time::Instant::now();
+            let e = load(&text, &HashMap::new()).unwrap_err().0;
+            assert!(e.contains("too long for the GPU's shader compiler"), "{}: {}", what, e);
+            assert!(t.elapsed() < std::time::Duration::from_secs(2), "{}: {:?}", what, t.elapsed());
+        }
+        // A megabyte of code isn't even parsed.
+        let mut big = format!("{}let s = 0;\n", h);
+        while big.len() <= MAX_FORMATION_CODE {
+            big += "// padding padding padding padding padding padding padding padding\n";
+        }
+        big += "target.set(i, 0, 0);\n";
+        assert!(load(&big, &HashMap::new()).unwrap_err().0.contains("at most 256 KB"));
+    }
+
+    #[test]
+    fn captured_arrays_and_pages_are_bounded_too() {
+        // A function reading a captured array copies it at every (inlined) call: 1,000
+        // items read 200 times took 40 s to compile on lavapipe, and passed the size cap.
+        let arr = (0..1000).map(|k| (k % 997).to_string()).collect::<Vec<_>>().join(",");
+        let sum = (0..200).map(|k| format!("f(i + {})", k)).collect::<Vec<_>>().join(" + ");
+        let text = format!("// @name T\n// @count 100\nconst A = [{}];\nfunction f(x) {{ return A[x % 1000]; }}\ntarget.set({}, 0, 0);\n", arr, sum);
+        assert!(load(&text, &HashMap::new()).unwrap_err().0.contains("too long for the GPU's shader compiler"));
+        // An export page's COUNT is held to its code's work like a formation file's.
+        let body: String = (0..500).map(|k| format!("  s = s + Math.sin(s * 1.5 + {}) * 0.5;\n", k)).collect();
+        let page = format!(
+            "<html><script>\nconst COUNT = 1000000;\n// USER CODE INJECTION START\nlet s = 0;\nfor (let k = 0; k < 4096; k++) {{\n{}}}\ntarget.set(s, 0, 0);\n// USER CODE INJECTION END\n</script></html>",
+            body
+        );
+        let ex = load(&page, &HashMap::new()).unwrap();
+        let c = ex.compiled.cost;
+        let frame = ex.count as u64 * (c.once + ex.compiled.loop_budget as u64 * c.per_iteration);
+        assert!(frame <= wgsl::work::MAX_FRAME_WORK, "{:.2e}", frame as f64);
     }
 
     #[test]
@@ -1079,15 +1329,15 @@ mod tests {
         };
         let budget = |stmts| load(&looped(stmts), &HashMap::new()).map(|e| e.compiled.loop_budget);
         assert_eq!(budget(10).unwrap(), wgsl::LOOP_BUDGET);
-        let (b400, b1600) = (budget(400).unwrap(), budget(1600).unwrap());
+        let (b160, b480) = (budget(160).unwrap(), budget(480).unwrap());
         assert!(
-            b400 < wgsl::LOOP_BUDGET && b1600 < b400 / 3,
+            b160 < wgsl::LOOP_BUDGET && b480 < b160 / 2,
             "{} {}",
-            b400,
-            b1600
+            b160,
+            b480
         );
         let cost = |stmts| wgsl::work::cost(&crate::js::parse(&looped(stmts)).unwrap());
-        for n in [10, 400, 1600] {
+        for n in [10, 160, 480] {
             let c = cost(n);
             let b = budget(n).unwrap() as u64;
             assert!(
@@ -1099,7 +1349,13 @@ mod tests {
             );
         }
         // A body too long for even a few turns is refused.
-        assert!(budget(40_000).unwrap_err().0.contains("too long"));
+        // (A loop calling functions that call each other twice over, 2^17 calls a turn.)
+        let mut heavy = String::from("// @count 64\nfunction f0(x) { return Math.sin(x); }\n");
+        for k in 1..=17 {
+            heavy += &format!("function f{k}(x) {{ return f{j}(x) + f{j}(x + 1); }}\n", k = k, j = k - 1);
+        }
+        heavy += "let s = 0;\nfor (let k = 0; k < 100; k++) { s += f17(s); }\ntarget.set(s, 0, 0);\n";
+        assert!(load(&heavy, &HashMap::new()).unwrap_err().0.contains("too long"));
         // Functions calling each other twice over: 2^30 calls without a single loop.
         let mut chain = String::from("// @count 64\nfunction f0(x) { return Math.sin(x); }\n");
         for k in 1..=30 {
@@ -1246,8 +1502,22 @@ mod tests {
             check_file(&dev, &HashMap::new())
                 .unwrap_err()
                 .0
-                .contains("isn't a file")
+                .contains("is a link")
         );
+        // A link to a real file outside the theme is refused too, never read.
+        let outside = dir.0.join("outside.txt");
+        std::fs::write(&outside, "CANARY").unwrap();
+        let link = dir.0.join("9-link.formation.js");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let e = load_file(&link, &HashMap::new()).unwrap_err().0;
+        assert!(e.contains("is a link") && !e.contains("CANARY"), "{}", e);
+        // So is a file in a live/ folder that is itself a link.
+        let real = dir.0.join("elsewhere");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("1-a.formation.js"), "CANARY").unwrap();
+        std::os::unix::fs::symlink(&real, dir.0.join("live")).unwrap();
+        let e = read_theme_code(&dir.0.join("live/1-a.formation.js")).unwrap_err().to_string();
+        assert!(e.contains("is a link"), "{}", e);
         // Too big is refused after reading at most one byte past the limit.
         let big = dir.0.join("big");
         std::fs::write(&big, vec![b'a'; 11]).unwrap();
@@ -1297,6 +1567,11 @@ mod tests {
             "Sun const x = 1; set"
         );
         assert_eq!(clean_name("\n\r\t"), "");
+        assert!(is_formation_file("8-star-tunnel.formation.js") && is_formation_file("My_Thing-2.formation.js"));
+        for bad in [".hidden.formation.js", ".formation.js", "8-x]\n[9-star-tunnel]\nenabled = false\n[8-x.formation.js", "a b.formation.js", "a.b.formation.js", "notes.txt"] {
+            assert!(!is_formation_file(bad), "{:?}", bad);
+        }
+        assert_eq!(clean_name("evil\u{202e}gnp.js\u{2066}x"), "evil gnp.js x");
         assert_eq!(
             fit_name("Screenshot 2026 11 30 04 18 56 Firefox"),
             "Screenshot 2026 11"

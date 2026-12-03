@@ -25,9 +25,24 @@ mod wl;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 
+/// The largest side `--size` takes: 8192 pixels (a 8192x8192 picture is 256 MB to draw).
+const MAX_SIDE: u32 = 8192;
+
+/// `--size WxH`, each side 1 to `MAX_SIDE`.
+fn picture_size(v: &str) -> (u32, u32) {
+    let side = |s: &str| s.parse::<u32>().ok().filter(|n| (1..=MAX_SIDE).contains(n));
+    match v.split_once('x').map(|(w, h)| (side(w), side(h))) {
+        Some((Some(w), Some(h))) => (w, h),
+        _ => {
+            eprintln!("omasim: --size is WIDTHxHEIGHT, each 1 to {}", MAX_SIDE);
+            std::process::exit(2);
+        }
+    }
+}
+
 fn usage() -> ! {
     eprintln!(
-        "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim reset all   (every unsaved change, every formation: the theme as saved)\n       omasim defaults   (every formation and the panel's settings at their defaults, until saved)\n       omasim set KEY VALUE\n       omasim enable|disable|goto|delete|duplicate FORMATION   (duplicate: a copy named Name_1)\n       omasim rename FORMATION NEW NAME   (up to 20 characters)\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation)\n       omasim init [THEME]   (make a theme live with Omasim's own formations)\n       omasim restore-colors\n       omasim import FILE|- [picture flags]   (a .formation.js file, formation code, or a picture or video)\n       omasim image FILE|- [--name NAME] [picture flags]   (a picture or GIF as a turning formation of dots)\n       omasim pick [picture flags]   (choose a picture or GIF in the file picker, and import it)\n         picture flags: --dots N, --layers 1-4, --force (an animation past 7200 frames, at your peril), --density 25-200 (percent) and --jitter 0-1 to start at (both live later, for any formation: omasim set density|jitter N)\n       omasim shot <formation> <out.png> [--time S] [--size WxH] [--fps N] [--distance D] [--height H] [--shape circle|square]\n       omasim still <formation> <out.png> [--size WxH] [--distance D] [--height H] [--move-x|y N] [--camera-x|y|z N] [--tilt|--roll DEG] [--zoom N]   (a theme background)\n       omasim clip <formation> <outdir> [--from S] [flags as still]   (frames ending on the still, for an intro video)"
+        "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim reset all   (every unsaved change, every formation: the theme as saved)\n       omasim defaults   (every formation and the panel's settings at their defaults, until saved)\n       omasim set KEY VALUE\n       omasim enable|disable|goto|delete|duplicate FORMATION   (duplicate: a copy named Name_1)\n       omasim rename FORMATION NEW NAME   (up to 20 characters)\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation; no word: toggle)\n       omasim version   (what it was built and tested with, and the ffmpeg it finds)\n       omasim init [THEME]   (make a theme live with Omasim's own formations)\n       omasim restore-colors\n       omasim import FILE|- [picture flags]   (a .formation.js file, formation code, or a picture or video)\n       omasim image FILE|- [--name NAME] [picture flags]   (a picture or GIF as a turning formation of dots)\n       omasim pick [picture flags]   (choose a picture or GIF in the file picker, and import it)\n         picture flags: --dots N, --layers 1-4, --force (an animation past 7200 frames, at your peril), --density 25-200 (percent) and --jitter 0-1 (to 10, as experimental mode allows) to start at (both live later, for any formation: omasim set density|jitter N)\n       omasim shot <formation> <out.png> [--time S] [--size WxH, to 8192] [--fps N] [--distance D] [--height H] [--shape circle|square]\n       omasim still <formation> <out.png> [--size WxH] [--distance D] [--height H] [--move-x|y N] [--camera-x|y|z N] [--tilt|--roll DEG] [--zoom N]   (a theme background)\n       omasim clip <formation> <outdir> [--from S] [flags as still]   (frames ending on the still, for an intro video)"
     );
     std::process::exit(2);
 }
@@ -35,11 +50,24 @@ fn usage() -> ! {
 /// Sends one command to the running daemon and prints its reply. Exits 1 if no daemon
 /// answered or the reply is an error.
 fn client(cmd: &str) -> i32 {
+    match ask(cmd) {
+        Ok(line) if cmd == "status" => {
+            println!("{}", line);
+            exit_code(&line)
+        }
+        Ok(line) => report(&line),
+        Err(code) => code,
+    }
+}
+
+/// Sends one command to the running daemon and returns its reply, or the exit code
+/// after saying why there's none.
+fn ask(cmd: &str) -> Result<String, i32> {
     // A command is one line to the daemon: a new line (or any control character) in an
     // argument would end it early and start another.
     if cmd.chars().any(char::is_control) {
         eprintln!("omasim: arguments can't contain new lines or other control characters");
-        return 2;
+        return Err(2);
     }
     let path = daemon::socket_path();
     if !path.parent().is_some_and(daemon::is_private) {
@@ -47,17 +75,40 @@ fn client(cmd: &str) -> i32 {
             "omasim: {} isn't a private folder of yours, so the daemon isn't asked",
             path.parent().unwrap_or(&path).display()
         );
-        return 1;
+        return Err(1);
     }
     let Ok(mut s) = std::os::unix::net::UnixStream::connect(&path) else {
         eprintln!("omasim: the daemon isn't running (systemctl --user start omasim)");
-        return 1;
+        return Err(1);
     };
     let _ = s.write_all(format!("{}\n", cmd).as_bytes());
     let mut line = String::new();
     let _ = BufReader::new(&s).read_line(&mut line);
-    let line = line.trim();
+    Ok(line.trim().to_string())
+}
+
+/// Prints a reply; 1 if it's empty or an error.
+fn report(line: &str) -> i32 {
+    // For someone at a terminal, a line saying what happened; for scripts and the panel,
+    // which read the output, the daemon's JSON as it is (`omasim status` always gives it).
+    let v = serde_json::from_str::<serde_json::Value>(line).ok();
+    if unsafe { isatty(1) } == 1
+        && let Some(v) = &v
+    {
+        if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
+            eprintln!("omasim: {}", e);
+            return 1;
+        }
+        if let Some(text) = summary(v) {
+            println!("{}", text);
+            return 0;
+        }
+    }
     println!("{}", line);
+    exit_code(line)
+}
+
+fn exit_code(line: &str) -> i32 {
     let err = serde_json::from_str::<serde_json::Value>(line)
         .ok()
         .and_then(|v| v.get("error").cloned())
@@ -65,15 +116,68 @@ fn client(cmd: &str) -> i32 {
     if line.is_empty() || err { 1 } else { 0 }
 }
 
+unsafe extern "C" {
+    fn isatty(fd: i32) -> i32;
+}
+
+/// A formation's name as one word for the daemon's line ("Ocean Grid" → "ocean-grid",
+/// which it finds as the file name without its number).
+fn one_word(name: &str) -> String {
+    if name.contains(char::is_whitespace) { export::slug(name) } else { name.to_string() }
+}
+
+/// A status in a line: what's showing, and whether it's held, paused or has changes to
+/// save. None for an answer that isn't a status.
+fn summary(v: &serde_json::Value) -> Option<String> {
+    let current = v.get("current")?.as_str()?;
+    if current.is_empty() {
+        return Some("nothing showing: the theme has no live formations".into());
+    }
+    let title = v["formations"]
+        .as_array()
+        .and_then(|fs| fs.iter().find(|f| f["current"] == true))
+        .and_then(|f| f["title"].as_str())
+        .unwrap_or(current);
+    let n = |k: &str| v[k].as_u64().unwrap_or(0);
+    let mut s = format!("showing {} ({} of {})", title, n("index") + 1, n("count"));
+    // What a command made, first.
+    for (key, what) in [("imported", "added"), ("duplicated", "copied as"), ("renamed", "renamed to")] {
+        if let Some(name) = v[key].as_str() {
+            s = format!("{} {}; {}", what, name, s);
+        }
+    }
+    if v["held"] == true {
+        s.push_str(", held");
+    }
+    if v["screens_mode"] == "independent" {
+        s.push_str(", screens independent");
+    }
+    if v["performance"] == true {
+        s.push_str(", performance mode");
+    }
+    if v["screensaver"] == true {
+        s.push_str(", screensaver");
+    }
+    if v["paused"] == true {
+        match v["pause_reason"].as_str().filter(|r| !r.is_empty()) {
+            Some(r) => s.push_str(&format!(", paused ({})", r)),
+            None => s.push_str(", paused"),
+        }
+    }
+    if v["unsaved"] == true {
+        s.push_str("; unsaved changes (omasim save keeps them)");
+    }
+    Some(s)
+}
+
 /// Hands an export to the daemon: it's copied to a private file first, so stdin works
 /// and the daemon never reads from somewhere the user didn't pick. A picture or GIF (its
 /// bytes, or a path or file:// URI to one, as a file manager copies it) becomes an image
 /// formation.
 fn import(src: &str, opts: &image::Options) -> i32 {
-    use std::io::Read;
     let mut bytes = Vec::new();
     let read = if src == "-" {
-        std::io::stdin().read_to_end(&mut bytes).map(|_| ())
+        export::read_stdin_capped(picture::MAX_FILE).map(|b| bytes = b)
     } else {
         export::read_capped(std::path::Path::new(src), picture::MAX_FILE).map(|b| bytes = b)
     };
@@ -103,7 +207,12 @@ fn import(src: &str, opts: &image::Options) -> i32 {
         };
     }
     if text.trim().is_empty() {
-        eprintln!("omasim: nothing to import (copy formation code or a picture first)");
+        // The panel's Import pipes the clipboard in, so its wording is the clipboard's.
+        if src == "-" {
+            eprintln!("omasim: nothing to import: the input was empty (pipe in formation code or a picture; from the panel, copy one first)");
+        } else {
+            eprintln!("omasim: nothing to import: {} is empty", src);
+        }
         return 1;
     }
     // An image formation file brings its frames file from beside it.
@@ -134,15 +243,26 @@ fn import(src: &str, opts: &image::Options) -> i32 {
             }
         };
     }
-    let dir = private_dir();
+    let dir = match private_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("omasim: {}", e);
+            return 1;
+        }
+    };
     let path = dir.join(format!("omasim-import-{}.txt", std::process::id()));
-    if let Err(e) = std::fs::write(&path, &text) {
+    let _ = std::fs::remove_file(&path);
+    if let Err(e) = paths::write_new(&path, text.as_bytes()) {
         eprintln!("omasim: {}: {}", path.display(), e);
         return 1;
     }
-    let code = client(&format!("import {}", path.display()));
+    let reply = ask(&format!("import {}", path.display()));
+    // Gone before anything is printed (printing can end the program).
     let _ = std::fs::remove_file(&path);
-    code
+    match reply {
+        Ok(line) => report(&line),
+        Err(code) => code,
+    }
 }
 
 use daemon::private_dir;
@@ -236,6 +356,10 @@ fn picture_flags(
             o.force = true;
             continue;
         }
+        let known = ["--dots", "--layers", "--density", "--resolution", "--jitter"];
+        if !(known.contains(a) || (*a == "--name" && name_allowed)) {
+            return Err(format!("unknown option {}", a));
+        }
         let v = it.next().ok_or_else(|| format!("{} needs a value", a))?;
         let num = |lo: f64, hi: f64| -> Result<f64, String> {
             v.parse::<f64>()
@@ -270,8 +394,7 @@ fn image_cmd(src: &str, rest: &[&str]) -> i32 {
     };
     let mut bytes = Vec::new();
     let read = if src == "-" {
-        use std::io::Read;
-        std::io::stdin().read_to_end(&mut bytes).map(|_| ())
+        export::read_stdin_capped(picture::MAX_FILE).map(|b| bytes = b)
     } else {
         export::read_capped(std::path::Path::new(src), picture::MAX_FILE).map(|b| bytes = b)
     };
@@ -308,23 +431,41 @@ fn import_image(bytes: &[u8], name: &str, opts: &image::Options) -> i32 {
 /// Gives the daemon an image formation and its frames file, from a private folder (its
 /// commands are split at spaces, and it only reads what the user picked).
 fn hand_over(formation_text: &str, frames_name: &str, frames_bytes: &[u8]) -> i32 {
-    let dir = private_dir().join(format!("omasim-image-{}", std::process::id()));
-    let formation = dir.join("image.formation.js");
-    let frames = dir.join(frames_name);
-    let written = std::fs::create_dir_all(&dir)
-        .and_then(|_| std::fs::write(&frames, frames_bytes))
-        .and_then(|_| std::fs::write(&formation, formation_text));
-    let code = match written {
-        Ok(()) => client(&format!("import {}", formation.display())),
+    let dir = match private_dir() {
+        Ok(d) => d.join(format!("omasim-image-{}", std::process::id())),
         Err(e) => {
-            eprintln!("omasim: {}: {}", dir.display(), e);
-            1
+            eprintln!("omasim: {}", e);
+            return 1;
         }
     };
+    let formation = dir.join("image.formation.js");
+    let frames = dir.join(frames_name);
+    use std::os::unix::fs::DirBuilderExt;
+    // A folder of its own, made fresh (one left by a run that died goes first).
     let _ = std::fs::remove_file(&formation);
     let _ = std::fs::remove_file(&frames);
     let _ = std::fs::remove_dir(&dir);
-    code
+    let written = std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .and_then(|_| paths::write_new(&frames, frames_bytes))
+        .and_then(|_| paths::write_new(&formation, formation_text.as_bytes()));
+    let reply = match &written {
+        Ok(()) => ask(&format!("import {}", formation.display())),
+        Err(_) => Err(1),
+    };
+    // Gone before anything is printed: printing can end the program (its reader may
+    // have gone), and the private files mustn't outlive it.
+    let _ = std::fs::remove_file(&formation);
+    let _ = std::fs::remove_file(&frames);
+    let _ = std::fs::remove_dir(&dir);
+    if let Err(e) = written {
+        eprintln!("omasim: {}: {}", dir.display(), e);
+    }
+    match reply {
+        Ok(line) => report(&line),
+        Err(code) => code,
+    }
 }
 
 fn shot(file: &str, out: &str, args: &[String]) -> Result<(), String> {
@@ -343,8 +484,9 @@ fn shot(file: &str, out: &str, args: &[String]) -> Result<(), String> {
     while let Some(a) = it.next() {
         let v = it.next().unwrap_or_else(|| usage());
         match a.as_str() {
-            "--time" => time = v.parse().unwrap_or_else(|_| usage()),
-            "--fps" => fps = v.parse().unwrap_or_else(|_| usage()),
+            // Every frame up to --time is simulated: an hour at 240 fps at most.
+            "--time" => time = config::number(v).unwrap_or_else(|| usage()).clamp(0.0, 3600.0),
+            "--fps" => fps = config::number(v).unwrap_or_else(|| usage()).clamp(1.0, 240.0),
             "--distance" => distance = v.parse().unwrap_or_else(|_| usage()),
             "--height" => height = v.parse().unwrap_or_else(|_| usage()),
             "--shape" => square = v == "square",
@@ -358,13 +500,7 @@ fn shot(file: &str, out: &str, args: &[String]) -> Result<(), String> {
             }
             // Renders at this share of --size, as performance mode does (the PNG is that size).
             "--scale" => scale = v.parse::<f64>().unwrap_or_else(|_| usage()).clamp(0.1, 1.0),
-            "--size" => {
-                let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
-                size = (
-                    w.parse().unwrap_or_else(|_| usage()),
-                    h.parse().unwrap_or_else(|_| usage()),
-                );
-            }
+            "--size" => size = picture_size(v),
             _ => usage(),
         }
     }
@@ -470,13 +606,7 @@ fn render_formation(
             "--brightness" => gain = num() as f32,
             "--highlights" => k = num() as f32,
             "--seconds" => secs = num().clamp(0.5, 120.0),
-            "--size" => {
-                let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
-                size = (
-                    w.parse().unwrap_or_else(|_| usage()),
-                    h.parse().unwrap_or_else(|_| usage()),
-                );
-            }
+            "--size" => size = picture_size(v),
             "--const" => {
                 let (n, x) = v.split_once('=').unwrap_or_else(|| usage());
                 consts.insert(n.to_string(), x.parse::<f64>().unwrap_or_else(|_| usage()));
@@ -548,7 +678,7 @@ fn palette(file: &str, args: &[String]) -> Result<(), String> {
 /// The moment `omasim still` shows: ten seconds in, or for an image formation 15, when
 /// it has settled face-on at the start of its second turn.
 fn still_time(file: &str) -> f64 {
-    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let text = export::read_code(std::path::Path::new(file)).unwrap_or_default();
     if export::native_header(&text)
         .and_then(|(h, _)| h.frames)
         .is_none()
@@ -748,7 +878,7 @@ fn init(theme: Option<&str>) -> Result<String, String> {
         .to_string();
     let mut current = current;
     let theme = theme.map(String::from).unwrap_or_else(|| current.clone());
-    if theme.is_empty() || theme.contains('/') || theme.starts_with('-') {
+    if theme.is_empty() || theme == "." || theme == ".." || theme.contains('/') || theme.starts_with('-') {
         return Err("usage: omasim init [THEME]   (makes THEME, or the current theme, live with Omasim's own formations)".into());
     }
     // Only a theme that exists: one of the user's, or one of Omarchy's own.
@@ -779,6 +909,15 @@ fn init(theme: Option<&str>) -> Result<String, String> {
             .unwrap_or_default()
             .trim()
             .to_string();
+    }
+    // Nothing is written through a link: not the theme's folder, not its live/.
+    let mine = home.join(".config/omarchy/themes").join(&theme);
+    let link = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    if link(&mine) || link(&mine.join("live")) {
+        return Err(format!(
+            "{} (or its live/) is a link; Omasim doesn't follow links in a theme, so make it a folder of its own",
+            mine.display()
+        ));
     }
     if !installed(&theme) {
         return Err(format!(
@@ -1029,8 +1168,8 @@ fn bench(file: &str, args: &[String]) -> Result<(), String> {
     while let Some(a) = it.next() {
         let v = it.next().unwrap_or_else(|| usage());
         match a.as_str() {
-            "--frames" => frames = v.parse().unwrap_or_else(|_| usage()),
-            "--fps" => fps = v.parse().unwrap_or_else(|_| usage()),
+            "--frames" => frames = v.parse::<u32>().unwrap_or_else(|_| usage()).clamp(1, 100_000),
+            "--fps" => fps = config::number(v).unwrap_or_else(|| usage()).clamp(1.0, 240.0),
             // The share of the formation's particles drawn, as `particles` and performance
             // mode set it, and the share of the resolution rendered.
             "--particles" => {
@@ -1047,13 +1186,7 @@ fn bench(file: &str, args: &[String]) -> Result<(), String> {
                     .unwrap_or_else(|| usage())
                     .clamp(25.0, 200.0)
             }
-            "--size" => {
-                let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
-                size = (
-                    w.parse().unwrap_or_else(|_| usage()),
-                    h.parse().unwrap_or_else(|_| usage()),
-                );
-            }
+            "--size" => size = picture_size(v),
             _ => usage(),
         }
     }
@@ -1103,9 +1236,45 @@ fn bench(file: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// What this Omasim was built with and tested against, and what it finds installed.
+fn version() -> i32 {
+    println!("omasim {}", env!("CARGO_PKG_VERSION"));
+    println!("built with {}", env!("OMASIM_RUSTC"));
+    println!("crates: {}", env!("OMASIM_CRATES"));
+    let (min, tested) = (picture::MIN_FFMPEG, picture::TESTED_FFMPEG);
+    let found = match picture::ffmpeg_version() {
+        Ok(picture::GIT_BUILD) => "a build from ffmpeg's git (works; not the tested version)".to_string(),
+        Ok(v) if (v.0, v.1) < min => format!("{}.{}.{} (too old: videos need {}.{} or newer)", v.0, v.1, v.2, min.0, min.1),
+        Ok(v) if format!("{}.{}.{}", v.0, v.1, v.2) == tested => format!("{}.{}.{}", v.0, v.1, v.2),
+        Ok(v) => format!("{}.{}.{} (works; not the tested version)", v.0, v.1, v.2),
+        Err(e) => e,
+    };
+    println!("ffmpeg: {} (tested with {}; needs {}.{} or newer)", found, tested, min.0, min.1);
+    0
+}
+
+/// Commands end quietly when what reads their output stops (`omasim status | head`), as
+/// other command-line tools do, instead of panicking at the next print. Rust starts every
+/// program ignoring SIGPIPE; this puts the default back. Not for the daemon, which must
+/// outlive clients that hang up.
+fn quiet_on_closed_pipe() {
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    const SIGPIPE: i32 = 13;
+    const SIG_DFL: usize = 0;
+    // SAFETY: setting a signal's disposition to the default has no preconditions.
+    unsafe {
+        signal(SIGPIPE, SIG_DFL);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    if !matches!(words.as_slice(), [] | ["daemon"]) {
+        quiet_on_closed_pipe();
+    }
     let code = match words.as_slice() {
         [] | ["daemon"] => {
             let home = std::env::var("HOME").unwrap_or_default();
@@ -1119,13 +1288,20 @@ fn main() {
                 }
             }
         }
+        ["version" | "--version"] => version(),
         [c @ ("next" | "prev" | "status" | "reload" | "save" | "reset" | "screensaver")] => {
             client(c)
         }
         ["screensaver", "stop"] => client("screensaver stop"),
         ["set", k, v] => client(&format!("set {} {}", k, v)),
-        [c @ ("enable" | "disable" | "goto"), name] => client(&format!("{} {}", c, name)),
-        ["move", name, dir] => client(&format!("move {} {}", name, dir)),
+        // A formation by its file name, or the name the panel shows ("Ocean Grid").
+        [c @ ("enable" | "disable" | "goto" | "delete" | "duplicate"), name @ ..]
+            if !name.join("").trim().is_empty() =>
+        {
+            client(&format!("{} {}", c, name.join(" ")))
+        }
+        // One word to the daemon: "Ocean Grid" goes as ocean-grid, which finds it.
+        ["move", name, dir] => client(&format!("move {} {}", one_word(name), dir)),
         [c @ ("import" | "pick"), rest @ ..] if *c == "pick" || !rest.is_empty() => {
             let (src, flags) = if *c == "pick" {
                 ("", rest)
@@ -1164,17 +1340,16 @@ fn main() {
                 1
             }
         },
-        ["delete", name] => client(&format!("delete {}", name)),
-        ["duplicate", name] => client(&format!("duplicate {}", name)),
         ["reset", "all"] => client("reset all"),
         ["defaults"] => client("defaults"),
         ["rename", name, new @ ..] if !new.is_empty() => {
             let new = new.join(" ");
-            if new.chars().count() > export::NAME_MAX {
-                eprintln!("omasim: names can be up to {} characters", export::NAME_MAX);
+            if new.trim().is_empty() {
+                eprintln!("omasim: rename {} needs a new name", name);
                 2
             } else {
-                client(&format!("rename {} {}", name, new))
+                // The daemon checks the name (its length, its letters) and says what's wrong.
+                client(&format!("rename {} {}", one_word(name), new))
             }
         }
         ["init", rest @ ..] if rest.len() <= 1 => match init(rest.first().copied()) {
@@ -1201,7 +1376,7 @@ fn main() {
         ["hold"] => client("hold toggle"),
         ["hold", arg @ ("on" | "off" | "toggle")] => client(&format!("hold {}", arg)),
         ["screens", m @ ("mirror" | "independent")] => client(&format!("screens {}", m)),
-        ["screen", screen, formation] => client(&format!("screen {} {}", screen, formation)),
+        ["screen", screen, formation] => client(&format!("screen {} {}", screen, one_word(formation))),
         ["performance", arg @ ("on" | "off" | "toggle")] => client(&format!("performance {}", arg)),
         ["performance", arg @ ("on" | "off" | "toggle"), "--always"]
         | ["performance", "--always", arg @ ("on" | "off" | "toggle")] => {
@@ -1228,9 +1403,17 @@ fn main() {
                     behind::restore_all();
                     behind::clear_lock_border();
                     colors::hyprland_eval(&daemon::lock_rule(false));
+                    if unsafe { isatty(1) } == 1 {
+                        println!("put the theme's own colours back");
+                    }
                     0
                 }
-                None => 1,
+                None => {
+                    eprintln!(
+                        "omasim: the current theme has no colours Omasim can read (its colors.toml: an accent, and a border of hex colours), so there's nothing to restore"
+                    );
+                    1
+                }
             }
         }
         ["shot", file, out, rest @ ..] => match shot(
@@ -1254,6 +1437,23 @@ fn main() {
                 1
             }
         },
+        // A command's own usage, not every command's.
+        ["performance", ..] => {
+            eprintln!("usage: omasim performance [on|off|toggle] [--always]");
+            2
+        }
+        ["app", ..] => {
+            eprintln!("usage: omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)");
+            2
+        }
+        ["hold", ..] => {
+            eprintln!("usage: omasim hold [on|off|toggle]   (no word: toggle)");
+            2
+        }
+        ["screens", ..] => {
+            eprintln!("usage: omasim screens mirror|independent");
+            2
+        }
         _ => usage(),
     };
     std::process::exit(code);
@@ -1262,6 +1462,27 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_status_reads_as_one_line_at_a_terminal() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"current":"6-conduits","index":2,"count":8,"held":true,"paused":true,"pause_reason":"performance mode","unsaved":true,
+                "formations":[{"name":"6-conduits","title":"Conduits","current":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            summary(&v).unwrap(),
+            "showing Conduits (3 of 8), held, paused (performance mode); unsaved changes (omasim save keeps them)"
+        );
+        assert!(summary(&serde_json::json!({"current": ""})).unwrap().starts_with("nothing showing"));
+        // Answers that aren't a status stay JSON.
+        assert_eq!(summary(&serde_json::json!({"imported": "x"})), None);
+        assert_eq!(picture_size("640x480"), (640, 480));
+        let made: serde_json::Value = serde_json::from_str(r#"{"current":"9-pic-1","index":8,"count":9,"imported":"9-pic-1","formations":[]}"#).unwrap();
+        assert!(summary(&made).unwrap().starts_with("added 9-pic-1; showing"));
+        assert_eq!(one_word("Ocean Grid"), "ocean-grid");
+        assert_eq!(one_word("6-conduits"), "6-conduits");
+    }
 
     #[test]
     fn copied_image_files_are_found() {
