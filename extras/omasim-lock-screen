@@ -145,7 +145,7 @@ case ${1:-status} in
 on)
   if dir=$(clone_dir); then
     if ! ours "$dir"; then
-      fail "$dir is your own clone of Omarchy's lock: Omasim leaves it alone (remove or disable it first)"
+      fail "$dir is a clone of Omarchy's lock that Omasim didn't make, so it's left alone. To use Omasim's instead: omarchy plugin disable $(clone_id "$dir") && omasim lock-screen on"
     fi
     if [[ $(clone_id "$dir") != "$ID" ]]; then
       # Made by an earlier install under the user's name: rebuilt as omasim.lock.

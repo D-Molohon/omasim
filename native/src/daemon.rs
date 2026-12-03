@@ -3795,9 +3795,14 @@ impl State {
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
         let owe_locked = b("locked");
         self.locked = owe_locked || fresh;
-        if !self.locked {
-            // Unlocked: the wallpaper goes back under the lock, and a field event that went
-            // missing can't leave the count stuck.
+        // Unlocked: the wallpaper goes back under the lock. Only once the fields have
+        // closed too: a lock slow to take hold (monitors reconfiguring) keeps its fields
+        // open past the 3 s owe trusts them alone, and no new one opens when it lands.
+        // After 30 s owe is believed regardless, so a close that went missing can't leave
+        // the count stuck.
+        let fields_gone = self.lock_fields == 0
+            || self.lock_woke.is_none_or(|t| t.elapsed() > Duration::from_secs(30));
+        if !self.locked && fields_gone {
             self.lock_fields = 0;
             self.lock_field_seen = false;
             self.sync_lock_screen();
