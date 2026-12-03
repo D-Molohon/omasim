@@ -349,6 +349,10 @@ pub struct State {
     /// wallpaper may go over the lock (see `sync_lock_screen`). Kept through blanking and
     /// monitors coming and going, until owe sees the screen unlocked.
     lock_field_seen: bool,
+    /// The shell's lock is Omasim's patched one, as last asked (it alone answers
+    /// `lock omasimBorder`), and when that was: see `lock_rule_wanted`.
+    lock_plugin_ok: bool,
+    lock_plugin_asked: Option<Instant>,
     /// When the panel last opened (owe takes a moment to see the displays come on), and
     /// until when owe is asked every half second rather than every 2 s.
     lock_woke: Option<Instant>,
@@ -523,6 +527,8 @@ impl State {
             above_lock: None,
             lock_fields: 0,
             lock_field_seen: false,
+            lock_plugin_ok: false,
+            lock_plugin_asked: None,
             lock_woke: None,
             owe_fast_until: None,
             loaded_at: Instant::now(),
@@ -1119,6 +1125,17 @@ impl State {
     /// that failed to load after an update) it never opens, so the wallpaper stays under
     /// the lock and its own password field shows: the lock never goes fieldless.
     fn sync_lock_screen(&mut self) {
+        // Asked every 30 s while unlocked (a socket call; the answer doesn't change while
+        // locked): an Omarchy update or the lock screen switched off shows up within that.
+        if self.config.lock_screen
+            && self.active()
+            && !self.locked
+            && !cfg!(test)
+            && self.lock_plugin_asked.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            self.lock_plugin_asked = Some(Instant::now());
+            self.lock_plugin_ok = crate::colors::shell_call(&["lock", "omasimBorder", ""]);
+        }
         let want = self.lock_rule_wanted();
         if self.above_lock == Some(want) || cfg!(test) {
             return;
@@ -1128,8 +1145,12 @@ impl State {
         }
     }
 
+    /// The wallpaper goes over the lock with the patched lock: already, when the shell's
+    /// lock is known to be it, so locking shows it from the first frame (lifted only as
+    /// the field opened, the stock lock and its field flashed first); otherwise once its
+    /// field has opened. A lock that's neither never has the wallpaper over it.
     fn lock_rule_wanted(&self) -> bool {
-        self.config.lock_screen && self.active() && self.lock_field_seen
+        self.config.lock_screen && self.active() && (self.lock_plugin_ok || self.lock_field_seen)
     }
 
     /// One of the lock screen plugin's field panels opened or closed (see `lock_fields`). Opening:
@@ -3337,6 +3358,8 @@ impl State {
             "live_colors": self.config.live_colors,
             "pause_blur": self.config.pause_blur,
             "lock_screen": self.config.lock_screen,
+            // The shell's lock is Omasim's patched one (omasim lock-screen on).
+            "lock_plugin": self.lock_plugin_ok,
             "experimental": self.config.experimental,
             "locked": self.locked,
             "window_opacity": self.config.window_shade,
@@ -4586,6 +4609,9 @@ mod tests {
         assert!(s.lock_rule_wanted(), "kept until unlocked");
         s.lock_field_seen = false; // what owe seeing the unlock does
         assert!(!s.lock_rule_wanted());
+        // Known to be the patched lock: over the lock before any field opens, no flash.
+        s.lock_plugin_ok = true;
+        assert!(s.lock_rule_wanted());
         s.config.lock_screen = false;
         s.lock_panel_changed(true);
         assert!(!s.lock_rule_wanted(), "lock_screen off: never");
