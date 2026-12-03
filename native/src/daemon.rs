@@ -338,11 +338,17 @@ pub struct State {
     /// its config).
     locked: bool,
     above_lock: Option<bool>,
-    /// The lock screen plugin's field panel is open: a lock is starting or on, with the
-    /// displays on (it opens as a lock is asked for and as the lock screen wakes, and
-    /// closes as the displays blank and on unlocking). Hyprland's layer events bring it
-    /// at once, where owe is asked only every 2 s.
-    lock_panel: bool,
+    /// How many of the lock screen plugin's field panels are open, one per monitor: a
+    /// lock is starting or on, with the displays on (they open as a lock is asked for and
+    /// as the lock screen wakes, and close as the displays blank and on unlocking).
+    /// Hyprland's layer events bring them at once, where owe is asked only every 2 s; the
+    /// events don't say which monitor, so they're counted, and a monitor dropping off
+    /// while locked (a DisplayPort one asleep) closes its own without closing the rest.
+    lock_fields: u32,
+    /// A field panel opened during this lock: the lock plugin is Omasim's, so the
+    /// wallpaper may go over the lock (see `sync_lock_screen`). Kept through blanking and
+    /// monitors coming and going, until owe sees the screen unlocked.
+    lock_field_seen: bool,
     /// When the panel last opened (owe takes a moment to see the displays come on), and
     /// until when owe is asked every half second rather than every 2 s.
     lock_woke: Option<Instant>,
@@ -515,7 +521,8 @@ impl State {
             last_behind: HashMap::new(),
             locked: false,
             above_lock: None,
-            lock_panel: false,
+            lock_fields: 0,
+            lock_field_seen: false,
             lock_woke: None,
             owe_fast_until: None,
             loaded_at: Instant::now(),
@@ -1070,7 +1077,7 @@ impl State {
         // Locked, only while the wallpaper is drawn over the lock: then the lock screen's
         // password field takes the colours.
         let on_lock = self.locked
-            && self.lock_panel
+            && self.lock_fields > 0
             && self.config.lock_screen
             && self.above_lock == Some(true);
         self.behind_wanted()
@@ -1122,19 +1129,23 @@ impl State {
     }
 
     fn lock_rule_wanted(&self) -> bool {
-        self.config.lock_screen && self.active() && self.lock_panel
+        self.config.lock_screen && self.active() && self.lock_field_seen
     }
 
-    /// The lock screen plugin's field panel opened or closed (see `lock_panel`). Opening:
+    /// One of the lock screen plugin's field panels opened or closed (see `lock_fields`). Opening:
     /// the screen is locking or the lock screen woke, so the wallpaper draws at once (no
     /// window shading, no screensaver). Closing: the displays blanked or the screen
     /// unlocked; owe says which, asked now and every half second for a few seconds.
     pub fn lock_panel_changed(&mut self, open: bool) {
-        self.lock_panel = open;
-        // The wallpaper goes over the lock with the field, and back under it with it.
-        self.sync_lock_screen();
-        self.owe_fast_until = Some(Instant::now() + Duration::from_secs(4));
+        let first = open && self.lock_fields == 0;
+        self.lock_fields = if open { self.lock_fields + 1 } else { self.lock_fields.saturating_sub(1) };
         if open {
+            // The wallpaper goes over the lock with the field, and stays until unlocked.
+            self.lock_field_seen = true;
+            self.sync_lock_screen();
+        }
+        self.owe_fast_until = Some(Instant::now() + Duration::from_secs(4));
+        if first {
             self.lock_woke = Some(Instant::now());
             self.locked = true;
             if self.saver.is_some() {
@@ -3778,12 +3789,19 @@ impl State {
         // displays come back on a moment after the lock screen wakes them.
         // Any program may open a layer by the panel's name, so the panel alone counts
         // only for its first 3 s, until owe confirms the lock.
-        let fresh = self.lock_panel
+        let fresh = self.lock_fields > 0
             && self
                 .lock_woke
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
         let owe_locked = b("locked");
         self.locked = owe_locked || fresh;
+        if !self.locked {
+            // Unlocked: the wallpaper goes back under the lock, and a field event that went
+            // missing can't leave the count stuck.
+            self.lock_fields = 0;
+            self.lock_field_seen = false;
+            self.sync_lock_screen();
+        }
         let waking = fresh && owe_locked;
         let b = |k: &str| b(k) && !(waking && k == "monitors_off");
         // With the wallpaper drawn above the lock screen, locking doesn't pause it (nor
@@ -4549,10 +4567,20 @@ mod tests {
         s.config.lock_screen = true;
         assert!(s.active());
         assert!(!s.lock_rule_wanted(), "no field panel: Omarchy's lock as it is");
+        // Two monitors: a field each.
+        s.lock_panel_changed(true);
         s.lock_panel_changed(true);
         assert!(s.lock_rule_wanted(), "the field is there: the wallpaper goes over the lock");
+        assert_eq!(s.lock_fields, 2);
+        // One monitor dropping off (asleep) or the displays blanking: still over the lock,
+        // so waking shows no flash of the stock background.
         s.lock_panel_changed(false);
-        assert!(!s.lock_rule_wanted(), "and back under it with the field");
+        s.lock_panel_changed(false);
+        s.lock_panel_changed(false);
+        assert_eq!(s.lock_fields, 0, "never below zero");
+        assert!(s.lock_rule_wanted(), "kept until unlocked");
+        s.lock_field_seen = false; // what owe seeing the unlock does
+        assert!(!s.lock_rule_wanted());
         s.config.lock_screen = false;
         s.lock_panel_changed(true);
         assert!(!s.lock_rule_wanted(), "lock_screen off: never");

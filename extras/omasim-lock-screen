@@ -27,6 +27,7 @@ CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/omasim/config.toml"
 HOOKS="$HOME/.config/omarchy/hooks"
 MARK=.omasim-lock          # in the clone: the stock files' sums it was patched from
 NAME=omasim-lock           # the hooks' file name
+ID=omasim.lock             # the patched lock's plugin id (and its folder's name)
 
 say() { echo "omasim-lock-screen: $*"; }
 fail() { say "$*" >&2; exit 1; }
@@ -97,14 +98,35 @@ build_clone() {
     return 2
   fi
   rm -rf "$try"
-  omarchy-plugin-clone omarchy.lock >/dev/null 2>&1 || fail "omarchy plugin clone omarchy.lock failed"
-  local dir
-  dir=$(clone_dir) || fail "the clone of Omarchy's lock wasn't found"
-  if ! (cd "$dir" && patch -p1 -s --no-backup-if-mismatch <"$PATCH" >/dev/null); then
-    stock_sums >"$dir/$MARK"   # so restore_stock knows it as ours
+  # A clone as `omarchy plugin clone omarchy.lock` makes one (the same manifest changes),
+  # under Omasim's own id rather than one named after the user, patched before it's put
+  # in place. Enabling it switches Omarchy's lock off and notes that disabling it should
+  # switch Omarchy's back on (cloneSourceRestores).
+  local dir="$PLUGINS/$ID" stage
+  [[ ! -e $dir ]] || fail "$dir is in the way"
+  mkdir -p "$PLUGINS"
+  stage=$(mktemp -d "$PLUGINS/.omasim-lock.XXXXXX") || return 1
+  cp -aL "$STOCK/." "$stage/"
+  if ! (cd "$stage" && patch -p1 -s --no-backup-if-mismatch <"$PATCH" >/dev/null); then
+    rm -rf "$stage"
     return 2
   fi
-  stock_sums >"$dir/$MARK"
+  jq --arg id "$ID" '
+      .id = $id | .name = "Omasim Lock Screen" |
+      .omarchy = ((if (.omarchy | type) == "object" then .omarchy else {} end) + { clonedFrom: "omarchy.lock" }) |
+      del(.omarchy.clonePaths)
+    ' "$stage/manifest.json" >"$stage/manifest.json.tmp" && mv "$stage/manifest.json.tmp" "$stage/manifest.json"
+  stock_sums >"$stage/$MARK"
+  mv "$stage" "$dir"
+  omarchy-shell shell rescanPlugins >/dev/null 2>&1
+  local i enabled=0
+  for ((i = 0; i < 40; i++)); do
+    if omarchy-plugin-list --json 2>/dev/null | jq -e --arg id "$ID" 'any(.[]; .id == $id)' >/dev/null; then
+      omarchy-plugin-enable "$ID" >/dev/null 2>&1 && { enabled=1; break; }
+    fi
+    sleep 0.1
+  done
+  ((enabled)) || return 3
   omarchy restart shell >/dev/null 2>&1
   lock_alive || return 3
 }
@@ -125,7 +147,14 @@ on)
     if ! ours "$dir"; then
       fail "$dir is your own clone of Omarchy's lock: Omasim leaves it alone (remove or disable it first)"
     fi
-    say "already installed ($dir)"
+    if [[ $(clone_id "$dir") != "$ID" ]]; then
+      # Made by an earlier install under the user's name: rebuilt as omasim.lock.
+      restore_stock
+      build_clone || { restore_stock; fail "couldn't rebuild it as $ID: Omarchy's own lock is back"; }
+      say "rebuilt as $ID"
+    else
+      say "already installed ($dir)"
+    fi
   else
     build_clone
     case $? in
@@ -150,7 +179,7 @@ check)
   # As it was set: a rebuild keeps it off if it was off.
   was=$(awk -F'=' '/^[[:space:]]*lock_screen[[:space:]]*=/ { gsub(/[[:space:]"]/, "", $2); print $2; exit }' "$CONFIG" 2>/dev/null)
   [[ $was == true ]] || was=false
-  if [[ $(stock_sums) != "$(cat "$dir/$MARK")" ]]; then
+  if [[ $(stock_sums) != "$(cat "$dir/$MARK")" || $(clone_id "$dir") != "$ID" ]]; then
     # Omarchy updated its lock: a fresh clone of the new one, patched, or the stock one.
     restore_stock
     build_clone
