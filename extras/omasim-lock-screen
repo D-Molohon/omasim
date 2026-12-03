@@ -36,13 +36,22 @@ notify() { command -v notify-send >/dev/null && notify-send -a Omasim "Omasim lo
 # Omarchy or an Omasim update) means a rebuild.
 stock_sums() { (cd "$STOCK" && sha256sum LockView.qml Service.qml); sha256sum <"$PATCH" | sed 's/-$/patch/'; }
 
-# The installed clone of Omarchy's lock, if any: its folder.
+# The installed clone of Omarchy's lock, if any: its folder. The enabled one first (the
+# shell's plugins in shell.json), then Omasim's own, so a disabled clone of someone
+# else's doesn't stand in the way; then any.
 clone_dir() {
-  local m
+  local m id enabled first="" mine=""
+  enabled=$(jq -r '(.plugins // [])[] | if type == "object" then .id else . end' "$HOME/.config/omarchy/shell.json" 2>/dev/null)
   for m in "$PLUGINS"/*/manifest.json; do
     [[ -f $m ]] || continue
-    [[ $(jq -r '.omarchy.clonedFrom // empty' "$m" 2>/dev/null) == omarchy.lock ]] && { dirname "$m"; return 0; }
+    [[ $(jq -r '.omarchy.clonedFrom // empty' "$m" 2>/dev/null) == omarchy.lock ]] || continue
+    id=$(jq -r .id "$m")
+    grep -qxF "$id" <<<"$enabled" && { dirname "$m"; return 0; }
+    [[ -n $first ]] || first=$(dirname "$m")
+    [[ -f $(dirname "$m")/$MARK && -z $mine ]] && mine=$(dirname "$m")
   done
+  [[ -n $mine ]] && { echo "$mine"; return 0; }
+  [[ -n $first ]] && { echo "$first"; return 0; }
   return 1
 }
 clone_id() { jq -r .id "$1/manifest.json"; }
@@ -192,9 +201,16 @@ check)
        fail "Omarchy's lock changed and the patch doesn't fit: Omarchy's own lock is back" ;;
     esac
   elif ! lock_alive 60; then
-    restore_stock
-    notify "Omasim's lock screen didn't load, so Omarchy's own lock is back."
-    fail "the patched lock isn't answering: Omarchy's own lock is back"
+    if omarchy-shell shell ping >/dev/null 2>&1; then
+      # The shell is up and the lock isn't answering: broken, and with Omarchy's lock
+      # switched off there'd be no lock screen at all.
+      restore_stock
+      notify "Omasim's lock screen didn't load, so Omarchy's own lock is back."
+      fail "the patched lock isn't answering: Omarchy's own lock is back"
+    fi
+    # The shell itself isn't up yet (a slow start): nothing is thrown away.
+    notify "The shell hadn't started a minute after boot, so Omasim couldn't check its lock screen. Run omasim lock-screen status once it's up."
+    fail "the shell isn't answering yet: the lock screen is left as it is"
   fi
   ;;
 status)

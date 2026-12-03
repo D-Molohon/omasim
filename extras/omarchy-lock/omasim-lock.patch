@@ -137,14 +137,14 @@
 +  property var liveBorder: null
 +  property real liveBorderAt: 0
 +  // Omasim says it draws the lock screen (the omasimDrawing IPC call below, every
-+  // 30 s): the lock surface shows its plain background rather than the picture. Lapses
-+  // 90 s after the last call, so a stopped Omasim gets the picture back.
++  // 5 s): the lock surface shows its plain background rather than the picture. Lapses
++  // 15 s after the last call (three missed calls), so a stopped Omasim gets the picture back.
 +  property bool omasimDrawing: false
 +  // Omasim: each screen's still for the lock (see LockView.stillSource), by screen name.
 +  property var omasimStills: ({})
 +  Timer {
 +    id: omasimDrawingTimer
-+    interval: 90000
++    interval: 15000
 +    onTriggered: root.omasimDrawing = false
 +  }
 +

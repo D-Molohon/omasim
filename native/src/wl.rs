@@ -447,15 +447,16 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
                         }
                     }
                     let mut reloaded = false;
-                    let mut lock_panel = None;
-                    let mut lock_up = false;
+                    // The lock's layers, each event in order: two screens' fields can
+                    // arrive in one read, and the lock's ready layer with the first field.
+                    let mut lock_events: Vec<Option<bool>> = vec![];
                     while let Some(end) = pending.find('\n') {
                         let line = &pending[..end];
                         // The lock screen plugin's field panel (see daemon.rs).
                         match line {
-                            "openlayer>>omasim-lock-field" => lock_panel = Some(true),
-                            "closelayer>>omasim-lock-field" => lock_panel = Some(false),
-                            "openlayer>>omasim-lock-ready" => lock_up = true,
+                            "openlayer>>omasim-lock-field" => lock_events.push(Some(true)),
+                            "closelayer>>omasim-lock-field" => lock_events.push(Some(false)),
+                            "openlayer>>omasim-lock-ready" => lock_events.push(None),
                             _ => {}
                         }
                         let event = line.split(">>").next().unwrap_or("");
@@ -478,11 +479,14 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
                         crate::windows::forget_rounding();
                         app.state.hyprland_reloaded();
                     }
-                    if lock_up {
-                        app.state.lock_surface_up();
+                    let fields_changed = lock_events.iter().any(|e| e.is_some());
+                    for e in lock_events {
+                        match e {
+                            Some(open) => app.state.lock_panel_changed(open),
+                            None => app.state.lock_surface_up(),
+                        }
                     }
-                    if let Some(open) = lock_panel {
-                        app.state.lock_panel_changed(open);
+                    if fields_changed {
                         app.windows_stale = true;
                         app.sync(&events_qh);
                         let _ = app.conn.flush();

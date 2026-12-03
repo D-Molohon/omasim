@@ -240,7 +240,7 @@ It fails safe:
 - Omasim lifts the wallpaper over the lock only once the patched lock says it's up (or
   its field's layer has been open 1.5 s), so a lock without it (Omarchy's own, or one
   broken some other way) always keeps its own password field visible. If Omasim stops,
-  the lock shows its own picture again within 90 s at most.
+  the lock shows its own picture again within 15 s.
 
 A clone of Omarchy's lock you made yourself is left alone: `on` refuses until it's
 removed or disabled.

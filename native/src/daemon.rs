@@ -4018,6 +4018,32 @@ fn options_json(o: &ExportOptions) -> Value {
     })
 }
 
+/// Writes a screen's lock still (RGBA8, see `State::lock_still_wanted`) to the session's
+/// runtime folder and hands it to the patched lock. Runs on its own thread.
+pub fn send_lock_still(screen: &str, seq: u64, px: &[u8], w: u32, h: u32) {
+    let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(|d| std::path::PathBuf::from(d).join("omasim")) else {
+        return;
+    };
+    let safe: String = screen.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let path = dir.join(format!("lock-{}.png", safe));
+    let tmp = dir.join(format!(".lock-{}.png.tmp", safe));
+    let written = std::fs::create_dir_all(&dir).is_ok()
+        && std::fs::File::create(&tmp).ok().is_some_and(|f| {
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            enc.write_header().and_then(|mut wr| wr.write_image_data(px)).is_ok()
+        })
+        && std::fs::rename(&tmp, &path).is_ok();
+    if written {
+        let url = format!("file://{}?v={}", path.display(), seq);
+        crate::colors::shell_call(&["lock", "omasimStill", screen, &url]);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4614,7 +4640,7 @@ mod tests {
             let c = o.consts.get("turn_clock").copied().unwrap_or(0.0);
             on * (t - c) + (1.0 - on) * c
         };
-        let mut set = |o: &mut ExportOptions, on: f64, t: f64| {
+        let set = |o: &mut ExportOptions, on: f64, t: f64| {
             let c = s.turn_clock(o, on, t);
             o.consts.insert("turning".into(), on);
             o.consts.insert("turn_clock".into(), c);
@@ -5347,30 +5373,4 @@ mod tests {
         assert!(s.command(&format!("screen HDMI-A-2 {}", f)).contains("no monitor called"));
     }
 
-}
-
-/// Writes a screen's lock still (RGBA8, see `State::lock_still_wanted`) to the session's
-/// runtime folder and hands it to the patched lock. Runs on its own thread.
-pub fn send_lock_still(screen: &str, seq: u64, px: &[u8], w: u32, h: u32) {
-    let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(|d| std::path::PathBuf::from(d).join("omasim")) else {
-        return;
-    };
-    let safe: String = screen.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    let path = dir.join(format!("lock-{}.png", safe));
-    let tmp = dir.join(format!(".lock-{}.png.tmp", safe));
-    let written = std::fs::create_dir_all(&dir).is_ok()
-        && std::fs::File::create(&tmp).ok().is_some_and(|f| {
-            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
-            enc.set_color(png::ColorType::Rgba);
-            enc.set_depth(png::BitDepth::Eight);
-            enc.set_compression(png::Compression::Fast);
-            enc.write_header().and_then(|mut wr| wr.write_image_data(px)).is_ok()
-        })
-        && std::fs::rename(&tmp, &path).is_ok();
-    if written {
-        let url = format!("file://{}?v={}", path.display(), seq);
-        crate::colors::shell_call(&["lock", "omasimStill", screen, &url]);
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-    }
 }
