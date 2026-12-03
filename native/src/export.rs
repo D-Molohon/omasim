@@ -472,6 +472,9 @@ pub const OLD_PHYSICS: [(&str, &str); 4] = [
 /// Any formation text: an Omasim formation file, a Three.js module export, or a Three.js
 /// HTML export.
 pub fn load(text: &str, consts: &HashMap<String, f64>) -> Result<Export, Unsupported> {
+    // A picture made before its Turn switch gets it, from the whole file: the note that
+    // marks a picture is in the comments the header takes.
+    let text = &*crate::image::upgrade(text);
     if let Some((h, at)) = native_header(text) {
         return load_native(&h, &text[at..], consts);
     }
@@ -487,7 +490,7 @@ fn load_native(
     code: &str,
     consts: &HashMap<String, f64>,
 ) -> Result<Export, Unsupported> {
-    let code = with_consts(&crate::image::upgrade(code), consts);
+    let code = with_consts(code, consts);
     let stmts = parse_code(&code)?;
     let params: HashMap<String, f64> = h.params.iter().cloned().collect();
     let names = HashMap::from([("COUNT".to_string(), h.count as f64)]);
@@ -1895,3 +1898,4 @@ export class ParticlesSwarm {
         assert!(from_module("<html>// USER CODE INJECTION START</html>").is_none());
     }
 }
+

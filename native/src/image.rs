@@ -296,6 +296,15 @@ mod tests {
         let old = new.replace("const turning = 1;        // 1 turns the picture; 0 keeps it face-on (the panel's Turn)\n", "")
             .replace("const turn = turning * ease(", "const turn = ease(");
         assert!(!old.contains("const turning") && !old.contains("turning * "));
+        // Through the loader, as the daemon reads a picture: the switch reaches the shader.
+        let shader = |code: &str, turning: f64| {
+            let consts = [("turning".to_string(), turning)].into_iter().collect();
+            crate::export::load(code, &consts).map(|e| e.compiled.wgsl).ok()
+        };
+        for code in [&new, &old] {
+            let (on, off) = (shader(code, 1.0), shader(code, 0.0));
+            assert!(on.is_some() && on != off, "Turn changes the picture's shader");
+        }
         let up = upgrade(&old);
         assert!(up.contains("const turning = 1;\nconst turn = turning * ease("));
         assert_eq!(upgrade(&up), up);
