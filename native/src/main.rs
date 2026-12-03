@@ -1063,6 +1063,60 @@ fn init(theme: Option<&str>) -> Result<String, String> {
     Ok(out)
 }
 
+/// The menu's Screensaver item (Super+Escape) launches Omarchy's screensaver directly:
+/// the user's menu extensions override it to try Omasim's first, as the idle clone does.
+/// An override of that item the user wrote is left alone.
+fn menu_screensaver(file: &std::path::Path) -> String {
+    const ENTRY: &str = "  // Omasim: its screensaver when the wallpaper is live, Omarchy's otherwise.\n  \"system.screensaver\": {\"icon\":\"\u{f1104}\",\"label\":\"Screensaver\",\"action\":\"omasim-screensaver || omarchy-launch-screensaver force\"},\n";
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    if text.contains("omasim-screensaver") {
+        return "Menu: Screensaver is already Omasim's while the theme is live".into();
+    }
+    if text.contains("\"system.screensaver\"") {
+        return format!("Menu: Screensaver left as set in {}", file.display());
+    }
+    let new = match text.trim_end().rfind('}') {
+        Some(i) => format!("{}{}{}", &text[..i], ENTRY, &text[i..]),
+        None if text.trim().is_empty() => format!("{{\n{}}}\n", ENTRY),
+        None => return format!("Menu: {} isn't a JSONC object; left alone", file.display()),
+    };
+    let written = file.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok())
+        && paths::replace(file, new.as_bytes()).is_ok();
+    if written {
+        "Menu: Screensaver starts Omasim's while the theme is live, Omarchy's otherwise".into()
+    } else {
+        format!("Menu: couldn't write {}", file.display())
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    #[test]
+    fn menu_screensaver_goes_into_the_extensions_once() {
+        let dir = std::env::temp_dir().join(format!("omasim-menu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = dir.join("omarchy-menu.jsonc");
+        // Missing file: created.
+        assert!(super::menu_screensaver(&f).contains("starts Omasim's"));
+        let t = std::fs::read_to_string(&f).unwrap();
+        assert!(t.starts_with("{\n") && t.trim_end().ends_with('}') && t.contains("omasim-screensaver"));
+        // Again: unchanged.
+        assert!(super::menu_screensaver(&f).contains("already"));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), t);
+        // Existing file with comments: inserted before the closing brace.
+        std::fs::write(&f, "{\n  // mine\n  \"about\": {\"label\":\"A\"},\n}\n").unwrap();
+        super::menu_screensaver(&f);
+        let t = std::fs::read_to_string(&f).unwrap();
+        assert!(t.contains("// mine") && t.find("about").unwrap() < t.find("omasim-screensaver").unwrap());
+        assert!(t.trim_end().ends_with('}'));
+        // The user's own override of the item: left alone.
+        std::fs::write(&f, "{\n  \"system.screensaver\": {\"action\":\"x\"},\n}\n").unwrap();
+        assert!(super::menu_screensaver(&f).contains("left as set"));
+        assert!(!std::fs::read_to_string(&f).unwrap().contains("omasim"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The rest of a first run, so that installing a theme and running `omasim init` is all
 /// it takes: the bar widget linked into Omarchy's plugins and placed in the bar (unless
 /// it's already enabled, so a widget the user moved stays put), Omasim as the
@@ -1206,6 +1260,7 @@ fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
                 service.unwrap().display()
             )),
         }
+        notes.push(menu_screensaver(&home.join(".config/omarchy/extensions/omarchy-menu.jsonc")));
     }
 
     // Glassy windows: terminals with a see-through (65%) background, so the wallpaper shows
@@ -1514,6 +1569,8 @@ fn main() {
         ["restore-colors"] => {
             // Blur too, if Omasim had turned it off.
             blur::restore();
+            // The lock's own picture, whatever the theme.
+            colors::shell_call(&["lock", "omasimDrawing", "0"]);
             let home = std::env::var("HOME").unwrap_or_default();
             match colors::Theme::load(
                 &std::path::PathBuf::from(home).join(".local/state/omarchy/current/theme"),

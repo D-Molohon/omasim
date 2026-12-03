@@ -221,8 +221,14 @@ password field over it, on every monitor. It clones Omarchy's own lock
 keyboard and checks the password, and the patch adds a mirror of its field on a layer
 of its own, which Omasim lifts above the lock along with the wallpaper. Before the
 displays blank the lock waits a minute instead of 5 s, so the wallpaper is there to see,
-and the field shows on a key press or mouse move. `omasim lock-screen off` puts
-Omarchy's own lock back; `status` says what's installed.
+and the field shows on a key press or mouse move, in its own screen's live colours.
+`omasim lock-screen off` puts Omarchy's own lock back; `status` says what's installed.
+
+Locking shows no flash: as the lock is asked for, each screen saves a still of its
+current frame (in `$XDG_RUNTIME_DIR/omasim`), the lock's first frame shows it, and the
+live wallpaper goes over the lock as soon as the lock is up. (Lifted any earlier,
+Hyprland leaves it out of the frames before the lock's first, and the plain background
+showed for a moment.)
 
 It fails safe:
 
@@ -231,9 +237,10 @@ It fails safe:
 - After every Omarchy update and at boot (Omarchy's `post-update` and `post-boot` hooks),
   `omasim lock-screen check` rebuilds the copy from Omarchy's updated lock, or falls back
   to Omarchy's own and tells you.
-- Omasim lifts the wallpaper over the lock only once the field's layer has opened, so a
-  lock without it (Omarchy's own, or one broken some other way) always keeps its own
-  password field visible.
+- Omasim lifts the wallpaper over the lock only once the patched lock says it's up (or
+  its field's layer has been open 1.5 s), so a lock without it (Omarchy's own, or one
+  broken some other way) always keeps its own password field visible. If Omasim stops,
+  the lock shows its own picture again within 90 s at most.
 
 A clone of Omarchy's lock you made yourself is left alone: `on` refuses until it's
 removed or disabled.
@@ -400,7 +407,10 @@ The package needs only Vulkan, `owe` (part of Omarchy), `jq` and `wl-clipboard`.
 `omasim init` also makes it the screensaver while a live theme is on: it copies Omarchy's
 idle plugin (`omarchy plugin clone omarchy.idle`, Omarchy's way of customising a built-in
 plugin) and changes its screensaver command to
-`omasim-screensaver || omarchy-launch-screensaver`, so other themes keep Omarchy's.
+`omasim-screensaver || omarchy-launch-screensaver`, so other themes keep Omarchy's. The
+menu's Screensaver item (Super+Escape) gets the same command, through an override in
+`~/.config/omarchy/extensions/omarchy-menu.jsonc`; an override of that item you wrote
+yourself is left alone.
 
 It also makes windows glassy (`omarchy hyprland window transparency glassy`), so terminals
 get a see-through background and the wallpaper shows behind them. With Omarchy's default
