@@ -166,6 +166,11 @@ pub struct Config {
     pub brightness_floor: f64,
     pub defaults: ExportOptions,
     pub exports: BTreeMap<String, ExportOptions>,
+    /// Each monitor's own settings, while screens are independent (config.toml's
+    /// `[screen.MONITOR]` and `[screen.MONITOR.FORMATION]` tables): keyed "MONITOR" for its
+    /// drawing settings (SCREEN_KEYS), "MONITOR.FORMATION" for a formation's view settings
+    /// there, over the formation's own. Ignored while mirrored (shared).
+    pub screen_layers: BTreeMap<String, BTreeMap<String, f64>>,
     /// Formations left out of the rotation (`enabled = false` in their table).
     pub disabled: std::collections::BTreeSet<String>,
     /// Rotation order (`order = N` in a formation's table); formations without one keep
@@ -300,6 +305,7 @@ impl Default for Config {
             brightness_floor: 0.3,
             defaults: ExportOptions::default(),
             exports: BTreeMap::new(),
+            screen_layers: BTreeMap::new(),
             disabled: Default::default(),
             order: BTreeMap::new(),
             follow_colors: true,
@@ -345,6 +351,42 @@ fn section_name(line: &str) -> Option<&str> {
     }
 }
 
+/// The settings each monitor can have of its own, beside a formation's view settings.
+pub const SCREEN_KEYS: [&str; 3] = ["particle_shape", "window_opacity", "fps"];
+
+/// The layer a config.toml table is: "screen.DP-3" is monitor DP-3's drawing settings
+/// ("DP-3"), "screen.DP-3.1-ocean-grid" Ocean Grid's settings on it ("DP-3.1-ocean-grid").
+fn screen_layer(section: &str) -> Option<String> {
+    let rest = section.strip_prefix("screen.")?;
+    let ok = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c));
+    match rest.split_once('.') {
+        None if ok(rest) => Some(rest.to_string()),
+        Some((m, f)) if ok(m) && ok(f) => Some(rest.to_string()),
+        _ => None,
+    }
+}
+
+/// A monitor table's value, clamped as the setting is: a drawing setting in a monitor's
+/// own table (`drawing`), a formation's view setting in a monitor-and-formation table.
+pub fn screen_value(key: &str, value: &str, drawing: bool) -> Option<f64> {
+    let value = value.trim_matches('"');
+    if drawing {
+        return match key {
+            "particle_shape" => match value {
+                "circle" => Some(0.0),
+                "square" => Some(1.0),
+                _ => None,
+            },
+            "window_opacity" => number(value).map(|v| v.clamp(0.0, 1.0)),
+            "fps" => number(value).map(|v| v.clamp(1.0, 240.0).trunc()),
+            _ => None,
+        };
+    }
+    let v = number(value)?;
+    let mut o = ExportOptions::default();
+    o.set(key, v).then_some(v)
+}
+
 fn valid_key(k: &str) -> bool {
     let mut parts = k.split('.');
     let ok = |p: &str| {
@@ -361,12 +403,16 @@ fn valid_key(k: &str) -> bool {
 
 impl Config {
     pub fn for_export(&self, name: &str) -> ExportOptions {
-        let mut o = self
+        let o = self
             .exports
             .get(name)
             .cloned()
             .unwrap_or_else(|| self.defaults.clone());
-        // Past the usual reach only in experimental mode (kept as set, for when it's on).
+        self.within_reach(o)
+    }
+
+    /// Past the usual reach only in experimental mode (kept as set, for when it's on).
+    fn within_reach(&self, mut o: ExportOptions) -> ExportOptions {
         if !self.experimental {
             for v in o.shift.iter_mut().chain(o.eye.iter_mut()) {
                 *v = v.clamp(-MOVE_USUAL, MOVE_USUAL);
@@ -395,14 +441,68 @@ impl Config {
     /// formation tables; anything from the first [section] on is ignored.
     pub fn with_global(self, text: &str, warnings: &mut Vec<String>) -> Config {
         let mut top = vec![];
-        for l in text.lines() {
-            if section_name(strip_comment(l).trim()).is_some() {
-                warnings.push("config.toml: formation tables belong in a theme's omasim.toml; ignored from here on".into());
-                break;
+        let mut layers: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
+        // The table being read: Some(layer) in a monitor's, None in one that isn't.
+        let mut table: Option<Option<String>> = None;
+        for (n, l) in text.lines().enumerate() {
+            let line = strip_comment(l).trim();
+            if let Some(s) = section_name(line) {
+                let layer = screen_layer(s);
+                if layer.is_none() {
+                    warnings.push(format!("config.toml line {}: [{}]: formation tables belong in a theme's omasim.toml; ignored", n + 1, s));
+                }
+                table = Some(layer);
+                continue;
             }
-            top.push(l);
+            match &table {
+                None => top.push(l),
+                Some(None) => {}
+                Some(Some(layer)) => {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let parsed = line.split_once('=').and_then(|(k, v)| {
+                        let k = canonical(k.trim());
+                        screen_value(k, v.trim(), !layer.contains('.')).map(|v| (k.to_string(), v))
+                    });
+                    match parsed {
+                        Some((k, v)) => {
+                            layers.entry(layer.clone()).or_default().insert(k, v);
+                        }
+                        None => warnings.push(format!("config.toml line {}: not understood", n + 1)),
+                    }
+                }
+            }
         }
-        Config::parse_onto(self, &top.join("\n"), warnings)
+        let mut c = Config::parse_onto(self, &top.join("\n"), warnings);
+        c.screen_layers = layers;
+        c
+    }
+
+    /// A formation's settings on a monitor: its own, with the monitor's (while screens are
+    /// independent) over them.
+    pub fn for_screen(&self, screen: &str, name: &str) -> ExportOptions {
+        let mut o = self
+            .exports
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| self.defaults.clone());
+        if !self.mirror
+            && let Some(layer) = self.screen_layers.get(&format!("{}.{}", screen, name))
+        {
+            for (k, v) in layer {
+                o.set(k, *v);
+            }
+        }
+        self.within_reach(o)
+    }
+
+    /// One of a monitor's own drawing settings (SCREEN_KEYS), while screens are independent.
+    pub fn screen_setting(&self, screen: &str, key: &str) -> Option<f64> {
+        if self.mirror {
+            return None;
+        }
+        self.screen_layers.get(screen)?.get(key).copied()
     }
 
     fn parse_onto(mut c: Config, text: &str, warnings: &mut Vec<String>) -> Config {

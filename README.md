@@ -186,9 +186,31 @@ formations view, or `omasim screens independent`), each monitor runs its own sim
 and can be given a formation of its own: pick the screen in the formations view, then
 click a formation, or `omasim screen HDMI-A-1 hypernova`. A screen without one follows the
 rotation; **Back to the rotation** (or `omasim screen HDMI-A-1 follow`) puts it back.
-Window colours follow the rotation's formation. Monitors can be plugged in and out at any
-time; in mirror mode the simulation moves to whichever monitor is now the largest,
-without restarting.
+Each monitor's windows take the colours of the formation on it. Monitors can be plugged
+in and out at any time; in mirror mode the simulation moves to whichever monitor is now
+the largest, without restarting.
+
+Independent monitors also keep settings of their own. The widget opens on the monitor it
+was clicked on, and its sliders change that monitor only: the formation's view (density,
+jitter, speed, orbit, zoom, tilt, roll, move, camera, brightness, soften highlights, a
+picture's Turn), the particle shape, window opacity and frame rate. The same formation on
+two monitors can look different on each. **Save** keeps them in `config.toml`, in a table
+per monitor and per formation on it:
+
+```toml
+[screen.DP-3]                # this monitor's drawing settings
+particle_shape = "square"
+fps = 165
+
+[screen.DP-3.1-ocean-grid]   # Ocean Grid's view on this monitor, over its own
+zoom = 40
+```
+
+`omasim set KEY VALUE --screen DP-3` and `omasim reset --screen DP-3` do the same from a
+script. Mirrored (one shared simulation), every monitor uses the shared settings and
+these tables wait unused; **Defaults**, saved, clears them. Settings about the machine
+rather than a monitor (performance mode and its sliders, low battery, dimming with the
+backlight, window colours, the GPU) are shared either way.
 
 ## Choosing a GPU
 
@@ -629,7 +651,7 @@ or the name the panel shows (`"Ocean Grid"`).
 | `omasim restore-colors` | put the theme's own border and accent colours back (the service runs it as it stops) |
 | `omasim status` | JSON: theme, formations, current one, paused and why, next switch |
 | `omasim reload` | re-read `live/` and `omasim.toml` |
-| `omasim set KEY VALUE` | adjust the running formation now: `density`, `jitter`, `brightness`, `soften_highlights`, `zoom`, `tilt`, `roll`, `move_x`, `move_y`, `camera_x`, `camera_y`, `camera_z`, `distance`, `height`, `orbit`, `speed`, `const.NAME`, and globally `fps`, `interval`, `dim_with_brightness`, `match_window_colors`, `live_colors`, `pause_blur`, `window_opacity`, `brightness_floor` |
+| `omasim set KEY VALUE [--screen MONITOR]` | adjust the running formation now: `density`, `jitter`, `brightness`, `soften_highlights`, `zoom`, `tilt`, `roll`, `move_x`, `move_y`, `camera_x`, `camera_y`, `camera_z`, `distance`, `height`, `orbit`, `speed`, `const.NAME`, and globally `fps`, `interval`, `dim_with_brightness`, `match_window_colors`, `live_colors`, `pause_blur`, `window_opacity`, `brightness_floor` |
 | `omasim save` | write the adjustments: formation ones to the theme's `live/omasim.toml`, global ones to `~/.config/omasim/config.toml` |
 | `omasim reset` / `omasim reset all` | drop the current formation's unsaved adjustments / every formation's |
 | `omasim defaults` | every formation, the panel's settings (frame rate, window opacity, particle shape, brightness and colour following, performance settings) and the interval at Omasim's defaults (and each formation's own suggestions), until `omasim save`; the lock screen, blur, live colours and brightness floor stay as they are |

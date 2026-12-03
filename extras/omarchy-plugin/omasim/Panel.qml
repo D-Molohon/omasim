@@ -22,11 +22,14 @@ Panel {
   property var status: ({})
   property bool available: false
   property real wheelAccumulator: 0
-  // The settings the sliders show and change: those of the formation a screen shows when
-  // the panel is set to a screen with its own, otherwise the rotation's.
+  // The monitor the panel is set to (independent screens), with what it shows and its
+  // settings, from the status's screens.
   readonly property var targetScreen: root.screenTarget !== "" ? root.screenShows(root.screenTarget) : null
-  readonly property string editing: root.targetScreen && root.targetScreen.own ? root.targetScreen.formation : ""
-  readonly property var opts: root.editing !== "" && root.targetScreen.options ? root.targetScreen.options : (status.options || ({}))
+  // Independent screens: each monitor has its own settings, and the sliders show and
+  // change the targeted one's. Shared (mirrored): one set, for every monitor.
+  readonly property bool perScreen: root.independent && !!root.targetScreen
+  readonly property var screenOpts: root.perScreen ? root.targetScreen : root.status
+  readonly property var opts: root.perScreen && root.targetScreen.options ? root.targetScreen.options : (status.options || ({}))
   readonly property bool live: available && !!status.active
   readonly property bool performance: available && !!status.performance
   // A desktop reports no battery (null): its low-battery controls stay hidden.
@@ -53,8 +56,13 @@ Panel {
   function flush() {
     var p = root.pending
     root.pending = ({})
-    // Named, so a screen's own formation gets them (global settings ignore the name).
-    for (var key in p) root.run(root.editing !== "" ? ["set", key, String(p[key]), root.editing] : ["set", key, String(p[key])])
+    for (var key in p) root.setting(key, String(p[key]))
+  }
+
+  // One setting: the targeted monitor's own while screens are independent (machine-wide
+  // ones are everyone's either way), else the shared one.
+  function setting(key, value) {
+    root.run(root.perScreen ? ["set", key, value, "--screen", root.screenTarget] : ["set", key, value])
   }
 
   // The formation whose delete button has been clicked once (a second click deletes).
@@ -191,7 +199,7 @@ Panel {
     root.showError(on ? strings.t("Experimental mode on: zoom and camera moves reach 255 each way, jitter 10")
                       : strings.t("Experimental mode off: zoom and camera moves reach 100 each way, jitter 1"))
   }
-  readonly property var picture: (root.editing !== "" ? root.targetScreen.picture : status.picture) || null
+  readonly property var picture: (root.perScreen ? root.targetScreen.picture : status.picture) || null
   Timer { id: disarmTimer; interval: 3000; onTriggered: root.armedDelete = "" }
 
   // Commands run one at a time, so each one's answer can be read: the daemon replies
@@ -299,7 +307,7 @@ Panel {
 
   function run(args) {
     // A newer value for the same setting (of the same formation) replaces one still waiting.
-    var q = root.runQueue.filter(function(a) { return !(args[0] === "set" && a[0] === "set" && a[1] === args[1] && a[3] === args[3]) })
+    var q = root.runQueue.filter(function(a) { return !(args[0] === "set" && a[0] === "set" && a[1] === args[1] && a.slice(3).join(" ") === args.slice(3).join(" ")) })
     root.runQueue = q.concat([args])
     if (!runProc.running) runNext()
   }
@@ -1624,7 +1632,7 @@ Panel {
             accent: root.accent
             label: strings.t("Window opacity")
             minimum: 0; maximum: 1; step: 0.05
-            value: root.status.window_opacity !== undefined ? root.status.window_opacity : 0.5
+            value: root.screenOpts.window_opacity !== undefined ? root.screenOpts.window_opacity : 0.5
             format: function(v) { return v <= 0.001 ? strings.t("GLASS") : v >= 0.999 ? strings.t("SOLID") : "+" + Math.round(v * 100) + "%" }
             parse: function(t) { if (/glass|off/i.test(t)) return 0; if (/solid/i.test(t)) return 1; var n = root.number(t); return /%/.test(t) || n > 1 ? n / 100 : n }
             onMoved: function(v) { root.send("window_opacity", v.toFixed(2)) }
@@ -1646,11 +1654,11 @@ Panel {
             }
             RowSwitch {
               id: shapeSwitch
-              checked: root.status.particle_shape === "square"
+              checked: root.screenOpts.particle_shape === "square"
               foreground: root.fg
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              onToggled: root.run(["set", "particle_shape", checked ? "circle" : "square"])
+              onToggled: root.setting("particle_shape", checked ? "circle" : "square")
             }
           }
 
@@ -1832,7 +1840,7 @@ Panel {
             accent: root.accent
             label: strings.t("Frame rate")
             minimum: 0; maximum: rates.length - 1; step: 1
-            value: nearest(root.status.fps || 30)
+            value: nearest(root.screenOpts.fps || 30)
             format: function(v) { return strings.t("%1 FPS").arg(rates[Math.round(v)]) }
             // A typed rate snaps to the nearest even one (25 becomes 20 or 30).
             parse: function(t) { var n = root.number(t); return isNaN(n) ? NaN : nearest(n) }

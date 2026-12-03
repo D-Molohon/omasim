@@ -273,6 +273,9 @@ pub struct State {
     /// Hyprland's blur, off while the wallpaper moves.
     blur: crate::blur::Blur,
     live_export: BTreeMap<String, BTreeMap<String, f64>>,
+    /// Unsaved settings of each monitor's own, by layer ("DP-3", "DP-3.1-ocean-grid"; see
+    /// Config::screen_layers), until saved to config.toml.
+    live_screen: BTreeMap<String, BTreeMap<String, f64>>,
     rotation_start: Instant,
     /// The rotation is held: seconds of the countdown left for when it resumes.
     held: Option<f64>,
@@ -469,6 +472,7 @@ impl State {
             reloading: false,
             blur: Default::default(),
             live_export: BTreeMap::new(),
+            live_screen: BTreeMap::new(),
             rotation_start: Instant::now(),
             held: None,
             config_path: if cfg!(test) {
@@ -755,27 +759,27 @@ impl State {
     /// Compiles the formations given to particular screens (the Wayland side calls this
     /// before drawing); the rotation's own is already loaded.
     pub fn prepare_views(&mut self) {
-        let want: Vec<String> = self
+        let want: Vec<(String, String, String)> = self
             .outputs
             .clone()
             .iter()
-            .filter_map(|o| self.pinned_file(o))
+            .filter_map(|o| self.view_key(o).map(|(k, f)| (k, f, o.clone())))
             .collect();
-        self.pinned.retain(|f, _| want.contains(f));
-        for file in want {
-            if self.pinned.contains_key(&file) {
+        self.pinned.retain(|k, _| want.iter().any(|(w, _, _)| w == k));
+        for (key, file, screen) in want {
+            if self.pinned.contains_key(&key) {
                 continue;
             }
             let stem = export::stem(&file).to_string();
             let consts: HashMap<String, f64> =
-                self.config.for_export(&stem).consts.into_iter().collect();
+                self.config.for_screen(&screen, &stem).consts.into_iter().collect();
             let loaded =
                 export::load_file_reusing(&self.live_dir().join(&file), &consts, &self.reuse)
                     .map_err(|e| e.0);
             match loaded.map(|e| self.thinned(e)) {
                 Ok(e) => {
                     self.next_gen += 1;
-                    self.pinned.insert(file, (self.next_gen, e));
+                    self.pinned.insert(key, (self.next_gen, e));
                 }
                 Err(e) => eprintln!("omasim: {}: {}", file, e),
             }
@@ -785,16 +789,119 @@ impl State {
     /// What a screen shows: its formation, that formation's settings, and a generation
     /// that changes whenever the formation does (a new one flies the particles over).
     pub fn view(&self, screen: &str) -> Option<(u64, &Export, ExportOptions)> {
-        if let Some(file) = self.pinned_file(screen)
-            && let Some((g, e)) = self.pinned.get(&file)
+        let opts = self.config.for_screen(screen, &self.shown_on(screen));
+        if let Some((key, _)) = self.view_key(screen)
+            && let Some((g, e)) = self.pinned.get(&key)
         {
-            return Some((*g, e, self.config.for_export(export::stem(&file))));
+            return Some((*g, e, opts));
         }
-        Some((
-            self.export_gen,
-            self.loaded.as_ref()?,
-            self.current_options(),
-        ))
+        Some((self.export_gen, self.loaded.as_ref()?, opts))
+    }
+
+    /// The settings a monitor has of its own (while screens are independent): its drawing
+    /// settings, and its view settings for the formation it shows.
+    fn custom_keys(&self, screen: &str, shown: &str) -> Vec<String> {
+        if self.config.mirror {
+            return vec![];
+        }
+        [screen.to_string(), format!("{}.{}", screen, shown)]
+            .iter()
+            .filter_map(|l| self.config.screen_layers.get(l))
+            .flat_map(|m| m.keys().cloned())
+            .collect()
+    }
+
+    /// Sets a setting for one monitor, while screens are independent: one of its drawing
+    /// settings (SCREEN_KEYS), or a view setting of the formation it shows, there only. A
+    /// machine-wide setting (performance mode, battery, colours) is set for every monitor.
+    fn set_screen_option(&mut self, screen: &str, key: &str, value: &str) -> Result<(), String> {
+        let key = config::canonical(key);
+        if !self.active() {
+            return Err("the current theme isn't live".into());
+        }
+        if !self.outputs.iter().any(|o| o == screen) {
+            return Err(format!("no monitor called {} (see omasim status)", screen));
+        }
+        let drawing = config::SCREEN_KEYS.contains(&key);
+        if !drawing && !ExportOptions::default().set(key, 0.0) {
+            return self.set_option(key, value);
+        }
+        let v = config::screen_value(key, value, drawing)
+            .ok_or_else(|| format!("{} can't be {}", key, value))?;
+        let shown = self.shown_on(screen);
+        let layer = if drawing { screen.to_string() } else { format!("{}.{}", screen, shown) };
+        // Constants of its own are compiled into a copy for this monitor (prepare_views,
+        // before the next frame); the one it drew before is dropped there once unused.
+        self.live_screen.entry(layer).or_default().insert(key.to_string(), v);
+        self.apply_overrides();
+        Ok(())
+    }
+
+    /// Drops one monitor's unsaved settings of its own (its saved ones stay).
+    fn reset_screen(&mut self, screen: &str) {
+        let prefix = format!("{}.", screen);
+        self.live_screen.retain(|l, _| l != screen && !l.starts_with(&prefix));
+        self.apply_overrides();
+    }
+
+    /// The formation a screen shows (its stem): its own, or the rotation's.
+    pub fn shown_on(&self, screen: &str) -> String {
+        self.pinned_file(screen)
+            .map(|f| export::stem(&f).to_string())
+            .unwrap_or_else(|| self.current_name())
+    }
+
+    /// A screen's own compiled copy of a formation, when it needs one: its own formation,
+    /// or the rotation's with constants of its own (they're compiled into the shader).
+    /// Screens with the same file and constants share one. None: the rotation's own.
+    fn view_key(&self, screen: &str) -> Option<(String, String)> {
+        let file = match self.pinned_file(screen) {
+            Some(f) => f,
+            None if !self.config.mirror && self.active() => {
+                let file = self.exports.get(self.index)?.clone();
+                let stem = export::stem(&file);
+                if self.config.for_screen(screen, stem).consts == self.config.for_export(stem).consts {
+                    return None;
+                }
+                file
+            }
+            None => return None,
+        };
+        let consts = self.config.for_screen(screen, export::stem(&file)).consts;
+        let sig: Vec<String> = consts.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
+        Some((format!("{}#{}", file, sig.join(",")), file))
+    }
+
+    /// A monitor's particle shape: its own while screens are independent, else the global.
+    pub fn square_for(&self, screen: &str) -> bool {
+        self.config
+            .screen_setting(screen, "particle_shape")
+            .map(|v| v != 0.0)
+            .unwrap_or(self.config.square)
+    }
+
+    /// How much of the wallpaper is hidden behind windows on a monitor: its own while screens
+    /// are independent. Locked, no windows show: shading where they are would draw their
+    /// layout over the lock screen.
+    pub fn window_shade_for(&self, screen: &str) -> f64 {
+        if self.saver.is_some() || self.locked {
+            return 0.0;
+        }
+        self.config
+            .screen_setting(screen, "window_opacity")
+            .unwrap_or(self.config.window_shade)
+            .clamp(0.0, 1.0)
+    }
+
+    /// A monitor's frame-rate cap: its own while screens are independent, within
+    /// performance mode's.
+    pub fn fps_for(&self, screen: &str) -> f64 {
+        let fps = self.config.screen_setting(screen, "fps").unwrap_or(self.config.fps);
+        if self.lightened() {
+            fps.min(self.config.performance_fps)
+        } else {
+            fps
+        }
     }
 
     /// Gives a screen its own formation, or (None) puts it back on the rotation. Kept in
@@ -843,14 +950,24 @@ impl State {
                     .map(|p| json!({ "border": p.border.iter().map(|c| hex(*c)).collect::<Vec<_>>(), "accent": hex(p.accent) }));
                 // Its formation's settings, for the panel's sliders when it's set to this
                 // screen.
-                let options = options_json(&self.config.for_export(&shown));
+                let options = options_json(&self.config.for_screen(o, &shown));
                 // A picture's frames' resolution, as the status's `picture` gives it.
-                let full = match &own {
-                    Some(f) => self.pinned.get(f).and_then(|(_, e)| e.full),
+                let full = match self.view_key(o) {
+                    Some((k, _)) => self.pinned.get(&k).and_then(|(_, e)| e.full),
                     None => self.loaded.as_ref().and_then(|e| e.full),
                 };
                 let picture = full.map(|f| json!({ "full": f }));
-                json!({ "name": o, "formation": shown, "own": own.is_some(), "palette": palette, "options": options, "picture": picture })
+                json!({
+                    "name": o, "formation": shown, "own": own.is_some(), "palette": palette,
+                    "options": options, "picture": picture,
+                    // Its drawing settings, and which of them (and of its formation's) are
+                    // its own rather than shared.
+                    "particle_shape": if self.square_for(o) { "square" } else { "circle" },
+                    "window_opacity": self.window_shade_for(o),
+                    // As set (performance mode's cap is the status's effective_fps).
+                    "fps": self.config.screen_setting(o, "fps").unwrap_or(self.config.fps),
+                    "custom": self.custom_keys(o, &shown),
+                })
             })
             .collect()
     }
@@ -1053,18 +1170,6 @@ impl State {
     /// so a thinned formation still reads.
     pub fn sparseness(&self) -> f64 {
         (config::PARTICLES / self.particle_share()).max(1.0)
-    }
-
-    /// How much of the wallpaper is hidden behind windows (none under the screensaver,
-    /// which covers them).
-    pub fn window_shade(&self) -> f64 {
-        // Locked, no windows show: shading where they are would draw their layout over
-        // the lock screen.
-        if self.saver.is_some() || self.locked {
-            0.0
-        } else {
-            self.config.window_shade.clamp(0.0, 1.0)
-        }
     }
 
     /// The wallpaper is moving (the screensaver included): Hyprland's blur goes off.
@@ -1623,6 +1728,12 @@ impl State {
                 o.set(k, *v);
             }
             self.config.exports.insert(name.clone(), o);
+        }
+        for (layer, opts) in &self.live_screen {
+            let l = self.config.screen_layers.entry(layer.clone()).or_default();
+            for (k, v) in opts {
+                l.insert(k.clone(), *v);
+            }
         }
     }
 
@@ -2791,6 +2902,7 @@ impl State {
         c.interval = d.interval;
         c.window_shade = d.window_shade;
         c.square = d.square;
+        c.screen_layers.clear();
         c.follow_brightness = d.follow_brightness;
         c.follow_colors = d.follow_colors;
         c.performance_motion = d.performance_motion;
@@ -2853,6 +2965,7 @@ impl State {
         let before = self.current_options();
         self.live_global.clear();
         self.live_export.clear();
+        self.live_screen.clear();
         self.defaulted = defaults;
         self.apply_overrides();
         if self.current_options().consts != before.consts {
@@ -2991,13 +3104,38 @@ impl State {
                 for &(k, v) in &globals {
                     t = Config::update_text(&t, "", k, &config::toml_value(k, v));
                 }
+                // Every monitor shares the defaults too.
+                let tables: Vec<String> = t
+                    .lines()
+                    .filter_map(|l| {
+                        let l = l.trim();
+                        let name = l.strip_prefix('[')?.strip_suffix(']')?.trim().trim_matches('"');
+                        name.starts_with("screen.").then(|| name.to_string())
+                    })
+                    .collect();
+                for name in tables {
+                    t = Config::remove_section(&t, &name);
+                }
                 t
             })?;
             self.defaulted = false;
         }
-        if self.live_global.is_empty() && self.live_export.is_empty() {
+        if self.live_global.is_empty() && self.live_export.is_empty() && self.live_screen.is_empty() {
             self.apply_overrides();
             return Ok(());
+        }
+        // Each monitor's own settings to config.toml's [screen.MONITOR(.FORMATION)] tables.
+        if !self.live_screen.is_empty() {
+            let layers = self.live_screen.clone();
+            self.write_global(|mut text| {
+                for (layer, opts) in &layers {
+                    for (k, v) in opts {
+                        text = Config::update_text(&text, &format!("screen.{}", layer), k, &config::toml_value(k, *v));
+                    }
+                }
+                text
+            })?;
+            self.live_screen.clear();
         }
         let (global, per) = (self.live_global.clone(), self.live_export.clone());
         // Formation settings to the theme, global ones to config.toml.
@@ -3125,7 +3263,7 @@ impl State {
             "backlight": self.backlight.unwrap_or(-1.0),
             "gain": self.gain(),
             "brightness_floor": self.config.brightness_floor,
-            "unsaved": self.defaulted || !self.live_global.is_empty() || !self.live_export.is_empty(),
+            "unsaved": self.defaulted || !self.live_global.is_empty() || !self.live_export.is_empty() || !self.live_screen.is_empty(),
             "cadence": { "refresh": refresh, "every": every, "effectiveFps": refresh / every as f64 },
             "renderer": "native",
             "gpu": self.config.gpu,
@@ -3288,6 +3426,14 @@ impl State {
             }
             ["reset", "all"] => {
                 self.reset_all(false);
+                self.status().to_string()
+            }
+            ["set-screen", screen, k, v] => {
+                let r = self.set_screen_option(screen, k, v);
+                result(r, self)
+            }
+            ["reset-screen", screen] => {
+                self.reset_screen(screen);
                 self.status().to_string()
             }
             ["reset", name] => match self.formation_named(name) {
@@ -4167,6 +4313,104 @@ mod tests {
         assert_eq!(st["screensaver"], true, "{}", st);
         s.dismiss_screensaver();
         assert!(matches!(s.saver, Some(Saver::Out { .. })));
+    }
+
+    /// Every setting a monitor can have of its own, set on one of two monitors showing the
+    /// same formation: it changes there and nowhere else, unless screens are shared.
+    #[test]
+    fn each_monitor_keeps_its_own_settings_unless_shared() {
+        let Some((tmp, mut s)) = theme_state() else {
+            return;
+        };
+        let cmd = |s: &mut State, c: &str| -> Value { serde_json::from_str(&s.command(c)).unwrap() };
+        s.outputs = vec!["DP-2".into(), "DP-3".into()];
+        s.command("screens independent");
+        assert_eq!(s.shown_on("DP-2"), s.shown_on("DP-3"), "the same formation on both");
+        let stem = s.shown_on("DP-3");
+        let get = |s: &State, m: &str, k: &str| -> Option<f64> {
+            match k {
+                "particle_shape" => Some(if s.square_for(m) { 1.0 } else { 0.0 }),
+                "window_opacity" => Some(s.window_shade_for(m)),
+                "fps" => Some(s.fps_for(m)),
+                _ => s.config.for_screen(m, &s.shown_on(m)).pairs().into_iter().find(|(n, _)| n == k).map(|(_, v)| v),
+            }
+        };
+        // Each of the panel's per-monitor settings, with a value none has by default.
+        let settings: &[(&str, &str, f64)] = &[
+            ("brightness", "1.7", 1.7),
+            ("soften_highlights", "0.8", 0.8),
+            ("distance", "333", 333.0),
+            ("zoom", "37", 37.0),
+            ("height", "-12", -12.0),
+            ("orbit", "4.5", 4.5),
+            ("speed", "2.2", 2.2),
+            ("density", "140", 140.0),
+            ("jitter", "0.6", 0.6),
+            ("move_x", "21", 21.0),
+            ("move_y", "-17", -17.0),
+            ("camera_x", "9", 9.0),
+            ("camera_y", "-8", -8.0),
+            ("camera_z", "13", 13.0),
+            ("roll", "33", 33.0),
+            ("tilt", "55", 55.0),
+            ("const.turning", "0", 0.0),
+            ("particle_shape", "square", 1.0),
+            ("window_opacity", "0.2", 0.2),
+            ("fps", "37", 37.0),
+        ];
+        for &(k, v, want) in settings {
+            let other = get(&s, "DP-2", k);
+            let st = cmd(&mut s, &format!("set-screen DP-3 {} {}", k, v));
+            assert!(st.get("error").is_none(), "{}: {}", k, st);
+            assert_eq!(get(&s, "DP-3", k), Some(want), "{} on DP-3", k);
+            assert_eq!(get(&s, "DP-2", k), other, "{} set on DP-3 changed DP-2", k);
+            let dp3 = st["screens"].as_array().unwrap().iter().find(|m| m["name"] == "DP-3").unwrap().clone();
+            assert!(dp3["custom"].as_array().unwrap().iter().any(|c| c == k), "{} marked as DP-3's own: {}", k, dp3["custom"]);
+        }
+        // A constant of its own gives DP-3 its own compiled copy; DP-2 keeps the shared one.
+        s.prepare_views();
+        assert!(s.view_key("DP-3").is_some() && s.view_key("DP-2").is_none());
+        assert_ne!(s.view("DP-3").unwrap().0, s.view("DP-2").unwrap().0);
+        // A machine-wide setting set from one monitor is everyone's.
+        cmd(&mut s, "set-screen DP-3 performance_fps 20");
+        assert_eq!(s.config.performance_fps, 20.0);
+        assert!(cmd(&mut s, "set-screen HDMI-A-9 zoom 1")["error"].as_str().unwrap().contains("no monitor"));
+        assert!(cmd(&mut s, "set-screen DP-3 particle_shape hexagon")["error"].is_string());
+
+        // Kept: saved to config.toml's tables, and read back from them.
+        assert_eq!(cmd(&mut s, "status")["unsaved"], true);
+        cmd(&mut s, "save");
+        let toml = std::fs::read_to_string(&s.config_path).unwrap();
+        assert!(toml.contains("[screen.DP-3]\n") && toml.contains("particle_shape = \"square\""), "{}", toml);
+        assert!(toml.contains(&format!("[screen.DP-3.{}]\n", stem)), "{}", toml);
+        assert!(toml.find("screens = ").unwrap() < toml.find("[screen.").unwrap(), "top-level settings stay above the tables: {}", toml);
+        s.read_config();
+        for &(k, _, want) in settings {
+            assert_eq!(get(&s, "DP-3", k), Some(want), "{} kept after a reload", k);
+        }
+        // Unsaved changes of one monitor drop back to its saved ones.
+        cmd(&mut s, "set-screen DP-3 zoom 11");
+        cmd(&mut s, "reset-screen DP-3");
+        assert_eq!(get(&s, "DP-3", "zoom"), Some(37.0));
+
+        // Shared (mirrored): every monitor draws the same, whatever each has of its own.
+        cmd(&mut s, "screens mirror");
+        for &(k, _, _) in settings {
+            assert_eq!(get(&s, "DP-3", k), get(&s, "DP-2", k), "{} shared while mirrored", k);
+        }
+        cmd(&mut s, "set zoom 5");
+        assert_eq!((get(&s, "DP-2", "zoom"), get(&s, "DP-3", "zoom")), (Some(5.0), Some(5.0)));
+        // Independent again: DP-3's own come back.
+        cmd(&mut s, "screens independent");
+        assert_eq!(get(&s, "DP-3", "zoom"), Some(37.0));
+        assert_eq!(get(&s, "DP-2", "zoom"), Some(5.0), "the shared value is DP-2's, which has none of its own");
+
+        // Defaults, saved, are every monitor's.
+        cmd(&mut s, "defaults");
+        cmd(&mut s, "save");
+        assert!(!std::fs::read_to_string(&s.config_path).unwrap().contains("[screen."));
+        assert_eq!(get(&s, "DP-3", "particle_shape"), get(&s, "DP-2", "particle_shape"));
+        drop(tmp);
     }
 
     #[test]

@@ -716,13 +716,13 @@ impl App {
         let saver = self.state.saver.is_some();
         let fps = self.state.fps();
         let grow = self.state.sparseness();
-        let square = self.state.config.square;
         let render_scale = self.state.render_scale();
         for h in self.heads.iter_mut() {
             if let Some(r) = h.renderer.as_mut() {
                 let g = crate::gpu::particle_grow_for(&r.export, grow, render_scale);
                 r.set_thinning(1, g);
-                r.set_square(square);
+                // Each monitor's own shape while screens are independent.
+                r.set_square(self.state.square_for(&h.name));
             }
             // A new resolution: reconfigure the swapchain and the renderer's targets, as a
             // monitor resize would.
@@ -810,6 +810,8 @@ impl App {
             let follower = leader.is_some_and(|l| l != i);
             let h = &mut self.heads[i];
             let hz = h.refresh_mhz as f64 / 1000.0;
+            // Independent screens each draw at their own rate; mirrored ones at the leader's.
+            let fps = if leader.is_some() { fps } else { self.state.fps_for(&h.name) };
             h.every = ((hz / fps).round() as u32).max(1);
             // The screensaver's fades run smoother than the wallpaper: at least 30 fps
             // fading in (unless performance mode caps it), and the display's own rate for
@@ -1264,7 +1266,14 @@ impl App {
         // This monitor's surfaces first (the scene is its size, and the first output also
         // writes the trails frame), then, mirroring, every other monitor's.
         // Windows on screen, looked up again after a Hyprland event or every tick.
-        let shade = self.state.window_shade() as f32;
+        // Each monitor darkens behind its windows by its own amount (independent screens);
+        // windows are looked up if any of them does.
+        let shade_any = self
+            .heads
+            .iter()
+            .map(|h| self.state.window_shade_for(&h.name))
+            .fold(0.0, f64::max) as f32;
+        let shade = shade_any;
         if self.windows_stale {
             self.windows_stale = false;
             self.windows = if shade > 0.0 {
@@ -1288,6 +1297,7 @@ impl App {
                 wall, over, name, ..
             } = head;
             let wall = wall.as_mut().filter(|w| w.configured);
+            let shade = self.state.window_shade_for(name) as f32;
             // The windows on this monitor, for darkening the wallpaper behind them.
             let mut wall = wall;
             if let Some(w) = wall
