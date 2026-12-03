@@ -3065,8 +3065,15 @@ impl State {
         // knows every command this daemon does, where `omasim` on the PATH may be another
         // version (an older package under a newer build, or the other way round). Not
         // there once a package upgrade has replaced it ("… (deleted)").
+        // This program, for the panel to run commands with (not whatever `omasim` PATH finds,
+        // which may be another version). Rebuilt or upgraded while running, the kernel
+        // reports it as "PATH (deleted)": the file now at that path is the new one.
         let client = std::env::current_exe()
             .ok()
+            .map(|p| {
+                let s = p.to_string_lossy();
+                std::path::PathBuf::from(s.strip_suffix(" (deleted)").unwrap_or(&s))
+            })
             .filter(|p| p.is_file())
             .map(|p| p.to_string_lossy().into_owned());
         json!({
