@@ -36,22 +36,21 @@ notify() { command -v notify-send >/dev/null && notify-send -a Omasim "Omasim lo
 # Omarchy or an Omasim update) means a rebuild.
 stock_sums() { (cd "$STOCK" && sha256sum LockView.qml Service.qml); sha256sum <"$PATCH" | sed 's/-$/patch/'; }
 
-# The installed clone of Omarchy's lock, if any: its folder. The enabled one first (the
-# shell's plugins in shell.json), then Omasim's own, so a disabled clone of someone
-# else's doesn't stand in the way; then any.
+# The clone of Omarchy's lock that matters, if any: its folder. The enabled one (the
+# shell's plugins in shell.json), else Omasim's own. A disabled clone of someone else's
+# is inert (Omarchy's lock, or Omasim's, is in charge), so it's never returned: `on`
+# builds Omasim's beside it and leaves its folder alone.
 clone_dir() {
-  local m id enabled first="" mine=""
+  local m id enabled mine=""
   enabled=$(jq -r '(.plugins // [])[] | if type == "object" then .id else . end' "$HOME/.config/omarchy/shell.json" 2>/dev/null)
   for m in "$PLUGINS"/*/manifest.json; do
     [[ -f $m ]] || continue
     [[ $(jq -r '.omarchy.clonedFrom // empty' "$m" 2>/dev/null) == omarchy.lock ]] || continue
     id=$(jq -r .id "$m")
     grep -qxF "$id" <<<"$enabled" && { dirname "$m"; return 0; }
-    [[ -n $first ]] || first=$(dirname "$m")
     [[ -f $(dirname "$m")/$MARK && -z $mine ]] && mine=$(dirname "$m")
   done
   [[ -n $mine ]] && { echo "$mine"; return 0; }
-  [[ -n $first ]] && { echo "$first"; return 0; }
   return 1
 }
 clone_id() { jq -r .id "$1/manifest.json"; }
