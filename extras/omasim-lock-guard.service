@@ -1,0 +1,41 @@
+[Unit]
+Description=Omasim lock guard: brings the lock screen back if its app dies while locked
+Documentation=file:///usr/share/doc/omasim/README.md
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/omasim-lock-guard
+Restart=always
+RestartSec=3
+# It restarts Omarchy's shell (through Hyprland, which starts the new one outside this
+# unit) and asks the shell and Hyprland over their sockets: it needs the session's
+# runtime folder and Omarchy's commands, and nothing else of the home folder's.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%t
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+KeyringMode=private
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @mount @debug @cpu-emulation @obsolete @swap @reboot @module @raw-io
+SystemCallErrorNumber=EPERM
+MemoryMax=128M
+TasksMax=64
+
+[Install]
+WantedBy=graphical-session.target

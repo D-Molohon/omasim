@@ -17,7 +17,8 @@ RestartSec=3
 Nice=10
 
 # Least privilege. The wallpaper needs the GPU, the session's sockets (Wayland, Hyprland,
-# the Omarchy shell, owe), and to write only its settings, the themes it makes live, their
+# the Omarchy shell, owe, and the session bus for the file picker and the media players
+# Video Force Wake asks), and to write only its settings, the themes it makes live, their
 # active copy, and the trash a deleted formation goes to. The rest of the home folder
 # isn't there at all (not even to read), the system is read-only, and there's no network,
 # so a flaw in reading a theme can't read or change the rest of the account or reach out.

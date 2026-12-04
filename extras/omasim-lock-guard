@@ -1,0 +1,97 @@
+#!/bin/bash
+# Omasim's lock guard: brings the lock screen back when its app dies behind a held lock.
+#
+# Hyprland 0.56 disconnects the lock screen's app (Omarchy's shell) when a monitor comes
+# and goes while the session is locked: the shell asks for a lock surface on an output
+# that's just reappeared, drops it when the output goes again, and Hyprland, which never
+# made that surface, takes the drop as a protocol error. Many DisplayPort monitors
+# disconnect when their screens go off, so a lock that blanks the displays sets it off on
+# waking. The session stays locked behind Hyprland's failsafe screen ("the lockscreen app
+# died... ctrl+alt+F[N]"), with nothing to type a password into.
+#
+# Omarchy recovers that by itself: its launcher restarts the shell, and the new shell
+# takes the lock over. But the launcher gives up after five restarts in a minute (a
+# monitor still settling can knock the new lock down again) or when Hyprland misses its
+# queries for a second and a half (as it can while it sets the displays up again), and
+# then the failsafe stays. This waits Omarchy's own recovery out, then does the same
+# thing it does (omarchy restart shell, which locks again), with nothing given up on.
+#
+# It never unlocks anything: it only restarts the lock screen's app while the session is
+# held locked, and the restarted shell takes the lock over (misc:allow_session_lock_restore,
+# which Omarchy sets). It leaves a live lock alone: the shell's lock answering that it's
+# locked or locking, or hyprlock running.
+set -uo pipefail
+
+# The shell's commands need Omarchy's path; the user manager has it from Hyprland.
+[[ -n ${OMARCHY_PATH:-} ]] || OMARCHY_PATH=$(systemctl --user show-environment 2>/dev/null | sed -n 's/^OMARCHY_PATH=//p' | tail -n 1)
+export OMARCHY_PATH
+
+INTERVAL=${OMASIM_LOCK_GUARD_INTERVAL:-2}   # seconds between checks
+GRACE=${OMASIM_LOCK_GUARD_GRACE:-12}        # stranded this long before acting: Omarchy's
+                                            # own recovery takes about 3 s
+STEADY=${OMASIM_LOCK_GUARD_STEADY:-4}       # the monitors unchanged this long first
+
+say() { echo "omasim-lock-guard: $*"; }
+
+# The compositor holds a session lock that no live locker owns: 0 stranded, 1 not, 2 can't
+# tell. Stranded only on definite answers: Hyprland holds a lock, no hyprlock, and the shell
+# is either not running at all, has no lock plugin loaded, or answers that its lock is
+# neither taken, being taken nor secure. Anything else (not responding, not ready, an
+# unreadable answer, no OMARCHY_PATH, no jq) can be a live lock: never acted on.
+stranded() {
+  local reply rc
+  why=""
+  timeout 5 omarchy-hyprland-session-locked
+  rc=$?
+  ((rc == 0)) || { ((rc == 1)) && return 1; return 2; }
+  pgrep -u "$UID" -x hyprlock >/dev/null && return 1
+  reply=$(OMARCHY_SHELL_IPC_TIMEOUT=1s timeout 5 omarchy-shell lock status 2>&1)
+  rc=$?
+  if ((rc == 0)); then
+    jq -e '.locked == false and .secure == false and .requested == false' <<<"$reply" >/dev/null 2>&1 && { why="the shell's lock says it isn't locked"; return 0; }
+    jq -e '.locked == true or .secure == true or .requested == true' <<<"$reply" >/dev/null 2>&1 && return 1
+    return 2
+  fi
+  case $reply in
+    "omarchy-shell is not running") why="the shell isn't running"; return 0 ;;
+    "Target not found.") why="the shell has no lock loaded"; return 0 ;;
+  esac
+  return 2
+}
+
+monitors() { timeout 5 hyprctl -j monitors 2>/dev/null | jq -c '[.[] | [.name, .width, .height, .dpmsStatus]]' 2>/dev/null; }
+
+why=""           # what made the last look count as stranded
+since=0          # when it was first seen stranded (0: not stranded)
+backoff=0        # seconds to wait after an attempt that didn't take
+last_layout="" layout_since=$SECONDS
+say "watching the session lock"
+while true; do
+  sleep "$INTERVAL"
+  layout=$(monitors)
+  [[ $layout != "$last_layout" ]] && { last_layout=$layout; layout_since=$SECONDS; }
+
+  stranded
+  case $? in
+  1) ((since)) && say "the lock is held again"
+     since=0 backoff=0
+     continue ;;
+  2) ((since)) && since=$SECONDS   # can't tell: never acted on, and the grace starts again
+     continue ;;
+  esac
+  ((since)) || { since=$SECONDS; say "the session is locked with no lock screen ($why): waiting ${GRACE}s for Omarchy's own recovery"; }
+  ((SECONDS - since >= GRACE + backoff)) || continue
+  ((SECONDS - layout_since >= STEADY)) || continue
+
+  say "restarting the shell to take the lock over"
+  # Whatever happened, the next look decides; a failure waits a little longer each time.
+  backoff=$((backoff ? (backoff * 2 > 60 ? 60 : backoff * 2) : 5))
+  if timeout 150 omarchy-restart-shell; then
+    say "the shell is back and the session is locked"
+  else
+    rc=$?
+    ((rc == 124)) && reason="it didn't finish within 150 s" || reason="it ended with status $rc"
+    say "the restart didn't secure the lock ($reason): trying again in $((GRACE + backoff))s if it's still stranded"
+  fi
+  since=$SECONDS
+done

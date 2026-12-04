@@ -95,9 +95,15 @@ pub struct FrameParams {
     pub k: f32,
 }
 
-/// How much bigger particles draw when only every stride-th is drawn, at `scale` of the
-/// screen's resolution. Particles are around a pixel across, so at half resolution many
-/// would fall between pixels and vanish; growing them keeps the thinner formation's shape.
+/// The GPU's BGRA8 pixels (`Renderer::still`) as RGBA8, opaque, in place.
+#[cfg(test)]
+pub fn bgra_to_rgba(px: &mut [u8]) {
+    for p in px.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+        p[3] = 255;
+    }
+}
+
 /// The share of the scene an output of another shape shows, centred, so it fills the
 /// screen without stretching: a wider output shows the scene's full width and less of its
 /// height, a narrower one the full height and less width.
@@ -158,6 +164,9 @@ pub fn swirl_strength(physics: Physics, noise: f64) -> f32 {
     }
 }
 
+/// How much bigger particles draw when only every stride-th is drawn, at `scale` of the
+/// screen's resolution. Particles are around a pixel across, so at half resolution many
+/// would fall between pixels and vanish; growing them keeps the thinner formation's shape.
 pub fn particle_grow(sparseness: f64, scale: f64) -> f32 {
     (sparseness.max(1.0).powf(0.25) / scale.clamp(0.1, 1.0).powf(GROW_RES)) as f32
 }
@@ -292,6 +301,9 @@ struct Out {
     shade: crate::vk::Shade,
 }
 
+/// Still buffers given back (`Renderer::recycle_still`), for the next still to fill.
+static STILL_BUFFERS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
 pub struct Renderer {
     gpu: Rc<Gpu>,
     /// Time stamps for `omasim bench` (see `PASSES`), when asked for.
@@ -337,6 +349,9 @@ pub struct Renderer {
     /// The small images and buffer `probe` reads the frame's colours through, for the
     /// scene image they were made for.
     probe: Option<Probe>,
+    /// The offscreen image and readback buffer `still` draws into, kept for the next
+    /// (the lock's stills come every 100 ms as it takes hold), with their size.
+    still_target: Option<(Image, Buffer, u32, u32)>,
     /// Recorded frames, replayed as they are: a frame only differs by its outputs, the
     /// number of physics substeps and the two ping-pong parities, so after the first few
     /// frames nothing is recorded at all.
@@ -907,6 +922,7 @@ impl Renderer {
             sampler,
             targets: None,
             probe: None,
+            still_target: None,
             cache: Default::default(),
             step_debt: 0.0,
             stride: 1,
@@ -2255,6 +2271,56 @@ impl Renderer {
         (self.width, self.height)
     }
 
+    /// Gives a still's pixels back once written (see `still`), to be filled again. A few
+    /// are kept: at most one each for two screens in flight.
+    pub fn recycle_still(px: Vec<u8>) {
+        if let Ok(mut b) = STILL_BUFFERS.lock()
+            && b.len() < 4
+        {
+            b.push(px);
+        }
+    }
+
+    /// Draws a frame offscreen and returns its pixels as the GPU holds them (BGRA8, alpha
+    /// unset: a BMP's own order), for the lock's stills. Cheap enough to
+    /// ride on the frame loop: the image and buffer are kept between calls and the pixels
+    /// leave in one copy, the per-pixel work left to the caller's thread (`snapshot` took
+    /// about 8 ms of the loop at 3440x1440, a dropped frame each time).
+    pub fn still(&mut self, p: &FrameParams) -> Result<Vec<u8>, String> {
+        let (w, h) = (self.width, self.height);
+        if !matches!(&self.still_target, Some((_, _, tw, th)) if (*tw, *th) == (w, h)) {
+            let img = self.offscreen(w, h)?;
+            let buf = Buffer::readback(&self.gpu, w as u64 * h as u64 * 4, vk::BufferUsageFlags::TRANSFER_DST)?;
+            self.still_target = Some((img, buf, w, h));
+        }
+        let (img, buf, _, _) = self.still_target.take().expect("made above");
+        let out = (|| {
+            self.frame_offscreen(&img, p)?;
+            self.wait();
+            let d = &self.gpu.device;
+            self.gpu.one_time(|cmd| unsafe {
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+                d.cmd_copy_image_to_buffer(cmd, img.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf.buf, &[region]);
+            })?;
+            // Into a buffer an earlier still was written from, if one's back: a fresh one
+            // of tens of megabytes is faulted in page by page, ten times a second.
+            let src = buf.read();
+            let mut px = STILL_BUFFERS.lock().ok().and_then(|mut b| b.pop()).unwrap_or_default();
+            px.clear();
+            px.extend_from_slice(src);
+            Ok(px)
+        })();
+        self.still_target = Some((img, buf, w, h));
+        out
+    }
+
     /// Draws a frame offscreen and returns it as RGBA8 pixels (screenshots and tests).
     pub fn snapshot(&mut self, p: &FrameParams) -> Result<Vec<u8>, String> {
         let (w, h) = (self.width, self.height);
@@ -2661,6 +2727,28 @@ impl Drop for Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lock's still (`Renderer::still`, kept image and buffer, swizzled after) is the
+    /// same picture a screenshot takes, call after call, and survives a resize.
+    #[test]
+    fn lock_stills_match_screenshots() {
+        let Ok(gpu) = Gpu::new(None) else { return };
+        let code = "// @count 4000\nconst a = i / count * 6.2831853 + time;\ntarget.set(Math.cos(a) * 30, Math.sin(a) * 30, 0);\ncolor.setRGB(1, 0.5, 0.2);\n";
+        let export = crate::export::load(code, &Default::default()).unwrap();
+        let (w, h) = (640, 400);
+        let mut r = Renderer::new(gpu, export, w, h).unwrap();
+        r.settle();
+        let cam = crate::camera::Camera::new(100.0, 0.0, w as f64 / h as f64);
+        for step in 1..4 {
+            let p = FrameParams { time: step as f32 * 0.2, dt: 0.0, step_hz: 60.0, view_proj: cam.view_proj(), gain: 1.0, k: 0.0 };
+            let shot = r.snapshot(&p).unwrap();
+            let mut still = r.still(&p).unwrap();
+            assert_eq!(still.len(), shot.len());
+            bgra_to_rgba(&mut still);
+            assert_eq!(still, shot, "step {step}");
+            assert!(shot.chunks(4).any(|c| c[0] > 0), "something drawn");
+        }
+    }
 
     /// The probe is the picture on screen (here at half its size): as bright as the frame,
     /// following the brightness setting, and with trails when they're on.

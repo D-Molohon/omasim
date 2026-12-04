@@ -131,6 +131,8 @@ Panel {
   property bool openCamera: false
   property bool openSystem: true
   property bool openColor: false
+  // Performance mode's own group, at the top while it's on.
+  property bool openPerformance: true
 
   // A titled group of settings that opens and shuts when its title is clicked. Shut, it
   // folds to nothing (its rows stay, so Shift+Randomize still reaches them).
@@ -233,14 +235,19 @@ Panel {
     return s && s.own && s.palette && s.palette.border && s.palette.border.length ? s.palette : null
   }
   readonly property color accent: root.ownPalette ? root.ownPalette.accent : Commons.Color.accent
-  // Tooltips' borders: the panel's own colour (a screen's formation's), or the theme's.
-  readonly property color tipBorder: root.ownPalette ? root.ownPalette.border[0] : Commons.Color.tooltip.border
-  // A PanelActionButton's tooltip is a child of its own with no colour passed in: it's
-  // found and given the panel's.
+  // Tooltips' borders: the panel's own border colour (a screen's formation's, or the
+  // theme's popup border), its first if a gradient. Not the theme's tooltip colour, which
+  // a theme may set apart from its popups' and which then didn't match the panel around it.
+  readonly property color tipBorder: root.panelBorder().color
+  // A button's tooltip is a child of its own, drawn with the theme's tooltip border (its
+  // colour, and a width of its own, thinner than the panel's): it's found and given the
+  // panel's whole border, colour and width.
   function tintTip(button) {
-    for (var i = 0; i < button.children.length; i++) {
-      var c = button.children[i]
+    for (var i = 0; i < button.data.length; i++) {
+      var c = button.data[i]
       if (c.panelBorder !== undefined) c.panelBorder = Qt.binding(function() { return root.tipBorder })
+      if (c.background && c.background.borderSpec !== undefined)
+        c.background.borderSpec = Qt.binding(function() { return root.panelBorder() })
     }
   }
   function shellBorder() {
@@ -1314,6 +1321,7 @@ Panel {
                 fontFamily: root.bar.fontFamily
                 bordered: true
                 tooltipBorder: root.tipBorder
+                Component.onCompleted: root.tintTip(this)
                 tooltipText: strings.t("Choose a picture or GIF to turn into a formation")
                 onClicked: if (!parent.busy) { root.importMessage = ""; pickProc.running = true }
               }
@@ -1326,6 +1334,7 @@ Panel {
                 fontFamily: root.bar.fontFamily
                 bordered: true
                 tooltipBorder: root.tipBorder
+                Component.onCompleted: root.tintTip(this)
                 tooltipText: strings.t("Copy formation code, a .formation.js file, or a picture or GIF, then click here")
                 onClicked: if (!parent.busy) { root.importMessage = ""; importProc.running = true }
               }
@@ -1334,9 +1343,8 @@ Panel {
           }
 
           // ---------- Main view: the settings ----------
-          // One list. In performance mode the settings it changes (frame rate, particles)
-          // show and edit its values, in the accent colour, and its own (keep it moving,
-          // resolution) appear with them.
+          // One list. In performance mode its own settings (keep it moving, and moving: the
+          // particles, sharpness and frame rate it holds to) come first, in their own group.
           Column {
             id: settingsColumn
             visible: root.live && root.view === "main"
@@ -1344,30 +1352,91 @@ Panel {
             spacing: Style.space(8)
             readonly property bool lightened: root.performance && !!root.status.performance_keep_moving
   
-          // ---------- Performance mode: moving or frozen ----------
-          PanelSeparator { visible: root.performance; foreground: root.fg }
-          Item {
-            visible: root.performance
-            width: parent.width
-            implicitHeight: Math.max(motionLabel.implicitHeight, motionSwitch.implicitHeight)
-            Column {
-              id: motionLabel
-              anchors.left: parent.left
-              anchors.right: motionSwitch.left
-              anchors.verticalCenter: parent.verticalCenter
-              PanelSectionHeader {
-                text: strings.t("Keep it moving")
-                foreground: root.accent
-                fontFamily: root.bar.fontFamily
+          // ---------- Performance mode: first, and only while it's on ----------
+          // Moving or frozen, and (moving) how much it draws: the particles, the share of
+          // the resolution and the frame rate it holds to, in place of the usual ones. They
+          // are the machine's, whichever monitor the panel is set to.
+          SettingsGroup {
+            title: root.perScreen ? strings.t("Performance mode · all monitors") : strings.t("Performance mode")
+            visible: root.live && root.performance
+            open: root.openPerformance
+            onToggled: root.openPerformance = !root.openPerformance
+
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(motionLabel.implicitHeight, motionSwitch.implicitHeight)
+              Column {
+                id: motionLabel
+                anchors.left: parent.left
+                anchors.right: motionSwitch.left
+                anchors.verticalCenter: parent.verticalCenter
+                PanelSectionHeader {
+                  text: strings.t("Keep it moving")
+                  foreground: root.fg
+                  fontFamily: root.bar.fontFamily
+                }
+                HoverHandler { id: motionHover }
+                PanelToolTip {
+                  visible: motionHover.hovered
+                  text: strings.t("On, the formation keeps moving with the settings below; off, it holds still")
+                  fontFamily: root.bar.fontFamily
+                }
+                Component.onCompleted: root.tintTip(this)
+              }
+              RowSwitch {
+                id: motionSwitch
+                checked: !!root.status.performance_keep_moving
+                foreground: root.fg
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                onToggled: root.run(["set", "performance_keep_moving", checked ? "false" : "true"])
               }
             }
-            RowSwitch {
-              id: motionSwitch
-              checked: !!root.status.performance_keep_moving
-              foreground: root.fg
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              onToggled: root.run(["set", "performance_keep_moving", checked ? "false" : "true"])
+
+            // How much of each formation is drawn: fewer particles, less GPU work. In
+            // performance mode, its own (smaller) share instead.
+            OmasimSlider {
+              visible: root.live && settingsColumn.lightened
+              highlighted: true
+              bar: root.bar
+              accent: root.accent
+              label: strings.t("Particles")
+              minimum: 0.05; maximum: 1; step: 0.05
+              typedMinimum: 0.02
+              value: root.status.performance_particles || 0.25
+              format: function(v) { return Math.round(v * 100) + "%" }
+              parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 1 ? n / 100 : n }
+              onMoved: function(v) { root.send("performance_particles", v.toFixed(2)) }
+              onReleased: function(v) { root.send("performance_particles", v.toFixed(2)) }
+            }
+            OmasimSlider {
+              visible: root.live && settingsColumn.lightened
+              highlighted: true
+              bar: root.bar
+              accent: root.accent
+              // The share of the screen's resolution drawn (performance mode), not the
+              // formation's Density under Motion.
+              label: strings.t("Sharpness")
+              minimum: 0.25; maximum: 1; step: 0.05
+              value: root.status.performance_sharpness || 0.5
+              format: function(v) { return Math.round(v * 100) + "%" }
+              parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 1 ? n / 100 : n }
+              onMoved: function(v) { root.send("performance_sharpness", v.toFixed(2)) }
+              onReleased: function(v) { root.send("performance_sharpness", v.toFixed(2)) }
+            }
+
+            OmasimSlider {
+              visible: root.live && settingsColumn.lightened
+              highlighted: true
+              bar: root.bar
+              accent: root.accent
+              label: strings.t("Frame rate")
+              minimum: 5; maximum: 30; step: 1
+              typedMinimum: 1; typedMaximum: 30
+              value: root.status.performance_fps || 15
+              format: function(v) { return strings.t("%1 FPS").arg(Math.round(v)) }
+              onMoved: function(v) { root.send("performance_fps", Math.round(v)) }
+              onReleased: function(v) { root.send("performance_fps", Math.round(v)) }
             }
           }
 
@@ -1812,6 +1881,40 @@ Panel {
             }
           }
 
+          // A video or music playing (any media player, a browser's included) keeps the
+          // session awake: no screensaver and no idle lock until it stops or pauses.
+          Item {
+            visible: root.live
+            width: parent.width
+            implicitHeight: Math.max(awakeLabel.implicitHeight, awakeSwitch.implicitHeight)
+            Column {
+              id: awakeLabel
+              anchors.left: parent.left
+              anchors.right: awakeSwitch.left
+              anchors.verticalCenter: parent.verticalCenter
+              PanelSectionHeader {
+                text: strings.t("Video Force Wake")
+                foreground: root.fg
+                fontFamily: root.bar.fontFamily
+              }
+              HoverHandler { id: awakeHover }
+              PanelToolTip {
+                visible: awakeHover.hovered
+                text: strings.t("No screensaver or idle lock while a video or music plays")
+                fontFamily: root.bar.fontFamily
+              }
+              Component.onCompleted: root.tintTip(this)
+            }
+            RowSwitch {
+              id: awakeSwitch
+              checked: root.status.video_force_wake !== false
+              foreground: root.fg
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              onToggled: root.run(["set", "video_force_wake", checked ? "false" : "true"])
+            }
+          }
+
           Item {
             visible: root.live
             width: parent.width
@@ -1838,7 +1941,11 @@ Panel {
           }
           // Live: each window's border follows the wallpaper moving behind it, every few
           // seconds. Off: the colours of the formation on its monitor, as it starts.
+          // Performance mode turns it off (the heaviest thing Omasim does besides drawing)
+          // and locks it until performance mode ends, when the setting comes back.
           Item {
+            id: liveColorsRow
+            readonly property bool locked: !!root.status.live_colors_locked
             visible: root.live && !!root.status.match_window_colors
             width: parent.width
             implicitHeight: Math.max(liveColorsLabel.implicitHeight, liveColorsSwitch.implicitHeight)
@@ -1849,17 +1956,29 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               PanelSectionHeader {
                 text: strings.t("Live window colours")
-                foreground: root.fg
+                foreground: liveColorsRow.locked ? root.dim : root.fg
                 fontFamily: root.bar.fontFamily
+              }
+              Text {
+                visible: liveColorsRow.locked
+                width: parent.width
+                wrapMode: Text.Wrap
+                text: strings.t("Off in performance mode")
+                textFormat: Text.PlainText
+                color: root.dim
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.caption
               }
             }
             RowSwitch {
               id: liveColorsSwitch
-              checked: !!root.status.live_colors
+              checked: !!root.status.live_colors && !liveColorsRow.locked
+              interactive: !liveColorsRow.locked
+              opacity: liveColorsRow.locked ? 0.4 : 1
               foreground: root.fg
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              onToggled: root.run(["set", "live_colors", checked ? "false" : "true"])
+              onToggled: if (!liveColorsRow.locked) root.run(["set", "live_colors", checked ? "false" : "true"])
             }
           }
 
@@ -1894,6 +2013,7 @@ Panel {
                 fontFamily: root.bar.fontFamily
                 bordered: chosen
                 tooltipBorder: root.tipBorder
+                Component.onCompleted: root.tintTip(this)
                 tooltipText: strings.t("The GPU your monitors are plugged into; an integrated one first, to save power")
                 onClicked: if (!chosen) root.run(["gpu", "auto"])
               }
@@ -1914,53 +2034,6 @@ Panel {
             }
           }
 
-          // ---------- Performance ----------
-
-          // How much of each formation is drawn: fewer particles, less GPU work. In
-          // performance mode, its own (smaller) share instead.
-          OmasimSlider {
-            visible: root.live && settingsColumn.lightened
-            highlighted: true
-            bar: root.bar
-            accent: root.accent
-            label: strings.t("Particles")
-            minimum: 0.05; maximum: 1; step: 0.05
-            typedMinimum: 0.02
-            value: root.status.performance_particles || 0.25
-            format: function(v) { return Math.round(v * 100) + "%" }
-            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 1 ? n / 100 : n }
-            onMoved: function(v) { root.send("performance_particles", v.toFixed(2)) }
-            onReleased: function(v) { root.send("performance_particles", v.toFixed(2)) }
-          }
-          OmasimSlider {
-            visible: root.live && settingsColumn.lightened
-            highlighted: true
-            bar: root.bar
-            accent: root.accent
-            // The share of the screen's resolution drawn (performance mode), not the
-            // formation's Density under Motion.
-            label: strings.t("Sharpness")
-            minimum: 0.25; maximum: 1; step: 0.05
-            value: root.status.performance_sharpness || 0.5
-            format: function(v) { return Math.round(v * 100) + "%" }
-            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 1 ? n / 100 : n }
-            onMoved: function(v) { root.send("performance_sharpness", v.toFixed(2)) }
-            onReleased: function(v) { root.send("performance_sharpness", v.toFixed(2)) }
-          }
-
-          OmasimSlider {
-            visible: root.live && settingsColumn.lightened
-            highlighted: true
-            bar: root.bar
-            accent: root.accent
-            label: strings.t("Frame rate")
-            minimum: 5; maximum: 30; step: 1
-            typedMinimum: 1; typedMaximum: 60
-            value: root.status.performance_fps || 15
-            format: function(v) { return strings.t("%1 FPS").arg(Math.round(v)) }
-            onMoved: function(v) { root.send("performance_fps", Math.round(v)) }
-            onReleased: function(v) { root.send("performance_fps", Math.round(v)) }
-          }
 
           // The usual frame rates, up to the display's refresh (a monitor never draws more
           // than once a refresh), and the refresh itself: 15 to 165 on a 165 Hz monitor, 15,

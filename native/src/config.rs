@@ -218,6 +218,8 @@ pub struct Config {
     pub live_colors: bool,
     /// Hyprland's blur is turned off while the wallpaper moves (see blur.rs).
     pub pause_blur: bool,
+    /// Media playing (MPRIS) keeps the session from going idle: no screensaver, no idle lock.
+    pub video_force_wake: bool,
     /// The wallpaper keeps moving on the lock screen, drawn above it (with Omasim's lock
     /// screen plugin, which shows the password field above the wallpaper).
     pub lock_screen: bool,
@@ -335,6 +337,7 @@ impl Default for Config {
             hold_left: -1.0,
             live_colors: true,
             pause_blur: true,
+            video_force_wake: true,
             lock_screen: false,
             low_battery: true,
             low_battery_level: 20.0,
@@ -570,6 +573,7 @@ impl Config {
                     ("hold", _) => c.hold = value == "true",
                     ("live_colors", _) => c.live_colors = value == "true",
                     ("pause_blur", _) => c.pause_blur = value == "true",
+                    ("video_force_wake", _) => c.video_force_wake = value == "true",
                     ("lock_screen", _) => c.lock_screen = value == "true",
                     ("low_battery", _) => c.low_battery = value == "true",
                     ("low_battery_level", Some(v)) => c.low_battery_level = v.clamp(1.0, 99.0),
@@ -821,6 +825,7 @@ pub fn toml_value(key: &str, v: f64) -> String {
         | "auto_performance"
         | "live_colors"
         | "pause_blur"
+        | "video_force_wake"
         | "lock_screen"
         | "experimental" => (if v != 0.0 { "true" } else { "false" }).into(),
         "fps" | "performance_fps" | "interval" | "order" | "hold_left" => format!("{}", v as i64),

@@ -307,9 +307,17 @@ pub fn request(path: &Path, body: &[u8]) -> Option<Vec<u8>> {
     s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     s.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
     s.write_all(body).ok()?;
+    // Two seconds for the whole answer, not each read: an answer that trickles in never
+    // holds the caller longer. And never more than a megabyte (a shell answer is a line).
+    let end = std::time::Instant::now() + Duration::from_secs(2);
     let mut out = vec![];
     let mut buf = [0u8; 512];
     loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || out.len() > 1 << 20 {
+            return (!out.is_empty() && out.len() <= 1 << 20).then_some(out);
+        }
+        s.set_read_timeout(Some(left)).ok()?;
         match s.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -359,15 +367,21 @@ fn shell_socket() -> Option<PathBuf> {
 /// A shell IPC call: fields split by unit separators, ended by a record separator. True
 /// when the shell ran it ("OK"); false sends the caller to `omarchy-shell`.
 pub(crate) fn shell_call(fields: &[&str]) -> bool {
+    shell_answer(fields).unwrap_or(false)
+}
+
+/// A shell call's answer: whether it said OK, or None if there was none (no shell, or
+/// none within the timeout).
+pub(crate) fn shell_answer(fields: &[&str]) -> Option<bool> {
     if fields.iter().any(|f| f.contains(['\x1e', '\x1f'])) {
-        return false;
+        return Some(false);
     }
-    let Some(path) = shell_socket() else {
-        return false;
-    };
+    shell_answer_at(&shell_socket()?, fields)
+}
+
+pub(crate) fn shell_answer_at(path: &Path, fields: &[&str]) -> Option<bool> {
     let body = format!("{}\x1e", fields.join("\x1f"));
-    request(&path, body.as_bytes())
-        .is_some_and(|r| r.starts_with(b"OK\x1f") && r.last() == Some(&0x1e))
+    request(path, body.as_bytes()).map(|r| r.starts_with(b"OK\x1f") && r.last() == Some(&0x1e))
 }
 
 /// MD5 (RFC 1321), only to name the shell's socket.
@@ -475,6 +489,35 @@ pub fn moved(from: &Palette, to: &Palette) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An answer trickled a byte at a time, never ending, is given up within the two
+    /// seconds the whole answer gets (each read alone had two seconds before).
+    #[test]
+    fn a_trickling_answer_is_given_up_in_time() {
+        let dir = std::env::temp_dir().join(format!("omasim-colors-trickle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let st = stop.clone();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            while !st.load(std::sync::atomic::Ordering::Relaxed) {
+                if c.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        let t = std::time::Instant::now();
+        let r = request(&sock, b"lock\x1fomasimDrawing\x1f1\x1e");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        h.join().unwrap();
+        assert!(t.elapsed() < Duration::from_millis(2600), "took {:?}", t.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(r.is_some_and(|r| r.last() != Some(&0x1e)), "an unfinished answer, never an OK");
+    }
 
     #[test]
     fn colour_files_are_never_read_through_a_link() {

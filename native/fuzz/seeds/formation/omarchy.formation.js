@@ -7,6 +7,7 @@
 // @bloom 0.8 0.45 0.12
 // @distance 56
 // @height 6
+// @jitter 0.5
 
 function hash(n) {
   const s = Math.sin(n * 12.9898 + 78.233) * 43758.5453;

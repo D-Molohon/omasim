@@ -57,7 +57,7 @@
        anchors.fill: parent
        path: root.loadBackground ? (root.video ? root.videoPosterPath : root.backgroundPath) : ""
        version: root.backgroundVersion
-@@ -121,7 +147,20 @@
+@@ -121,7 +147,22 @@
        decodeSize: Qt.size(width, height)
      }
  
@@ -67,9 +67,11 @@
 +      source: root.plainBackground ? root.stillSource : ""
 +      // Loaded before the lock surface's first frame, which is what it's for: the
 +      // surface is made as the lock takes hold, and loading in the background left that
-+      // frame without it. Hyprland shows the desktop meanwhile.
++      // frame without it. Hyprland shows the desktop meanwhile. The lock service has
++      // already decoded it into the image cache (omasimStillSlots), so this load is a
++      // lookup rather than a decode on the shell's thread as the lock is made.
 +      asynchronous: false
-+      cache: false
++      cache: true
 +      fillMode: Image.PreserveAspectCrop
 +    }
 +
@@ -78,7 +80,7 @@
        anchors.fill: wallpaper
        source: wallpaper
        autoPaddingEnabled: false
-@@ -133,12 +172,25 @@
+@@ -133,12 +174,25 @@
      }
  
      MouseArea {
@@ -104,20 +106,21 @@
      BorderSurface {
        id: inputField
        width: root.fieldWidth
-@@ -148,6 +200,10 @@
+@@ -148,6 +202,11 @@
        borderSpec: root.inputBorderSpec
        radius: Style.cornerRadius
        clip: true
-+      // Omasim: the lock surface's own field stays unseen under its mirror over the
-+      // wallpaper (it still takes the keyboard), so the moment before the wallpaper goes
-+      // over the lock doesn't show it.
-+      opacity: root.fieldShown && !(root.plainBackground && !root.fieldOnly) ? 1 : 0
++      // Omasim: while Omasim draws the lock, the lock surface's own field shows only
++      // once woken, like its mirror (Service.qml binds fieldShown), so the lock's first
++      // frames don't show it. Woken it shows here too: under the mirror when Hyprland
++      // lifts that over the lock, and on its own when it doesn't.
++      opacity: root.fieldShown ? 1 : 0
  
        TextInput {
          id: passwordInput
 --- a/Service.qml
 +++ b/Service.qml
-@@ -47,6 +47,88 @@
+@@ -47,6 +47,145 @@
    property int knownScreenCount: 0
    property bool previewVisible: false
    property string enteredPassword: ""
@@ -140,8 +143,65 @@
 +  // 5 s): the lock surface shows its plain background rather than the picture. Lapses
 +  // 15 s after the last call (three missed calls), so a stopped Omasim gets the picture back.
 +  property bool omasimDrawing: false
-+  // Omasim: each screen's still for the lock (see LockView.stillSource), by screen name.
++  // Omasim: each screen's still for the lock (see LockView.stillSource), by screen name:
++  // only ones already decoded (see omasimStillSlots).
 +  property var omasimStills: ({})
++  // The newest still Omasim sent for each screen, which may still be decoding.
++  property var omasimStillWants: ({})
++
++  // Omasim: each screen's stills are decoded in the background, into the image cache,
++  // and handed to the lock surface (omasimStills) only once ready, so making the lock
++  // surface never waits on a decode. Omasim sends a fresh one every 100 ms while the
++  // lock takes hold: one at a time is decoded, the newest asked for next. The one handed
++  // over stays held here, so the cache keeps it until a newer one is ready.
++  Variants {
++    model: Quickshell.screens
++
++    Item {
++      id: stillSlot
++      required property var modelData
++      readonly property string screenName: modelData.name
++      readonly property string wanted: root.omasimStillWants[screenName] || ""
++      property string shown: ""
++      // A still that didn't load within 2 s (a file that never ends, like a pipe left
++      // at its name) is given up and never asked for again, so the slot isn't held.
++      property string stuck: ""
++
++      function next() {
++        if (loader.status !== Image.Loading && String(loader.source) !== wanted && wanted !== stuck) loader.source = wanted
++      }
++      onWantedChanged: { if (wanted === "") shown = ""; next() }
++
++      Timer {
++        interval: 2000
++        running: loader.status === Image.Loading
++        onTriggered: { stillSlot.stuck = String(loader.source); loader.source = ""; stillSlot.next() }
++      }
++
++      Image {
++        visible: false
++        source: stillSlot.shown
++        asynchronous: true
++        cache: true
++      }
++
++      Image {
++        id: loader
++        visible: false
++        asynchronous: true
++        cache: true
++        onStatusChanged: {
++          if (status === Image.Ready && String(source) !== "") {
++            stillSlot.shown = String(source)
++            var next = Object.assign({}, root.omasimStills)
++            next[stillSlot.screenName] = stillSlot.shown
++            root.omasimStills = next
++          }
++          if (status !== Image.Loading) stillSlot.next()
++        }
++      }
++    }
++  }
 +  Timer {
 +    id: omasimDrawingTimer
 +    interval: 15000
@@ -206,12 +266,15 @@
    property string pendingPassword: ""
    property string failureMessage: ""
    property int failedAttempts: 0
-@@ -234,8 +316,21 @@
+@@ -234,8 +373,24 @@
      return true
    }
  
 +  function wakeField() {
-+    if (Date.now() - fieldLockedAt < 1500) return
++    // Only the input that came with the lock itself: the lock key's release and the
++    // pointer the new surface appears under, both within a few milliseconds. Longer (it
++    // was 1.5 s) swallowed the keys pressed to wake it as soon as the lock was up.
++    if (Date.now() - fieldLockedAt < 300) return
 +    fieldAwake = true
 +    fieldIdleTimer.restart()
 +  }
@@ -228,7 +291,17 @@
  
      lockRequested = false
      pendingSessionLock = false
-@@ -255,6 +350,7 @@
+@@ -244,6 +399,9 @@
+     resetAuthenticationState()
+     idleBlankTimer.stop()
+     sessionLock.locked = false
++    // Omasim: its stills are removed at unlock; the next lock sends fresh ones.
++    root.omasimStillWants = ({})
++    root.omasimStills = ({})
+     logEvent("unlocked")
+     runWake()
+   }
+@@ -255,6 +413,7 @@
    }
  
    function runWake() {
@@ -236,7 +309,7 @@
      if (!wakeProcess.running) wakeProcess.running = true
      if (lockRequested) armBlankTimer()
      resumeFingerprint()
-@@ -349,6 +445,7 @@
+@@ -349,6 +508,7 @@
    }
  
    function runBlank() {
@@ -244,7 +317,7 @@
      pauseFingerprint()
      if (!blankProcess.running) blankProcess.running = true
    }
-@@ -471,6 +568,10 @@
+@@ -471,6 +631,10 @@
      onSecureStateChanged: {
        root.logEvent("secure=" + secure)
        if (secure) {
@@ -255,23 +328,24 @@
          root.pendingSessionLock = false
          sessionLockStabilizeTimer.stop()
          pendingSessionLockTimer.stop()
-@@ -522,12 +623,99 @@
+@@ -522,12 +686,103 @@
          onPasswordTextEdited: function(password) { root.enteredPassword = password }
          onSubmitPassword: function(password) { root.submitPassword(password) }
          onClearFailureRequested: root.failureMessage = ""
 -        onWakeRequested: root.runWake()
 +        onWakeRequested: { root.runWake(); root.wakeField() }
 +        plainBackground: root.omasimDrawing
++        fieldShown: !root.omasimDrawing || (root.fieldShown && sessionLock.secure)
 +        stillSource: lockSurface.screen ? (root.omasimStills[lockSurface.screen.name] || "") : ""
-+      }
-+
-+    }
-+  }
-+
+       }
+ 
+     }
+   }
+ 
 +  // Omasim: the password field drawn above the live wallpaper, which Omasim's
 +  // `lock_screen` setting draws over the lock screen. Hyprland's `above_lock` layer rule
 +  // (set by Omasim for this namespace and its own) puts it there; it takes no input.
-+  // Without that rule it sits over the lock surface's own field, which looks the same.
++  // Without that rule it stays under the lock surface, whose own field then shows.
 +  Variants {
 +    model: Quickshell.screens
 +
@@ -305,10 +379,10 @@
 +        failedAttempts: root.failedAttempts
 +        inputEnabled: false
 +        passwordText: root.enteredPassword
-       }
++      }
 +    }
 +  }
- 
++
 +  // Omasim: a backdrop between the live wallpaper and the field. It darkens the
 +  // wallpaper while the field shows, so the field stands out even over the brightest
 +  // formation, coming and going with it at once (a fade's first frame, waking from a
@@ -329,14 +403,17 @@
 +      exclusionMode: ExclusionMode.Ignore
 +      mask: Region {}
 +
++      // Only once locked, as the field: woken as the lock was asked for (the lock key's
++      // release, the pointer), it was left over the lock's first frames, which Hyprland
++      // draws with this layer's last picture, before the field went back to sleep.
 +      Rectangle {
 +        anchors.fill: parent
 +        color: "black"
-+        opacity: root.fieldShown ? 0.85 : 0
++        opacity: root.fieldShown && sessionLock.secure ? 0.85 : 0
 +      }
-     }
-   }
- 
++    }
++  }
++
 +  // Omasim: says the lock surface is up, by opening (an invisible layer, below the lock,
 +  // that Omasim hears of through Hyprland): only then does Omasim lift the wallpaper over
 +  // the lock. Lifted earlier, Hyprland left it out of the desktop it draws until the
@@ -356,7 +433,7 @@
    PanelWindow {
      id: previewWindow
      // Right-to-left languages read this window mirrored.
-@@ -766,7 +954,9 @@
+@@ -766,7 +1021,9 @@
  
    Timer {
      id: idleBlankTimer
@@ -367,7 +444,7 @@
      // A resume reaches this as soon as the kernel thaws, seconds before the
      // panel lights (on NVIDIA it waits out a VT switch and a modeset), so the
      // idle run-up blanked the lock just as it appeared.
-@@ -911,6 +1101,32 @@
+@@ -911,6 +1168,43 @@
        return "ok"
      }
  
@@ -381,11 +458,22 @@
 +      return root.takeLiveBorderOn(screen, spec)
 +    }
 +
-+    // Omasim: a screen's still for the lock (see omasimStills).
++    // Omasim: a screen's still for the lock (see omasimStillSlots). Only Omasim's
++    // own stills, in the session's runtime folder, are taken.
 +    function omasimStill(screen: string, url: string): string {
-+      var next = Object.assign({}, root.omasimStills)
++      if (!/^file:\/\/\/run\/user\/[0-9]+\/omasim\/lock-[A-Za-z0-9_-]{1,64}\.bmp\?v=[0-9]{1,20}$/.test(url)) return "refused"
++      // Only screens there are, and only theirs kept: the map stays one entry a screen.
++      var screens = Quickshell.screens || []
++      var next = {}
++      var known = false
++      for (var i = 0; i < screens.length; i++) {
++        var name = screens[i] ? screens[i].name : ""
++        if (name === screen) known = true
++        if (name && root.omasimStillWants[name]) next[name] = root.omasimStillWants[name]
++      }
++      if (!known) return "refused"
 +      next[screen] = url
-+      root.omasimStills = next
++      root.omasimStillWants = next
 +      return "ok"
 +    }
 +

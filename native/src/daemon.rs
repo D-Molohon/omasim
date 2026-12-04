@@ -190,7 +190,20 @@ pub enum Saver {
     In { since: Instant },
     /// Fading out from `from` opacity since `since`.
     Out { since: Instant, from: f64 },
+    /// The lock taking hold (Omasim's lock field opened at `since`): the wallpaper covers
+    /// the windows in `LOCK_FADE_IN` (10 ms: in effect a cut, which looked best), so the
+    /// lock comes up on the wallpaper rather than on the windows. No tracker
+    /// window (it isn't Omarchy's screensaver) and input doesn't end it; the lock coming
+    /// up does (`State::lock_surface_up`), or `LOCK_FADE_MAX` if it never does.
+    Lock { since: Instant },
 }
+
+/// How long the wallpaper takes to cover the windows as a lock takes hold: a 10 ms cut,
+/// done long before the lock is up, about 0.7 s after its field opens (Omarchy's lock
+/// waits for the screens to settle first). Still called the lock's fade in the code.
+pub const LOCK_FADE_IN: f64 = 0.01;
+/// A lock fade whose lock never came up gives the windows back after this long.
+pub const LOCK_FADE_MAX: f64 = 3.0;
 
 pub const FADE_IN: f64 = 2.5;
 /// Waking should be immediate: the screensaver and the wallpaper are the same simulation,
@@ -225,7 +238,25 @@ impl Saver {
                 let t = (now - since).as_secs_f64() / (FADE_OUT * from.max(0.05));
                 (from * (1.0 - t.clamp(0.0, 1.0)), t >= 1.0)
             }
+            Saver::Lock { since } => {
+                let t = (now - since).as_secs_f64();
+                (ease_in_out_sine(t / LOCK_FADE_IN), t >= LOCK_FADE_MAX)
+            }
         }
+    }
+
+    /// Omarchy's screensaver (not the lock's fade): it has the tracker window Omarchy's
+    /// idle service watches, and input ends it.
+    pub fn is_screensaver(&self) -> bool {
+        !matches!(self, Saver::Lock { .. })
+    }
+
+    /// The lock's fade, carrying on from wherever the screensaver had got to (the idle
+    /// timeout locking over it), so it never dips.
+    pub fn into_lock(self, now: Instant) -> Saver {
+        let (a, _) = self.opacity(now);
+        let t = LOCK_FADE_IN * (1.0 - 2.0 * a.clamp(0.0, 1.0)).acos() / std::f64::consts::PI;
+        Saver::Lock { since: now - Duration::from_secs_f64(t) }
     }
 }
 
@@ -852,11 +883,15 @@ impl State {
             return Err("the current theme isn't live".into());
         }
         if !self.outputs.iter().any(|o| o == screen) {
-            return Err(format!("no monitor called {} (see omasim status)", screen));
+            return Err(format!("no monitor called {} (see omasim status)", shown_name(screen)));
         }
         let drawing = config::SCREEN_KEYS.contains(&key);
         if !drawing && !ExportOptions::default().set(key, 0.0) {
             return self.set_option(key, value);
+        }
+        // Refused out of range, as the machine-wide one is (a saved value is clamped).
+        if key == "fps" && config::number(value).is_some_and(|v| !(1.0..=240.0).contains(&v)) {
+            return Err(fps_range_error(key));
         }
         let v = config::screen_value(key, value, drawing)
             .ok_or_else(|| format!("{} can't be {}", key, value))?;
@@ -953,9 +988,12 @@ impl State {
 
     /// How much of the wallpaper is hidden behind windows on a monitor: its own while screens
     /// are independent. Locked, no windows show: shading where they are would draw their
-    /// layout over the lock screen.
+    /// layout over the lock screen. Only once the lock is up, though: in the 0.7 s from
+    /// Omasim's lock field opening to the lock taking hold the windows still show, and
+    /// unshaded there the wallpaper brightened behind them just before the lock.
     pub fn window_shade_for(&self, screen: &str) -> f64 {
-        if self.saver.is_some() || self.locked {
+        let lock_showing = self.locked && (self.lock_up || self.above_lock == Some(true) || !self.lock_field_seen);
+        if self.saver.is_some_and(|s| s.is_screensaver()) || lock_showing {
             return 0.0;
         }
         self.config
@@ -984,7 +1022,7 @@ impl State {
             && !self.outputs.iter().any(|o| o == screen)
             && !(formation.is_none() && pinned)
         {
-            return Err(format!("no monitor called {} (there's {})", screen, self.outputs.join(", ")));
+            return Err(format!("no monitor called {} (there's {})", shown_name(screen), self.outputs.join(", ")));
         }
         let mut list = self.config.screen_formations.clone();
         list.retain(|(s, _)| s != screen);
@@ -1058,7 +1096,7 @@ impl State {
     /// own in omasim.toml.
     pub fn want_probe(&self) -> bool {
         self.config.follow_colors
-            && self.config.live_colors
+            && self.live_colors()
             && self.active()
             && !self.paused()
             && self.saver.is_none()
@@ -1072,12 +1110,19 @@ impl State {
                 .is_some_and(|p| p.palette().is_some())
     }
 
+    /// Live colours, as set, but never in performance mode: reading the screen behind every
+    /// window is the heaviest thing Omasim does besides drawing. The setting is kept, and
+    /// comes back with it as performance mode ends; it can't be changed meanwhile.
+    fn live_colors(&self) -> bool {
+        self.config.live_colors && !self.performance
+    }
+
     /// Whether windows' borders follow what's behind each of them: with live colours on,
     /// while the wallpaper draws, unless the formation has colours of its own in
     /// omasim.toml.
     fn behind_wanted(&self) -> bool {
         self.config.follow_colors
-            && self.config.live_colors
+            && self.live_colors()
             && self.active()
             && self.loaded.is_some()
             && !self
@@ -1135,24 +1180,37 @@ impl State {
     /// that failed to load after an update) it never opens, so the wallpaper stays under
     /// the lock and its own password field shows: the lock never goes fieldless.
     fn sync_lock_screen(&mut self) {
-        // Every 5 s (a socket call; a restarted shell has forgotten), the patched lock is told Omasim draws the lock
-        // screen, so its own surface shows a plain background rather than its picture:
-        // Hyprland draws the first frame of a lock before the layers above it, and that
-        // frame showed the picture. It lapses 90 s after the last call. Only the patched
-        // lock answers the call, which also says whether the lock is it.
+        // Every 5 s (a socket call; a restarted shell has forgotten), the patched lock is
+        // told Omasim draws the lock screen, so its own surface shows a plain background
+        // rather than its picture: Hyprland draws the first frame of a lock before the
+        // layers above it, and that frame showed the picture. It lapses 15 s after the
+        // last call, and `lock_screen` turned off says so at once. Only the patched lock
+        // answers the call, which also says whether the lock is it.
+        //
+        // Both calls go to their own threads (see `LockCalls`): the frame loop never waits
+        // on the shell, which is busiest just as the lock is made, when it held a frame for
+        // up to a quarter of a second. The answer to the shell's call arrives a moment
+        // later, for the next look; the rule is taken as set, and tried again if it wasn't.
         let refresh = self.lock_plugin_asked.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
         if self.config.lock_screen && !cfg!(test) && refresh {
             self.lock_plugin_asked = Some(Instant::now());
             let on = if self.active() { "1" } else { "0" };
-            self.lock_plugin_ok = crate::colors::shell_call(&["lock", "omasimDrawing", on]);
+            LockCalls::get().drawing(on);
+        } else if !self.config.lock_screen && !cfg!(test) && self.lock_plugin_asked.take().is_some() {
+            LockCalls::get().drawing("0");
+        }
+        if !cfg!(test) {
+            self.lock_plugin_ok = LockCalls::get().plugin_ok();
+            if LockCalls::get().rule_failed() {
+                self.above_lock = None;
+            }
         }
         let want = self.lock_rule_wanted();
         if self.above_lock == Some(want) || cfg!(test) {
             return;
         }
-        if crate::colors::hyprland_eval(&lock_rule(want)) {
-            self.above_lock = Some(want);
-        }
+        LockCalls::get().rule(want);
+        self.above_lock = Some(want);
     }
 
     /// The wallpaper goes over the lock once the patched lock's surface is up, showing the
@@ -1162,12 +1220,34 @@ impl State {
     /// missing for that frame (the background, or black, flashed); not lifted, it's drawn
     /// as ever. A patched lock that never says it's up (an older patch) has it 1.5 s after
     /// its field opened; a lock without that field (the stock one) never.
+    ///
+    /// Or as soon as the lock's fade covers the windows: the fade's overlay hides that
+    /// missing frame, and lifted ahead of the lock the live wallpaper is over its very
+    /// first frame (lifted only once the lock was up, that first frame showed the still,
+    /// a frame or two behind, and the wallpaper hitched there).
     fn lock_rule_wanted(&self) -> bool {
         self.config.lock_screen
             && self.active()
             && (self.lock_up
+                || (self.locked && self.lock_fade_covering())
                 || (self.lock_field_seen
                     && self.lock_woke.is_none_or(|t| t.elapsed() >= Duration::from_millis(1500))))
+    }
+
+    /// The lock's fade (`Saver::Lock`) has the windows covered.
+    pub fn lock_fade_covering(&self) -> bool {
+        matches!(self.saver, Some(Saver::Lock { since }) if since.elapsed().as_secs_f64() >= LOCK_FADE_IN)
+    }
+
+    /// Each frame while a lock is about: the wallpaper goes over the lock as the lock's
+    /// fade covers the windows (see `lock_rule_wanted`), and back if the fade gave up.
+    /// Costs nothing unless that changes (the calls themselves go to their own threads).
+    pub fn lock_frame(&mut self) {
+        if self.config.lock_screen
+            && (self.saver.is_some_and(|s| !s.is_screensaver()) || self.above_lock == Some(true) || self.lock_field_seen)
+        {
+            self.sync_lock_screen();
+        }
     }
 
     /// The patched lock's surface is up: the wallpaper goes over it.
@@ -1175,6 +1255,12 @@ impl State {
         if self.lock_field_seen {
             self.lock_up = true;
             self.sync_lock_screen();
+            // The lock is up over the fade's overlay, and the wallpaper goes over the lock.
+            // At once: the overlay, under the lock, gets no frame callbacks from Hyprland,
+            // and it paces the frames, so kept on it froze the wallpaper until it went.
+            if self.saver.is_some_and(|s| !s.is_screensaver()) {
+                self.end_screensaver();
+            }
         }
     }
 
@@ -1184,13 +1270,23 @@ impl State {
     /// the layers lifted above it): the patched lock shows this still there, so that frame
     /// is the wallpaper as it was rather than a flash of the plain background. Asked for 2 s,
     /// so a screen that comes back later doesn't make one for a lock long taken.
+    ///
+    /// The lock takes hold about 0.7 s after its field opens, and the wallpaper moves on
+    /// meanwhile: a still made only as the field opened put the formation back where it
+    /// was for a moment. So until the lock is up a fresh one comes every
+    /// `LOCK_STILL_EVERY`, each numbered apart (the lock's number times 100, plus the step).
     pub fn lock_still_wanted(&self, _screen: &str, made: u64) -> Option<u64> {
-        (self.lock_plugin_ok
-            && self.config.lock_screen
-            && self.active()
-            && made != self.lock_still_seq
-            && self.lock_still_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)))
-        .then_some(self.lock_still_seq)
+        let at = self.lock_still_at?;
+        let elapsed = at.elapsed();
+        if !(self.lock_plugin_ok && self.config.lock_screen && self.active())
+            || self.lock_up
+            || elapsed >= Duration::from_secs(2)
+        {
+            return None;
+        }
+        let step = (elapsed.as_millis() / LOCK_STILL_EVERY.as_millis()) as u64;
+        let seq = self.lock_still_seq * 100 + step;
+        (made != seq).then_some(seq)
     }
 
     /// One of the lock screen plugin's field panels opened or closed (see `lock_fields`). Opening:
@@ -1213,11 +1309,22 @@ impl State {
         if first {
             self.lock_woke = Some(Instant::now());
             self.locked = true;
-            if self.saver.is_some() {
+            // Omasim's lock: the wallpaper covers the windows (a 10 ms cut) as the lock takes hold
+            // (going on from the screensaver if it was up). Any other lock: as before, the
+            // screensaver ends at once.
+            let fade = self.config.lock_screen && self.lock_plugin_ok && self.active() && !self.performance_still();
+            if fade && !self.lock_up {
+                let now = Instant::now();
+                self.saver = Some(match self.saver {
+                    Some(s) => s.into_lock(now),
+                    None => Saver::Lock { since: now },
+                });
+                self.saver_started = None;
+            } else if self.saver.is_some() {
                 self.end_screensaver();
             }
             if self.config.lock_screen
-                && self.above_lock == Some(true)
+                && (self.above_lock == Some(true) || self.lock_plugin_ok)
                 && matches!(
                     self.owe_reason.as_str(),
                     "locked" | "display-off" | "fullscreen"
@@ -1272,6 +1379,12 @@ impl State {
             }
             _ => self.live_candidate = Some(p),
         }
+    }
+
+    /// Whether the session should stay awake: media playing with `video_force_wake` on.
+    /// Not once locked: a video left playing behind the lock doesn't keep the screens on.
+    pub fn stay_awake(&self, playing: bool) -> bool {
+        self.config.video_force_wake && playing && !self.locked
     }
 
     pub fn performance_still(&self) -> bool {
@@ -1856,6 +1969,7 @@ impl State {
                 "match_window_colors" => self.config.follow_colors = *v != 0.0,
                 "live_colors" => self.config.live_colors = *v != 0.0,
                 "pause_blur" => self.config.pause_blur = *v != 0.0,
+                "video_force_wake" => self.config.video_force_wake = *v != 0.0,
                 "lock_screen" => self.config.lock_screen = *v != 0.0,
                 "window_opacity" => self.config.window_shade = *v,
                 "particle_shape" => self.config.square = *v != 0.0,
@@ -2933,6 +3047,7 @@ impl State {
                 | "match_window_colors"
                 | "live_colors"
                 | "pause_blur"
+                | "video_force_wake"
                 | "lock_screen"
                 | "performance_keep_moving",
                 "true",
@@ -2942,6 +3057,7 @@ impl State {
                 | "match_window_colors"
                 | "live_colors"
                 | "pause_blur"
+                | "video_force_wake"
                 | "lock_screen"
                 | "performance_keep_moving",
                 "false",
@@ -2951,6 +3067,7 @@ impl State {
                 | "match_window_colors"
                 | "live_colors"
                 | "pause_blur"
+                | "video_force_wake"
                 | "lock_screen"
                 | "performance_keep_moving",
                 _,
@@ -2960,10 +3077,7 @@ impl State {
         let consts_before = self.config.for_export(name).consts;
         match key {
             "fps" | "performance_fps" if !(1.0..=240.0).contains(&v) => {
-                return Err(format!(
-                    "{} is from 1 to 240 (it's a cap: frames follow the display, so 60 Hz gives 60, 30, 20, 15 …)",
-                    key
-                ));
+                return Err(fps_range_error(key));
             }
             "fps" => {
                 self.live_global.insert(key.into(), v);
@@ -2974,10 +3088,14 @@ impl State {
             "brightness_floor" => {
                 self.live_global.insert(key.into(), v.clamp(0.0, 1.0));
             }
+            "live_colors" if self.performance => {
+                return Err("live colours are off in performance mode: they can be changed again once it ends".into());
+            }
             "dim_with_brightness"
             | "match_window_colors"
             | "live_colors"
             | "pause_blur"
+            | "video_force_wake"
             | "lock_screen"
             | "performance_keep_moving" => {
                 self.live_global
@@ -3400,7 +3518,10 @@ impl State {
             "performance_sharpness": self.config.performance_scale,
             "match_window_colors": self.config.follow_colors,
             "live_colors": self.config.live_colors,
+            "live_colors_locked": self.performance,
             "pause_blur": self.config.pause_blur,
+            "video_force_wake": self.config.video_force_wake,
+            "media_playing": MediaWatch::get().playing(),
             "lock_screen": self.config.lock_screen,
             // The shell's lock is Omasim's patched one (omasim lock-screen on).
             "lock_plugin": self.lock_plugin_ok,
@@ -3408,7 +3529,7 @@ impl State {
             "locked": self.locked,
             "window_opacity": self.config.window_shade,
             "particle_shape": if self.config.square { "square" } else { "circle" },
-            "screensaver": self.saver.is_some(),
+            "screensaver": self.saver.is_some_and(|s| s.is_screensaver()),
             "elapsed_ms": self.anim_ms,
             "interval": self.config.interval,
             "held": self.held.is_some(),
@@ -3713,6 +3834,8 @@ impl State {
             if !self.config.performance_motion {
                 self.end_screensaver();
             }
+            // Live colours stop with it (see `live_colors`): borders get Hyprland's own back.
+            self.sync_behind();
         } else {
             self.end_performance_still();
             self.poll_owe();
@@ -3770,6 +3893,7 @@ impl State {
     /// Every half second: backlight, theme changes, rotation, and (every other call
     /// pair) owe's pause policy.
     pub fn tick(&mut self, n: u64) {
+        MediaWatch::get().want(self.config.video_force_wake);
         self.children
             .retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
         self.scan_apps();
@@ -3874,12 +3998,21 @@ impl State {
             self.lock_field_seen = false;
             self.lock_up = false;
             self.sync_lock_screen();
+            // The lock's stills are done with: tens of megabytes of /run, which is memory.
+            if self.lock_still_at.take().is_some() && !cfg!(test) {
+                std::thread::spawn(remove_lock_stills);
+            }
         }
         let waking = fresh && owe_locked;
         let b = |k: &str| b(k) && !(waking && k == "monitors_off");
         // With the wallpaper drawn above the lock screen, locking doesn't pause it (nor
         // does a fullscreen window, hidden under the lock); displays going off still do.
-        let drawn_on_lock = self.locked && self.config.lock_screen && self.above_lock == Some(true);
+        // That includes the 0.7 s from Omasim's lock field opening to the lock taking
+        // hold: the desktop still shows meanwhile, and paused there the wallpaper froze
+        // just before the lock came up (and made no fresh stills for it).
+        let drawn_on_lock = self.locked
+            && self.config.lock_screen
+            && (self.above_lock == Some(true) || (self.lock_field_seen && self.lock_plugin_ok));
         self.owe_reason = if self.locked && !drawn_on_lock {
             "locked"
         } else if b("monitors_off") {
@@ -3899,8 +4032,11 @@ impl State {
         }
         .into();
         // Locking or turning the displays off ends the screensaver at once.
+        let lock_fade = self.saver.is_some_and(|s| !s.is_screensaver());
         if self.saver.is_some()
-            && (self.locked || self.owe_reason == "locked" || self.owe_reason == "display-off")
+            && (self.owe_reason == "display-off"
+                || (!lock_fade && (self.locked || self.owe_reason == "locked"))
+                || (lock_fade && !self.locked))
         {
             self.end_screensaver();
         }
@@ -3983,6 +4119,160 @@ fn clock_seed() -> f64 {
 /// The layer rule that draws the wallpaper, and the lock screen plugin's password field
 /// above it, over the lock screen (`above_lock = 1`: drawn, never given input), or turns
 /// it off. Named, so switching it again replaces it rather than adding another.
+/// How often a screen makes a fresh still for the lock while it takes hold (see
+/// `State::lock_still_wanted`): each costs well under 10 ms of the frame loop.
+const LOCK_STILL_EVERY: Duration = Duration::from_millis(100);
+
+/// The lock screen's socket calls, made off the frame loop (see `State::sync_lock_screen`),
+/// each kind on its own thread so a slow shell never holds up the rule: Hyprland's
+/// above-lock rule, in the order asked; and the patched lock's `omasimDrawing`, whose
+/// answer says the lock is Omasim's.
+struct LockCalls {
+    drawing: std::sync::mpsc::Sender<&'static str>,
+    rule: std::sync::mpsc::Sender<bool>,
+    plugin_ok: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rule_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LockCalls {
+    fn get() -> &'static LockCalls {
+        static CALLS: std::sync::OnceLock<LockCalls> = std::sync::OnceLock::new();
+        CALLS.get_or_init(|| {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let plugin_ok = std::sync::Arc::new(AtomicBool::new(false));
+            let rule_failed = std::sync::Arc::new(AtomicBool::new(false));
+            let (drawing, rx) = std::sync::mpsc::channel::<&'static str>();
+            let ok = plugin_ok.clone();
+            std::thread::spawn(move || {
+                let mut known = PluginOk::default();
+                for on in rx {
+                    let answer = crate::colors::shell_answer(&["lock", "omasimDrawing", on]);
+                    ok.store(known.answer(answer), Ordering::Relaxed);
+                }
+            });
+            let (rule, rx) = std::sync::mpsc::channel::<bool>();
+            let failed = rule_failed.clone();
+            std::thread::spawn(move || {
+                for want in rx {
+                    if !crate::colors::hyprland_eval(&lock_rule(want)) {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+            LockCalls { drawing, rule, plugin_ok, rule_failed }
+        })
+    }
+    fn drawing(&self, on: &'static str) {
+        let _ = self.drawing.send(on);
+    }
+    fn rule(&self, want: bool) {
+        let _ = self.rule.send(want);
+    }
+    fn plugin_ok(&self) -> bool {
+        self.plugin_ok.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Whether a rule call failed since last asked (the next look sets it again).
+    fn rule_failed(&self) -> bool {
+        self.rule_failed.swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// A name as an error message shows it: cut at 64 characters, so a long one doesn't fill
+/// the answer.
+fn shown_name(name: &str) -> String {
+    match name.char_indices().nth(64) {
+        Some((i, _)) => format!("{}…", &name[..i]),
+        None => name.to_string(),
+    }
+}
+
+fn fps_range_error(key: &str) -> String {
+    format!("{} is from 1 to 240 (it's a cap: frames follow the display, so 60 Hz gives 60, 30, 20, 15 …)", key)
+}
+
+/// What the `omasimDrawing` answers say: the last real answer, so one the shell was too
+/// busy to give in time (it's busiest just as a lock is made) doesn't read as "not
+/// Omasim's lock"; two missed in a row (10 s: the shell gone) do.
+#[derive(Default)]
+struct PluginOk {
+    ok: bool,
+    missed: u32,
+}
+
+impl PluginOk {
+    fn answer(&mut self, answer: Option<bool>) -> bool {
+        match answer {
+            Some(ok) => {
+                self.ok = ok;
+                self.missed = 0;
+            }
+            None => {
+                self.missed += 1;
+                if self.missed >= 2 {
+                    self.ok = false;
+                }
+            }
+        }
+        self.ok
+    }
+}
+
+/// Whether media is playing (`portal::MediaBus`), looked at every 3 s on its own thread
+/// while `video_force_wake` wants it, so the event loop never waits on the bus or a
+/// player. Not looking, it reads as not playing.
+pub struct MediaWatch {
+    want: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    playing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl MediaWatch {
+    pub fn get() -> &'static MediaWatch {
+        static WATCH: std::sync::OnceLock<MediaWatch> = std::sync::OnceLock::new();
+        WATCH.get_or_init(|| {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let want = std::sync::Arc::new(AtomicBool::new(false));
+            let playing = std::sync::Arc::new(AtomicBool::new(false));
+            let (w, p) = (want.clone(), playing.clone());
+            if !cfg!(test) {
+                std::thread::spawn(move || {
+                    // One connection kept between looks; none held while it isn't wanted.
+                    let mut bus = None;
+                    loop {
+                        let now = if w.load(Ordering::Relaxed) {
+                            // Answers come from any program on the bus: should reading one
+                            // ever panic, it counts as not playing, on a new connection,
+                            // rather than leaving the last answer (perhaps playing) stuck.
+                            let b = bus.get_or_insert_with(crate::portal::MediaBus::new);
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.playing())) {
+                                Ok(r) => r.unwrap_or(false),
+                                Err(_) => {
+                                    bus = None;
+                                    false
+                                }
+                            }
+                        } else {
+                            bus = None;
+                            false
+                        };
+                        p.store(now, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                });
+            }
+            MediaWatch { want, playing }
+        })
+    }
+    fn want(&self, on: bool) {
+        self.want.store(on, std::sync::atomic::Ordering::Relaxed);
+        if !on {
+            self.playing.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    pub fn playing(&self) -> bool {
+        self.playing.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 pub fn lock_rule(on: bool) -> String {
     format!(
         "hl.layer_rule({{ name = 'omasim-above-lock', enabled = {on}, match = {{ namespace = '^(omasim|omasim-lock-field|omasim-lock-focus)$' }}, above_lock = 1 }})"
@@ -4018,24 +4308,89 @@ fn options_json(o: &ExportOptions) -> Value {
     })
 }
 
-/// Writes a screen's lock still (RGBA8, see `State::lock_still_wanted`) to the session's
+/// An uncompressed 32-bit BMP of BGRA8 pixels, top row first as the GPU gives them
+/// (written bottom row first, as BMP keeps them).
+fn write_bmp(mut out: impl std::io::Write, bgra: &[u8], w: u32, h: u32) -> std::io::Result<()> {
+    let row = w as usize * 4;
+    if bgra.len() != row * h as usize {
+        return Err(std::io::Error::other("wrong size"));
+    }
+    // A BMP's sizes are 32-bit: a picture past them is refused, never written wrong.
+    let too_big = || std::io::Error::other("too big for a BMP");
+    let data = u32::try_from(row * h as usize).map_err(|_| too_big())?;
+    let total = data.checked_add(54).ok_or_else(too_big)?;
+    let (wi, hi) = (i32::try_from(w).map_err(|_| too_big())?, i32::try_from(h).map_err(|_| too_big())?);
+    let mut head = Vec::with_capacity(54);
+    head.extend_from_slice(b"BM");
+    head.extend_from_slice(&total.to_le_bytes());
+    head.extend_from_slice(&0u32.to_le_bytes());
+    head.extend_from_slice(&54u32.to_le_bytes());
+    head.extend_from_slice(&40u32.to_le_bytes());
+    head.extend_from_slice(&wi.to_le_bytes());
+    head.extend_from_slice(&hi.to_le_bytes());
+    head.extend_from_slice(&1u16.to_le_bytes());
+    head.extend_from_slice(&32u16.to_le_bytes());
+    head.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB: Qt reads it opaque
+    head.extend_from_slice(&data.to_le_bytes());
+    head.extend_from_slice(&[0u8; 16]);
+    out.write_all(&head)?;
+    for r in bgra.chunks_exact(row).rev() {
+        out.write_all(r)?;
+    }
+    out.flush()
+}
+
+/// Where the lock's stills go: `$XDG_RUNTIME_DIR/omasim` (the patched lock takes them only
+/// from there), made 0700 if it isn't there, and used only if it's this user's alone: a
+/// link, someone else's folder or one others can reach is refused.
+fn lock_still_dir() -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let run = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty())?);
+    if !is_private(&run) {
+        return None;
+    }
+    let dir = run.join("omasim");
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+    is_private(&dir).then_some(dir)
+}
+
+/// Writes a screen's lock still (BGRA8, see `State::lock_still_wanted`) to the session's
 /// runtime folder and hands it to the patched lock. Runs on its own thread.
 pub fn send_lock_still(screen: &str, seq: u64, px: &[u8], w: u32, h: u32) {
-    let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(|d| std::path::PathBuf::from(d).join("omasim")) else {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(dir) = lock_still_dir() else {
         return;
     };
     let safe: String = screen.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    let path = dir.join(format!("lock-{}.png", safe));
-    let tmp = dir.join(format!(".lock-{}.png.tmp", safe));
-    let written = std::fs::create_dir_all(&dir).is_ok()
-        && std::fs::File::create(&tmp).ok().is_some_and(|f| {
-            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
-            enc.set_color(png::ColorType::Rgba);
-            enc.set_depth(png::BitDepth::Eight);
-            enc.set_compression(png::Compression::Fast);
-            enc.write_header().and_then(|mut wr| wr.write_image_data(px)).is_ok()
-        })
-        && std::fs::rename(&tmp, &path).is_ok();
+    // Stills come every 100 ms while the lock takes hold, each written on its own thread:
+    // one finishing after a newer one is dropped, and each writes its own temporary file.
+    // The check that it's still the newest and its rename into place are done together.
+    static LATEST: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
+    let newest = || LATEST.lock().is_ok_and(|m| m.get(&safe).is_none_or(|&last| seq >= last));
+    if !newest() {
+        return;
+    }
+    // An uncompressed BMP: the GPU's pixels are already in its byte order, so it's written
+    // in a few milliseconds and the lock reads it as fast. A PNG took a few hundred to
+    // compress and decode, and the lock came up on a still that far behind the wallpaper.
+    let path = dir.join(format!("lock-{}.bmp", safe));
+    let tmp = dir.join(format!(".lock-{}-{}.bmp.tmp", safe, seq));
+    const O_NOFOLLOW: i32 = 0o400000;
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
+        .open(&tmp)
+        .ok()
+        .is_some_and(|f| write_bmp(std::io::BufWriter::with_capacity(1 << 20, f), px, w, h).is_ok())
+        && LATEST.lock().is_ok_and(|mut m| {
+            if m.get(&safe).is_some_and(|&last| seq < last) {
+                return false;
+            }
+            m.insert(safe.clone(), seq);
+            std::fs::rename(&tmp, &path).is_ok()
+        });
     if written {
         let url = format!("file://{}?v={}", path.display(), seq);
         crate::colors::shell_call(&["lock", "omasimStill", screen, &url]);
@@ -4044,9 +4399,83 @@ pub fn send_lock_still(screen: &str, seq: u64, px: &[u8], w: u32, h: u32) {
     }
 }
 
+/// Removes the lock's stills once it's unlocked: tens of megabytes in /run, which is
+/// memory. The next lock writes fresh ones before it's up. Only Omasim's own still files
+/// (regular files, by name), never what a link points to.
+pub fn remove_lock_stills() {
+    let Some(dir) = lock_still_dir() else {
+        return;
+    };
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for e in rd.flatten().take(1000) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ours = (name.starts_with("lock-") && name.ends_with(".bmp"))
+            || (name.starts_with(".lock-") && name.ends_with(".bmp.tmp"));
+        if ours && std::fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_file()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Media playing keeps the session awake, unless turned off or once locked.
+    #[test]
+    fn playing_media_keeps_the_session_awake() {
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        assert!(s.config.video_force_wake, "on by default");
+        assert!(s.stay_awake(true));
+        assert!(!s.stay_awake(false), "nothing playing");
+        s.locked = true;
+        assert!(!s.stay_awake(true), "not behind the lock");
+        s.locked = false;
+        s.set_option("video_force_wake", "false").unwrap();
+        assert!(!s.stay_awake(true), "turned off");
+        assert!(s.set_option("video_force_wake", "maybe").is_err());
+    }
+
+    /// Performance mode turns live colours off and keeps them from being changed; the
+    /// setting itself is kept and comes back as it ends.
+    #[test]
+    fn performance_mode_locks_live_colors_off() {
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        s.config.live_colors = true;
+        assert!(s.live_colors());
+        s.set_performance(true);
+        assert!(!s.live_colors(), "off in performance mode");
+        assert!(!s.behind_wanted() && !s.want_probe());
+        let err = s.set_option("live_colors", "false").expect_err("locked meanwhile");
+        assert!(err.contains("performance mode"), "{err}");
+        assert!(s.config.live_colors, "the setting is kept");
+        s.set_performance(false);
+        assert!(s.live_colors(), "back as it ends");
+    }
+
+    /// The lock's still is a BMP Qt reads: its header, and rows bottom first.
+    #[test]
+    fn lock_stills_are_bmps() {
+        // 2x2: top row blue then green, bottom row red then white (BGRA).
+        let px = [255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 255, 255, 255, 0];
+        let mut out = vec![];
+        write_bmp(&mut out, &px, 2, 2).unwrap();
+        assert_eq!(out.len(), 54 + 16);
+        assert_eq!(&out[..2], b"BM");
+        assert_eq!(u32::from_le_bytes(out[2..6].try_into().unwrap()), 70);
+        assert_eq!(u32::from_le_bytes(out[10..14].try_into().unwrap()), 54);
+        assert_eq!(i32::from_le_bytes(out[18..22].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(out[28..30].try_into().unwrap()), 32);
+        assert_eq!(&out[54..62], &px[8..16], "bottom row first");
+        assert_eq!(&out[62..70], &px[0..8]);
+        assert!(write_bmp(&mut vec![], &px[..12], 2, 2).is_err(), "short: refused");
+    }
 
     #[test]
     fn files_sort_by_number() {
@@ -4090,6 +4519,109 @@ mod tests {
         assert!(h.opacity(t0 + Duration::from_secs_f64(FADE_OUT * 0.5)).1);
     }
 
+    /// Locking with Omasim's lock fades the wallpaper in over the windows: quickly (done
+    /// before the lock takes hold), going on from the screensaver without a dip, and
+    /// giving the windows back if the lock never comes.
+    #[test]
+    fn the_lock_fades_in_like_the_screensaver() {
+        let t0 = Instant::now();
+        let l = Saver::Lock { since: t0 };
+        assert!(l.opacity(t0).0 < 0.01);
+        assert!((l.opacity(t0 + Duration::from_secs_f64(LOCK_FADE_IN)).0 - 1.0).abs() < 1e-9);
+        assert!(!l.opacity(t0 + Duration::from_secs(1)).1, "kept while the lock comes up");
+        assert!(l.opacity(t0 + Duration::from_secs_f64(LOCK_FADE_MAX)).1, "no lock: given up");
+        assert!(!l.is_screensaver() && Saver::In { since: t0 }.is_screensaver());
+        // The screensaver halfway in carries on from there.
+        let half = Saver::In { since: t0 };
+        let now = t0 + Duration::from_secs_f64(FADE_IN / 2.0);
+        let (a, _) = half.opacity(now);
+        let (b, _) = half.into_lock(now).opacity(now);
+        assert!((a - b).abs() < 1e-6, "no dip: {a} -> {b}");
+    }
+
+    /// The lock's fade starts with Omasim's lock field, keeps the windows shaded (the
+    /// overlay covers them), and ends as the lock comes up.
+    #[test]
+    fn the_lock_fade_ends_when_the_lock_is_up() {
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        s.config.lock_screen = true;
+        s.lock_plugin_ok = true;
+        s.lock_panel_changed(true);
+        assert!(matches!(s.saver, Some(Saver::Lock { .. })), "fading in over the windows");
+        assert!(!s.lock_rule_wanted(), "not over the lock while the windows still show");
+        s.saver = Some(Saver::Lock { since: Instant::now() - Duration::from_secs_f64(LOCK_FADE_IN) });
+        assert!(s.lock_rule_wanted(), "the fade covers the windows: over the lock ahead of it");
+        s.saver = None;
+        s.lock_woke = Some(Instant::now());
+        assert!(!s.lock_rule_wanted(), "the fade gave up with no lock: back under");
+        s.saver = Some(Saver::Lock { since: Instant::now() });
+        s.lock_surface_up();
+        assert!(s.saver.is_none(), "the lock is up: the fade is done with");
+        // Not Omasim's lock: no fade.
+        s.lock_field_seen = false;
+        s.lock_up = false;
+        s.lock_fields = 0;
+        s.lock_plugin_ok = false;
+        s.lock_panel_changed(true);
+        assert!(s.saver.is_none());
+    }
+
+    /// After unlock, or a lock cancelled before its surface, the
+    /// wallpaper must not be lifted over the desktop by a Lock fade still on the books.
+    /// State as poll_owe's unlock block leaves it just before it calls sync_lock_screen.
+    #[test]
+    fn unlock_puts_the_wallpaper_back_under() {
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        s.config.lock_screen = true;
+        s.lock_plugin_ok = true;
+        s.lock_panel_changed(true);
+        s.saver = Some(Saver::Lock { since: Instant::now() - Duration::from_secs_f64(LOCK_FADE_IN) });
+        assert!(s.lock_rule_wanted(), "locking, fade covers: lifted (as designed)");
+        // Unlock during the fade: fields close, owe says unlocked.
+        s.lock_panel_changed(false);
+        s.locked = false;
+        s.lock_fields = 0;
+        s.lock_field_seen = false;
+        s.lock_up = false;
+        assert!(!s.lock_rule_wanted(), "unlocked: the rule must be off (saver still Lock: {:?})", s.saver);
+    }
+
+    /// One timed-out `omasimDrawing` answer keeps the last good one, so the lock
+    /// still fades and makes stills; two missed in a row, or a real "no", don't.
+    #[test]
+    fn one_slow_shell_answer_keeps_the_lock_handling() {
+        let tmp = tempdir::TempDir::new();
+        let sock = tmp.0.join("s.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let c = l.accept();
+            std::thread::sleep(Duration::from_secs(3));
+            drop(c);
+        });
+        let answer = crate::colors::shell_answer_at(&sock, &["lock", "omasimDrawing", "1"]);
+        h.join().unwrap();
+        assert_eq!(answer, None, "timed out: no answer, not a no");
+        let mut known = PluginOk::default();
+        assert!(known.answer(Some(true)));
+        let ok = known.answer(answer);
+        assert!(ok, "one missed answer keeps the last good one");
+        let Some((_t, mut s)) = theme_state() else {
+            return;
+        };
+        s.config.lock_screen = true;
+        s.lock_plugin_ok = ok;
+        s.lock_panel_changed(true);
+        assert!(matches!(s.saver, Some(Saver::Lock { .. })), "fades");
+        assert!(s.lock_still_wanted("DP-1", 0).is_some(), "makes stills");
+        assert!(!known.answer(None), "two missed in a row: the shell's gone");
+        assert!(known.answer(Some(true)));
+        assert!(!known.answer(Some(false)), "a real no is believed at once");
+    }
+
     #[test]
     fn private_folders_are_checked() {
         use std::os::unix::fs::PermissionsExt;
@@ -4129,7 +4661,9 @@ mod tests {
 
     #[test]
     fn a_shown_name_two_formations_share_picks_neither() {
-        let Some((_tmp, mut s)) = theme_state() else { return };
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
         s.reload();
         let star = s.exports.iter().find(|f| export::stem(f).ends_with("star-tunnel")).cloned().unwrap();
         // A hand-made copy keeping its @name.
@@ -4516,6 +5050,62 @@ mod tests {
     }
 
     /// Every setting a monitor can have of its own, set on one of two monitors showing the
+    /// The man page (extras/omasim.1) names every formation setting and every key
+    /// config.toml reads, and marks with * each that `omasim set` takes.
+    #[test]
+    fn man_page_covers_the_settings() {
+        let man = include_str!("../../extras/omasim.1");
+        let word = |k: &str| {
+            man.match_indices(k).any(|(i, _)| {
+                let ok = |c: Option<char>| !c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                ok(man[..i].chars().next_back()) && ok(man[i + k.len()..].chars().next())
+            })
+        };
+        // config.toml's keys, as parse_onto matches them (a retired one is skipped).
+        let src = include_str!("config.rs");
+        let body = &src[src.find("fn parse_onto").unwrap()..];
+        let body = &body[..body[1..].find("\n    pub fn ").or(body[1..].find("\n    fn ")).unwrap()];
+        let mut keys: Vec<&str> = body
+            .match_indices("(\"")
+            .filter_map(|(i, _)| body[i + 2..].split_once('"').map(|(k, _)| k))
+            .filter(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+            .filter(|k| *k != "particles")
+            .collect();
+        keys.sort();
+        keys.dedup();
+        assert!(keys.len() > 20, "{keys:?}");
+        let formation: Vec<String> = ExportOptions::default().pairs().into_iter().map(|(n, _)| n.to_string()).collect();
+        let missing: Vec<_> = keys.iter().map(|k| k.to_string()).chain(formation).filter(|k| !word(k)).collect();
+        assert!(missing.is_empty(), "not in extras/omasim.1: {missing:?}");
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        // "1" is a value every key either takes or refuses for itself (a range, true or
+        // false, circle or square); a key `set` doesn't know says so whatever the value.
+        let takes = |s: &mut State, k: &str| s.set_option(k, "1").map_or_else(|e| !e.contains("unknown setting"), |_| true);
+        let unmarked: Vec<_> = keys
+            .iter()
+            .filter(|k| takes(&mut s, k) && !man.contains(&format!(".BR {} *", k)))
+            .collect();
+        assert!(unmarked.is_empty(), "omasim set takes these, but extras/omasim.1 doesn't mark them *: {unmarked:?}");
+    }
+
+    /// A monitor's frame rate is refused out of range, as the machine-wide one is.
+    #[test]
+    fn a_screens_fps_is_refused_out_of_range() {
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        s.outputs = vec!["DP-2".into(), "DP-3".into()];
+        s.command("screens independent");
+        for bad in ["0", "241", "0.5"] {
+            let e = s.set_screen_option("DP-2", "fps", bad).unwrap_err();
+            assert!(e.contains("from 1 to 240"), "{bad}: {e}");
+        }
+        assert!(s.set_screen_option("DP-2", "fps", "20").is_ok());
+        assert_eq!(s.fps_for("DP-2"), 20.0);
+    }
+
     /// same formation: it changes there and nowhere else, unless screens are shared.
     #[test]
     fn each_monitor_keeps_its_own_settings_unless_shared() {
@@ -4694,6 +5284,34 @@ mod tests {
         assert!(s.lock_rule_wanted(), "an older patch still gets the wallpaper");
         s.config.lock_screen = false;
         assert!(!s.lock_rule_wanted(), "lock_screen off: never");
+    }
+
+    /// The lock's still is fresh when the lock takes hold: a new one every 100 ms from the
+    /// field opening until the lock is up, none after, and none from a lock long taken.
+    #[test]
+    fn lock_stills_stay_fresh_until_the_lock_is_up() {
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        s.config.lock_screen = true;
+        s.lock_plugin_ok = true;
+        assert_eq!(s.lock_still_wanted("DP-1", 0), None, "no lock: no still");
+        s.lock_panel_changed(true);
+        let first = s.lock_still_wanted("DP-1", 0).expect("one as the field opens");
+        assert_eq!(s.lock_still_wanted("DP-1", first), None, "made: not again at once");
+        s.lock_still_at = Some(Instant::now() - Duration::from_millis(320));
+        let later = s.lock_still_wanted("DP-1", first).expect("a fresh one 100 ms on");
+        assert!(later > first, "numbered after the last");
+        assert_eq!(s.lock_still_wanted("DP-1", later), None);
+        s.lock_surface_up();
+        s.lock_still_at = Some(Instant::now() - Duration::from_millis(700));
+        assert_eq!(s.lock_still_wanted("DP-1", later), None, "the lock is up: no more");
+        s.lock_up = false;
+        s.lock_still_at = Some(Instant::now() - Duration::from_secs(3));
+        assert_eq!(s.lock_still_wanted("DP-1", later), None, "a lock long taken: none");
+        s.lock_still_at = Some(Instant::now());
+        s.lock_plugin_ok = false;
+        assert_eq!(s.lock_still_wanted("DP-1", later), None, "not Omasim's lock: none");
     }
 
     #[test]
@@ -5342,7 +5960,9 @@ mod tests {
 
     #[test]
     fn slow_frames_count_against_the_formation_drawn() {
-        let Some((_tmp, mut s)) = theme_state() else { return };
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
         let current = s.exports[s.index].clone();
         let pinned = s.exports.iter().find(|f| **f != current).unwrap().clone();
         let stem = export::stem(&pinned).to_string();
@@ -5362,7 +5982,9 @@ mod tests {
 
     #[test]
     fn an_unplugged_monitor_can_be_put_back_on_the_rotation() {
-        let Some((_tmp, mut s)) = theme_state() else { return };
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
         let f = export::stem(&s.exports[0]).to_string();
         for c in [&mut s.file_config, &mut s.config] {
             c.mirror = false;

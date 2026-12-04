@@ -212,6 +212,10 @@ pub fn next_id() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// What to do when no GPU can be used: almost always a missing Vulkan driver.
+pub const DRIVER_HINT: &str =
+    "install your GPU's Vulkan driver: vulkan-radeon for AMD, vulkan-intel for Intel, nvidia-utils for NVIDIA";
+
 fn err(what: &str) -> impl Fn(vk::Result) -> String + '_ {
     move |e| format!("{}: {}", what, e)
 }
@@ -297,13 +301,13 @@ fn gpus_with_displays() -> std::collections::BTreeSet<String> {
 /// Whether each can present to the desktop isn't checked: that needs its Wayland display.
 pub fn list() -> Result<Vec<GpuInfo>> {
     unsafe {
-        let entry = ash::Entry::load().map_err(|e| format!("can't load Vulkan: {}", e))?;
+        let entry = ash::Entry::load().map_err(|e| format!("can't load Vulkan: {} ({})", e, DRIVER_HINT))?;
         let app = vk::ApplicationInfo::default()
             .application_name(c"omasim")
             .api_version(vk::API_VERSION_1_3);
         let instance = entry
             .create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
-            .map_err(err("vkCreateInstance"))?;
+            .map_err(|e| format!("vkCreateInstance: {} ({})", e, DRIVER_HINT))?;
         let found = candidates(&instance, None, None);
         instance.destroy_instance(None);
         Ok(found?.into_iter().map(|(g, _, _)| g).collect())
@@ -471,7 +475,7 @@ impl Gpu {
     /// (unplugged, its driver gone) falls back to "auto", with a warning.
     pub fn with_choice(display: Option<*mut c_void>, choice: &str) -> Result<Rc<Gpu>> {
         unsafe {
-            let entry = ash::Entry::load().map_err(|e| format!("can't load Vulkan: {}", e))?;
+            let entry = ash::Entry::load().map_err(|e| format!("can't load Vulkan: {} ({})", e, DRIVER_HINT))?;
             let app = vk::ApplicationInfo::default()
                 .application_name(c"omasim")
                 .api_version(vk::API_VERSION_1_3);
@@ -487,7 +491,7 @@ impl Gpu {
                         .enabled_extension_names(&exts),
                     None,
                 )
-                .map_err(err("vkCreateInstance"))?;
+                .map_err(|e| format!("vkCreateInstance: {} ({})", e, DRIVER_HINT))?;
             let surface_i = display.map(|_| khr::surface::Instance::new(&entry, &instance));
             let wayland_i = display.map(|_| khr::wayland_surface::Instance::new(&entry, &instance));
 
@@ -496,7 +500,7 @@ impl Gpu {
             if choice != AUTO && !all.iter().any(|g| g.id == choice || g.model == choice) {
                 eprintln!("omasim: no GPU {} here; choosing one automatically", choice);
             }
-            let k = choose(&all, choice).ok_or("no Vulkan 1.3 GPU that can draw to this display")?;
+            let k = choose(&all, choice).ok_or_else(|| format!("no Vulkan 1.3 GPU that can draw to this display ({})", DRIVER_HINT))?;
             let (info, pdev, qfam) = found[k].clone();
 
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default()

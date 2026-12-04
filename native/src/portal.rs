@@ -16,6 +16,82 @@ pub const IMAGE_TYPES: &[&str] = &[
     "video/x-msvideo",
 ];
 
+/// Whether any media player says it's playing (MPRIS: a browser playing a video, a video
+/// or music player), for `video_force_wake`, on one connection kept open between looks.
+pub struct MediaBus {
+    bus: Option<Bus>,
+}
+
+impl MediaBus {
+    pub fn new() -> MediaBus {
+        MediaBus { bus: None }
+    }
+
+    /// A second at most for the whole look: the bus or a player that doesn't answer in
+    /// time counts as not playing. At most 32 players asked. A connection that failed
+    /// (it may have stopped mid-message) is dropped, and the next look opens another.
+    pub fn playing(&mut self) -> Result<bool, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let bus = match &mut self.bus {
+            Some(b) => b,
+            None => {
+                // Players are any program on the bus: their answers are a few hundred
+                // bytes, and nothing bigger is taken from them.
+                let mut b = Bus::connect_within(std::time::Duration::from_secs(1))?;
+                b.max_message = 1 << 20;
+                self.bus.insert(b)
+            }
+        };
+        let r = media_playing_on(bus, deadline);
+        if bus.broken {
+            self.bus = None;
+        }
+        r
+    }
+}
+
+/// One look (see `MediaBus`); each call waits only for what's left of the second.
+fn media_playing_on(bus: &mut Bus, deadline: std::time::Instant) -> Result<bool, String> {
+    let left = |bus: &mut Bus| -> bool {
+        let rest = deadline.saturating_duration_since(std::time::Instant::now());
+        rest >= std::time::Duration::from_millis(10) && bus.limit(rest).is_ok()
+    };
+    if !left(bus) {
+        return Ok(false);
+    }
+    let names = bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", "", |_| {})?;
+    let players: Vec<String> = match names.first() {
+        Some(V::A(items)) => items
+            .iter()
+            .filter_map(|v| match v {
+                V::S(n) if n.starts_with("org.mpris.MediaPlayer2.") && n.len() <= 255 => Some(n.clone()),
+                _ => None,
+            })
+            .take(32)
+            .collect(),
+        _ => return Err("the session bus didn't list its names".into()),
+    };
+    for p in players {
+        if !left(bus) {
+            break;
+        }
+        let r = bus.call(&p, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "Get", "ss", |w| {
+            w.string("org.mpris.MediaPlayer2.Player");
+            w.string("PlaybackStatus");
+        });
+        if let Ok(v) = r
+            && let Some(V::Var(b)) = v.first()
+            && matches!(b.as_ref(), V::S(s) if s == "Playing")
+        {
+            return Ok(true);
+        }
+        if bus.broken {
+            break;
+        }
+    }
+    Ok(false)
+}
+
 /// Asks for one picture or GIF. `None` when the user cancels.
 pub fn pick_image(title: &str) -> Result<Option<String>, String> {
     let mut bus = Bus::connect()?;
@@ -139,12 +215,30 @@ struct Bus {
     stream: BufReader<UnixStream>,
     serial: u32,
     unique: String,
+    /// A read or write failed: the stream may be mid-message, so it can't be used again.
+    broken: bool,
+    /// The largest message taken (the bus allows 128 MiB).
+    max_message: usize,
 }
 
 impl Bus {
     fn connect() -> Result<Bus, String> {
+        Self::connect_with(None)
+    }
+
+    /// Every read and write on the connection gives up after `limit` (a call that waits
+    /// longer fails).
+    fn connect_within(limit: std::time::Duration) -> Result<Bus, String> {
+        Self::connect_with(Some(limit))
+    }
+
+    fn connect_with(limit: Option<std::time::Duration>) -> Result<Bus, String> {
         let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
         let stream = open(addr.as_deref())?;
+        if limit.is_some() {
+            stream.set_read_timeout(limit).map_err(|e| e.to_string())?;
+            stream.set_write_timeout(limit).map_err(|e| e.to_string())?;
+        }
         let mut stream = BufReader::new(stream);
         // EXTERNAL authentication: the kernel vouches for our user id.
         use std::os::unix::fs::MetadataExt;
@@ -159,7 +253,7 @@ impl Bus {
             return Err(format!("the session bus refused Omasim ({})", line.trim()));
         }
         stream.get_mut().write_all(b"BEGIN\r\n").map_err(|e| e.to_string())?;
-        let mut bus = Bus { stream, serial: 0, unique: String::new() };
+        let mut bus = Bus { stream, serial: 0, unique: String::new(), broken: false, max_message: 64 << 20 };
         let r = bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", |_| {})?;
         match r.first() {
             Some(V::S(name)) => bus.unique = name.clone(),
@@ -181,9 +275,12 @@ impl Bus {
         self.serial += 1;
         let serial = self.serial;
         let msg = encode(serial, dest, path, iface, member, sig, body);
-        self.stream.get_mut().write_all(&msg).map_err(|e| format!("session bus: {}", e))?;
+        if let Err(e) = self.stream.get_mut().write_all(&msg) {
+            self.broken = true;
+            return Err(format!("session bus: {}", e));
+        }
         loop {
-            let m = self.read()?;
+            let m = self.read().inspect_err(|_| self.broken = true)?;
             if m.reply_to == Some(serial) {
                 return match m.kind {
                     RETURN => Ok(m.body),
@@ -201,6 +298,12 @@ impl Bus {
         }
     }
 
+    /// Every read and write from now on gives up after `limit`.
+    fn limit(&mut self, limit: std::time::Duration) -> std::io::Result<()> {
+        self.stream.get_ref().set_read_timeout(Some(limit))?;
+        self.stream.get_ref().set_write_timeout(Some(limit))
+    }
+
     fn read(&mut self) -> Result<Message, String> {
         let mut head = [0u8; 16];
         self.stream.read_exact(&mut head).map_err(|e| format!("session bus: {}", e))?;
@@ -215,7 +318,7 @@ impl Bus {
         };
         let (body_len, fields_len) = (u(&head[4..8]) as usize, u(&head[12..16]) as usize);
         let total = (16 + fields_len).div_ceil(8) * 8 + body_len;
-        if total > 64 << 20 {
+        if total > self.max_message {
             return Err("the session bus sent too much".into());
         }
         let mut msg = head.to_vec();
@@ -497,7 +600,73 @@ fn decode(m: &[u8]) -> Result<Message, String> {
 
 #[cfg(test)]
 mod tests {
+    /// Against the real session bus (run by hand: `cargo test -- --ignored media`): only
+    /// lists names and reads players' PlaybackStatus.
+    #[test]
+    #[ignore]
+    fn media_playing_reads_the_session_bus() {
+        let mut bus = super::MediaBus::new();
+        for look in 0..3 {
+            let t = std::time::Instant::now();
+            let r = bus.playing();
+            eprintln!("look {look}: playing = {:?} in {:?}", r, t.elapsed());
+            assert!(r.is_ok());
+            assert!(t.elapsed() < std::time::Duration::from_millis(1100));
+        }
+        assert!(bus.bus.is_some(), "the connection is kept");
+    }
+
     use super::*;
+
+    /// Any session-bus client can answer as a media player (Video Force Wake asks them),
+    /// so the reader must refuse anything, never panic: random bytes, and real messages
+    /// with bytes changed, cut short or grown.
+    #[test]
+    fn the_reader_never_panics_on_what_a_player_sends() {
+        let good = [
+            encode(7, "org.example", "/a/b", "org.example.I", "Do", "sa{sv}u", |w| {
+                w.string("hi");
+                w.array(8, |w| w.dict_entry("token", "s", |w| w.string("t1")));
+                w.u32(3);
+            }),
+            encode(9, "org.mpris.MediaPlayer2.x", "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "Get", "ss", |w| {
+                w.string("org.mpris.MediaPlayer2.Player");
+                w.string("PlaybackStatus");
+            }),
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..300_000u32 {
+            let mut m = good[round as usize % 2].clone();
+            match next() % 4 {
+                0 => {
+                    let n = 16 + (next() % 200) as usize;
+                    m = (0..n).map(|_| next() as u8).collect();
+                    m[0] = if next() % 2 == 0 { b'l' } else { b'B' };
+                }
+                1 => {
+                    for _ in 0..1 + next() % 6 {
+                        let i = (next() as usize) % m.len();
+                        m[i] = next() as u8;
+                    }
+                }
+                2 => m.truncate(16.max((next() as usize) % m.len())),
+                _ => m.extend((0..next() % 64).map(|_| next() as u8)),
+            }
+            if m.len() < 16 {
+                continue;
+            }
+            let r = std::panic::catch_unwind(|| {
+                let _ = decode(&m);
+            });
+            assert!(r.is_ok(), "round {round}: decode panicked on {m:?}");
+        }
+    }
 
     #[test]
     fn calls_encode_and_read_back() {
@@ -607,3 +776,4 @@ mod tests {
         }
     }
 }
+

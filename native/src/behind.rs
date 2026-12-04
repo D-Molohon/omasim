@@ -392,8 +392,8 @@ fn zone(sat: &Sat, rect: [f64; 4], clip: [f64; 4], u: f64, v: f64) -> Option<([f
             if c.peak >= DOT {
                 lit += 1;
                 peak += c.peak as u32;
-                for k in 0..3 {
-                    col[k] += c.col[k] as u64;
+                for (sum, &v) in col.iter_mut().zip(&c.col) {
+                    *sum += v as u64;
                 }
                 weight += c.weight as u64;
             }
@@ -1350,8 +1350,8 @@ fn fit_keeping(px: &[u8], w: u32, h: u32, rect: [f64; 4], keep: Option<u32>) -> 
                 for (stop, hat) in [(k, 1.0 - f), (k + 1, f)] {
                     let a = &mut acc[ai][stop];
                     let wgt = hat * bright;
-                    for c in 0..3 {
-                        a.0[c] += wgt * rgb[c];
+                    for (sum, &v) in a.0.iter_mut().zip(&rgb) {
+                        *sum += wgt * v;
                     }
                     a.1 += wgt;
                     a.2 += wgt * bright;

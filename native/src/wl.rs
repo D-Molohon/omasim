@@ -79,6 +79,9 @@ use wayland_client::{
 use wayland_protocols::wp::presentation_time::client::{
     wp_presentation::WpPresentation, wp_presentation_feedback::WpPresentationFeedback,
 };
+use wayland_protocols::wp::idle_inhibit::zv1::client::{
+    zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+};
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
@@ -114,6 +117,9 @@ struct Surf {
     /// first frame.
     fade: bool,
     shown: Option<Instant>,
+    /// An overlay that takes neither the keyboard nor the pointer: the lock's fade, which
+    /// must never stand between the lock and its input.
+    quiet: bool,
 }
 
 impl Surf {
@@ -225,6 +231,13 @@ struct App {
     xdg: XdgShell,
     shm: Shm,
     viewporter: Option<WpViewporter>,
+    /// Keeps the session awake while media plays (`State::stay_awake`): an idle inhibitor
+    /// on one wallpaper surface, which Hyprland honours while that surface is shown.
+    idle_inhibit: Option<ZwpIdleInhibitManagerV1>,
+    inhibitor: Option<(ZwpIdleInhibitorV1, wayland_client::protocol::wl_surface::WlSurface)>,
+    /// A one-pixel transparent surface that holds the inhibitor when no wallpaper surface
+    /// is up (performance mode's still, a theme that isn't live), and whether it's mapped.
+    wake: Option<(LayerSurface, bool)>,
     /// When frames reach the screen, for pacing (see the module notes); with the GPU's
     /// present timing, or else frame callbacks pace.
     presentation: Option<WpPresentation>,
@@ -250,6 +263,8 @@ struct App {
 /// The longest command line read from the control socket (the longest real one is a
 /// path, so this is far more than any needs).
 const CONTROL_LINE_MAX: usize = 64 << 10;
+/// The answer to a line past `CONTROL_LINE_MAX`, which is never run.
+const TOO_LONG: &[u8] = b"{\"error\":\"that command is too long (64 KiB at most): not run\"}\n";
 /// How long a control client has to send its line before it's dropped.
 const CONTROL_WAIT: Duration = Duration::from_secs(2);
 
@@ -342,6 +357,7 @@ fn control_client(handle: &LoopHandle<'static, App>, stream: std::os::unix::net:
                             break;
                         }
                         if line.len() > CONTROL_LINE_MAX {
+                            answer(stream, TOO_LONG.to_vec());
                             return Ok(PostAction::Remove);
                         }
                     }
@@ -356,6 +372,7 @@ fn control_client(handle: &LoopHandle<'static, App>, stream: std::os::unix::net:
             // past the cap is refused whole, never run cut short.
             let end = line.iter().position(|&b| b == b'\n').unwrap_or(line.len());
             if end > CONTROL_LINE_MAX {
+                answer(stream, TOO_LONG.to_vec());
                 return Ok(PostAction::Remove);
             }
             let cmd = String::from_utf8_lossy(&line[..end]).trim().to_string();
@@ -479,7 +496,8 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
                         crate::windows::forget_rounding();
                         app.state.hyprland_reloaded();
                     }
-                    let fields_changed = lock_events.iter().any(|e| e.is_some());
+                    // Any lock event: the lock's fade over the windows starts or ends with them.
+                    let fields_changed = !lock_events.is_empty();
                     for e in lock_events {
                         match e {
                             Some(open) => app.state.lock_panel_changed(open),
@@ -497,13 +515,15 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     // Housekeeping every half second: backlight, theme changes, rotation, owe.
+    let tick_qh = qh.clone();
     event_loop
         .handle()
         .insert_source(
             Timer::from_duration(Duration::from_millis(500)),
-            |_, _, app: &mut App| {
+            move |_, _, app: &mut App| {
                 app.ticks += 1;
                 app.state.tick(app.ticks);
+                app.sync_inhibitor(&tick_qh);
                 // Floating windows move without an event: look again every tick.
                 app.windows_stale = true;
                 // Performance mode's still wakes a quarter as often.
@@ -530,6 +550,11 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
         viewporter: globals
             .bind::<WpViewporter, _, _>(&qh, 1..=1, NoEvents)
             .ok(),
+        idle_inhibit: globals
+            .bind::<ZwpIdleInhibitManagerV1, _, _>(&qh, 1..=1, NoEvents)
+            .ok(),
+        inhibitor: None,
+        wake: None,
         // Used only for timed frames, so only with a device that has present timing
         // (see `timed` in frame()); bound regardless, since another GPU may be chosen.
         presentation: globals
@@ -587,12 +612,15 @@ impl App {
                 .create_layer_surface(qh, surface, kind, Some(ns), Some(output));
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(if overlay {
+        // The screensaver takes the keyboard (a key ends it); the lock's fade takes nothing,
+        // so it never stands between the lock and its keyboard.
+        let lock_fade = self.state.saver.is_some_and(|s| !s.is_screensaver());
+        layer.set_keyboard_interactivity(if overlay && !lock_fade {
             KeyboardInteractivity::Exclusive
         } else {
             KeyboardInteractivity::None
         });
-        if !overlay {
+        if !overlay || lock_fade {
             // Click-through: an empty input region.
             let region = self.compositor.wl_compositor().create_region(qh, NoEvents);
             layer.wl_surface().set_input_region(Some(&region));
@@ -619,6 +647,7 @@ impl App {
             viewport,
             fade: false,
             shown: None,
+            quiet: !overlay || lock_fade,
         })
     }
 
@@ -678,6 +707,83 @@ impl App {
     }
 
     /// Brings surfaces and renderers in line with the daemon state after every event.
+    /// Holds an idle inhibitor while the session should stay awake (media playing), on the
+    /// first shown wallpaper surface; moves it if that surface goes (a monitor unplugged,
+    /// the wallpaper dropped), and lets it go otherwise.
+    fn sync_inhibitor(&mut self, qh: &QueueHandle<Self>) {
+        let want = self.state.stay_awake(crate::daemon::MediaWatch::get().playing());
+        let wall = self
+            .heads
+            .iter()
+            .find_map(|h| h.wall.as_ref().filter(|w| w.configured))
+            .map(|w| w.layer.wl_surface().clone());
+        // No wallpaper up: a surface of its own, only while it's needed.
+        if want && wall.is_none() {
+            if self.wake.is_none() {
+                let surface = self.compositor.create_surface(qh);
+                let layer = self.layer_shell.create_layer_surface(qh, surface, Layer::Background, Some("omasim-wake"), None);
+                layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+                layer.set_size(1, 1);
+                layer.set_exclusive_zone(-1);
+                layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                let region = self.compositor.wl_compositor().create_region(qh, NoEvents);
+                layer.wl_surface().set_input_region(Some(&region));
+                region.destroy();
+                layer.commit();
+                self.wake = Some((layer, false));
+            }
+        } else {
+            self.wake = None;
+        }
+        let surface = wall.or_else(|| {
+            self.wake
+                .as_ref()
+                .filter(|(_, mapped)| *mapped)
+                .map(|(l, _)| l.wl_surface().clone())
+        });
+        let keep = want
+            && self
+                .inhibitor
+                .as_ref()
+                .is_some_and(|(_, on)| surface.as_ref() == Some(on));
+        if keep {
+            return;
+        }
+        if let Some((i, _)) = self.inhibitor.take() {
+            i.destroy();
+        }
+        if want
+            && let (Some(m), Some(s)) = (&self.idle_inhibit, surface)
+        {
+            self.inhibitor = Some((m.create_inhibitor(&s, qh, NoEvents), s));
+        }
+    }
+
+    /// Maps the wake surface with one transparent pixel (see `sync_inhibitor`).
+    fn map_wake(&mut self, layer: &LayerSurface) -> bool {
+        let Some((l, mapped)) = self.wake.as_mut() else {
+            return false;
+        };
+        if l != layer {
+            return false;
+        }
+        if !*mapped {
+            if self.pool.is_none() {
+                self.pool = SlotPool::new(4, &self.shm).ok();
+            }
+            if let Some(pool) = self.pool.as_mut()
+                && let Ok((buffer, canvas)) = pool.create_buffer(1, 1, 4, wl_shm::Format::Argb8888)
+            {
+                canvas.fill(0);
+                let _ = buffer.attach_to(l.wl_surface());
+                l.wl_surface().damage_buffer(0, 0, 1, 1);
+                l.commit();
+                *mapped = true;
+            }
+        }
+        true
+    }
+
     fn sync(&mut self, qh: &QueueHandle<Self>) {
         // Performance mode's still: the formation's own still goes up, then the surfaces,
         // swapchains, renderer and device are dropped outright (no GPU memory held).
@@ -862,7 +968,7 @@ impl App {
                     h.every = h.every.min((h.rate.round() as u32).max(1))
                 }
                 Some(daemon::Saver::In { .. }) => {}
-                Some(daemon::Saver::Out { .. }) => {
+                Some(daemon::Saver::Out { .. } | daemon::Saver::Lock { .. }) => {
                     h.rate = 1.0;
                     h.every = 1
                 }
@@ -981,8 +1087,9 @@ impl App {
         {
             self.gpu = None;
         }
-        // The tracker window lives exactly as long as the screensaver.
-        if saver && self.tracker.is_none() {
+        // The tracker window lives exactly as long as the screensaver (not the lock's fade).
+        let screensaver = self.state.saver.is_some_and(|s| s.is_screensaver());
+        if screensaver && self.tracker.is_none() {
             let surface = self.compositor.create_surface(qh);
             let w = self
                 .xdg
@@ -991,8 +1098,23 @@ impl App {
             w.set_title("omasim screensaver");
             w.commit();
             self.tracker = Some((w, false));
-        } else if !saver {
+        } else if !screensaver {
             self.tracker = None;
+        }
+        // A screensaver that became the lock's fade keeps its overlays, made to take the
+        // keyboard and the pointer (a key or a click ended it): they let both go, so
+        // nothing of Omasim's stands between the lock and its input.
+        if self.state.saver.is_some_and(|s| !s.is_screensaver()) {
+            for h in &mut self.heads {
+                if let Some(o) = h.over.as_mut().filter(|o| !o.quiet) {
+                    o.layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                    let region = self.compositor.wl_compositor().create_region(qh, NoEvents);
+                    o.layer.wl_surface().set_input_region(Some(&region));
+                    region.destroy();
+                    o.layer.commit();
+                    o.quiet = true;
+                }
+            }
         }
         if active {
             self.after_still = false;
@@ -1189,6 +1311,11 @@ impl App {
                 saver_alpha = Some(a);
             }
         }
+        self.state.lock_frame();
+        // The lock's fade: the wallpaper under it keeps drawing even once it's opaque, as
+        // it's lifted over the lock ahead of the lock (and frozen there, the lock came up on
+        // a frame from when the fade finished).
+        let lock_fade = self.state.saver.is_some_and(|s| !s.is_screensaver());
         if self.state.view(&self.heads[i].name).is_none() {
             return;
         }
@@ -1265,7 +1392,7 @@ impl App {
         // Not while the screensaver fades in over the wallpaper: with two surfaces
         // committed on one monitor, the feedback comes from the later composite and the
         // fade ran at 20 fps. Frame callbacks pace those frames.
-        let fading = saver_alpha.is_some_and(|a| a < 0.999);
+        let fading = saver_alpha.is_some_and(|a| a < 0.999) || lock_fade;
         let timed = h.driver().is_some_and(|d| d.swap.timing_domain.is_some());
         let now = Instant::now();
         let held = h.untimed.is_some_and(|(until, _)| now < until);
@@ -1377,7 +1504,7 @@ impl App {
                 (Some(a), Some(o)) => {
                     outs.push((&mut o.swap, a as f32));
                     // Until the screensaver is opaque, the wallpaper shows through it.
-                    if a < 0.999
+                    if (a < 0.999 || lock_fade)
                         && let Some(w) = wall
                     {
                         let wa = w.opacity(now);
@@ -1432,15 +1559,26 @@ impl App {
         }
         // A still of this frame for the lock to show as it takes hold (see
         // `State::lock_still_wanted`): drawn again offscreen without moving the simulation
-        // on, and written out on a thread so no frame waits for the encoding.
+        // on, and written out on a thread so no frame waits for the encoding. One screen's
+        // per frame (the other's waits a frame), so two never land on the same one.
+        static LAST_STILL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
         let name = self.heads[i].name.clone();
-        if let Some(seq) = self.state.lock_still_wanted(&name, self.heads[i].still_seq) {
+        let stills_free = LAST_STILL
+            .lock()
+            .is_ok_and(|t| t.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(12)));
+        if let Some(seq) = self.state.lock_still_wanted(&name, self.heads[i].still_seq).filter(|_| stills_free) {
             self.heads[i].still_seq = seq;
+            if let Ok(mut t) = LAST_STILL.lock() {
+                *t = Some(Instant::now());
+            }
             let q = FrameParams { time: p.time, dt: 0.0, step_hz: p.step_hz, view_proj: p.view_proj, gain: p.gain, k: p.k };
-            match r.snapshot(&q) {
+            match r.still(&q) {
                 Ok(px) => {
                     let (w, hgt) = r.size();
-                    std::thread::spawn(move || crate::daemon::send_lock_still(&name, seq, &px, w, hgt));
+                    std::thread::spawn(move || {
+                        crate::daemon::send_lock_still(&name, seq, &px, w, hgt);
+                        crate::gpu::Renderer::recycle_still(px);
+                    });
                 }
                 Err(e) => eprintln!("omasim: lock still for {}: {}", name, e),
             }
@@ -1564,6 +1702,9 @@ impl OutputHandler for App {
 
 impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        if self.wake.as_ref().is_some_and(|(l, _)| l == layer) {
+            self.wake = None;
+        }
         for h in &mut self.heads {
             if h.wall.as_ref().is_some_and(|w| &w.layer == layer) {
                 h.wall = None;
@@ -1582,6 +1723,9 @@ impl LayerShellHandler for App {
         cfg: LayerSurfaceConfigure,
         _: u32,
     ) {
+        if self.map_wake(layer) {
+            return;
+        }
         let Some(i) = self.heads.iter().position(|h| {
             h.wall.as_ref().is_some_and(|w| &w.layer == layer)
                 || h.over.as_ref().is_some_and(|o| &o.layer == layer)
@@ -1783,6 +1927,28 @@ impl smithay_client_toolkit::dispatch2::Dispatch2<wl_region::WlRegion, App> for 
     ) {
     }
 }
+impl smithay_client_toolkit::dispatch2::Dispatch2<ZwpIdleInhibitManagerV1, App> for NoEvents {
+    fn event(
+        &self,
+        _: &mut App,
+        _: &ZwpIdleInhibitManagerV1,
+        _: wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<App>,
+    ) {
+    }
+}
+impl smithay_client_toolkit::dispatch2::Dispatch2<ZwpIdleInhibitorV1, App> for NoEvents {
+    fn event(
+        &self,
+        _: &mut App,
+        _: &ZwpIdleInhibitorV1,
+        _: wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<App>,
+    ) {
+    }
+}
 impl smithay_client_toolkit::dispatch2::Dispatch2<WpViewporter, App> for NoEvents {
     fn event(
         &self,
@@ -1925,4 +2091,3 @@ mod pacing_tests {
         assert_eq!(run(60.0, 165.0, 10.0).1, vec![1]);
     }
 }
-

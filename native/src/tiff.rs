@@ -913,9 +913,8 @@ fn pixels(f: &File, p: &Page, limits: &Limits, mut px: impl FnMut(u32, u32, &[f6
                     let (out, stride) = &data[0];
                     let row = &out[y as usize * stride..(y as usize + 1) * stride];
                     let mut at = x as usize * p.bits.iter().map(|&b| b as usize).sum::<usize>();
-                    for k in 0..p.spp {
-                        let bits = p.bits[k];
-                        s[k] = value(sample(row, at, bits, f.le), bits, p.format);
+                    for (v, &bits) in s.iter_mut().zip(&p.bits).take(p.spp) {
+                        *v = value(sample(row, at, bits, f.le), bits, p.format);
                         at += bits as usize;
                     }
                 }

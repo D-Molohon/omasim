@@ -1,5 +1,10 @@
 {
   "Live window colours": "Live window colours",
+  "Off in performance mode": "Off in performance mode",
+  "Video Force Wake": "Video Force Wake",
+  "On, the formation keeps moving with the settings below; off, it holds still": "On, the formation keeps moving with the settings below; off, it holds still",
+  "Performance mode · all monitors": "Performance mode · all monitors",
+  "No screensaver or idle lock while a video or music plays": "No screensaver or idle lock while a video or music plays",
   "Color": "Color",
   "Saturation": "Saturation",
   "Red": "Red",
@@ -66,6 +71,7 @@
   "Orbit": "Orbit",
   "STILL": "STILL",
   "Zoom": "Zoom",
+  "Performance mode": "Performance mode",
   "Simulation": "Simulation",
   "Camera": "Camera",
   "System": "System",

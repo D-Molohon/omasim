@@ -40,11 +40,37 @@ fn picture_size(v: &str) -> (u32, u32) {
     }
 }
 
+const USAGE: &str = "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim reset all   (every unsaved change, every formation: the theme as saved)\n       omasim defaults   (every formation and the panel's settings at their defaults, until saved)\n       omasim set KEY VALUE [FORMATION]   (FORMATION: that one's setting, not the one showing)\n       omasim set KEY VALUE --screen MONITOR   (independent screens: that monitor's own: its formation's view settings, particle_shape, window_opacity, fps)\n       omasim reset [FORMATION | --screen MONITOR]   (unsaved changes; no word: the one showing)\n       omasim enable|disable|goto|delete|duplicate FORMATION   (duplicate: a copy named Name_1)\n       omasim rename FORMATION NEW NAME   (up to 20 characters)\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim gpu [auto|ID]   (list the GPUs, or draw with one: an ID from the list, or auto)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation; no word: toggle)\n       omasim version   (what it was built and tested with, and the ffmpeg it finds)\n       omasim init [THEME]   (make a theme live with Omasim's own formations)\n       omasim restore-colors\n       omasim lock-screen on|off|check|status   (opt-in: the simulation keeps running on the lock screen, through a patched copy of Omarchy's lock; off puts Omarchy's own back)\n       omasim import FILE|- [picture flags]   (a .formation.js file, formation code, or a picture or video)\n       omasim image FILE|- [--name NAME] [picture flags]   (a picture or GIF as a turning formation of dots)\n       omasim pick [picture flags]   (choose a picture or GIF in the file picker, and import it)\n         picture flags: --dots N, --layers 1-4, --force (an animation past 7200 frames, at your peril), --density 25-200 (percent) and --jitter 0-1 (to 10, as experimental mode allows) to start at (both live later, for any formation: omasim set density|jitter N)\n       omasim shot <formation> <out.png> [--time S] [--size WxH, to 8192] [--fps N] [--distance D] [--height H] [--shape circle|square]\n       omasim still <formation> <out.png> [--size WxH] [--distance D] [--height H] [--move-x|y N] [--camera-x|y|z N] [--tilt|--roll DEG] [--zoom N]   (a theme background)\n       omasim clip <formation> <outdir> [--from S] [flags as still]   (frames ending on the still, for an intro video)\n       omasim palette <formation> [flags as still]   (the border and accent colours it gives, as JSON)\n       omasim bench <formation> [--frames N] [--fps N] [--size WxH] [--particles SHARE] [--scale SHARE] [--shape circle|square] [--density 25-200]   (the renderer's cost per frame)";
+
 fn usage() -> ! {
-    eprintln!(
-        "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim reset all   (every unsaved change, every formation: the theme as saved)\n       omasim defaults   (every formation and the panel's settings at their defaults, until saved)\n       omasim set KEY VALUE [FORMATION]   (FORMATION: that one's setting, not the one showing)\n       omasim set KEY VALUE --screen MONITOR   (independent screens: that monitor's own: its formation's view settings, particle_shape, window_opacity, fps)\n       omasim reset [FORMATION | --screen MONITOR]   (unsaved changes; no word: the one showing)\n       omasim enable|disable|goto|delete|duplicate FORMATION   (duplicate: a copy named Name_1)\n       omasim rename FORMATION NEW NAME   (up to 20 characters)\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim gpu [auto|ID]   (list the GPUs, or draw with one: an ID from the list, or auto)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation; no word: toggle)\n       omasim version   (what it was built and tested with, and the ffmpeg it finds)\n       omasim init [THEME]   (make a theme live with Omasim's own formations)\n       omasim restore-colors\n       omasim lock-screen on|off|check|status   (opt-in: the simulation keeps running on the lock screen, through a patched copy of Omarchy's lock; off puts Omarchy's own back)\n       omasim import FILE|- [picture flags]   (a .formation.js file, formation code, or a picture or video)\n       omasim image FILE|- [--name NAME] [picture flags]   (a picture or GIF as a turning formation of dots)\n       omasim pick [picture flags]   (choose a picture or GIF in the file picker, and import it)\n         picture flags: --dots N, --layers 1-4, --force (an animation past 7200 frames, at your peril), --density 25-200 (percent) and --jitter 0-1 (to 10, as experimental mode allows) to start at (both live later, for any formation: omasim set density|jitter N)\n       omasim shot <formation> <out.png> [--time S] [--size WxH, to 8192] [--fps N] [--distance D] [--height H] [--shape circle|square]\n       omasim still <formation> <out.png> [--size WxH] [--distance D] [--height H] [--move-x|y N] [--camera-x|y|z N] [--tilt|--roll DEG] [--zoom N]   (a theme background)\n       omasim clip <formation> <outdir> [--from S] [flags as still]   (frames ending on the still, for an intro video)"
-    );
+    eprintln!("{}", USAGE);
     std::process::exit(2);
+}
+
+/// A known command with its arguments missing or wrong: only its own usage lines.
+fn usage_of(command: &str) -> ! {
+    let lines = usage_lines(command);
+    if lines.is_empty() {
+        usage();
+    }
+    eprintln!("omasim {}: missing or unexpected arguments", command);
+    for (i, l) in lines.iter().enumerate() {
+        eprintln!("{}{}", if i == 0 { "usage: " } else { "       " }, l);
+    }
+    std::process::exit(2);
+}
+
+/// The usage lines whose command (`omasim a|b ...`) is `command`.
+fn usage_lines(command: &str) -> Vec<&'static str> {
+    USAGE
+        .lines()
+        .map(|l| l.trim_start().trim_start_matches("usage:").trim_start())
+        .filter(|l| {
+            l.strip_prefix("omasim ")
+                .and_then(|r| r.split_whitespace().next())
+                .is_some_and(|w| w.trim_start_matches('[').trim_end_matches(']').split('|').any(|c| c == command))
+        })
+        .collect()
 }
 
 /// Sends one command to the running daemon and prints its reply. Exits 1 if no daemon
@@ -106,7 +132,7 @@ fn list_gpus() -> i32 {
         },
     };
     if rows.is_empty() {
-        eprintln!("omasim: no Vulkan 1.3 GPU");
+        eprintln!("omasim: no Vulkan 1.3 GPU ({})", crate::vk::DRIVER_HINT);
         return 1;
     }
     let width = rows.iter().map(|r| r.id.len()).max().unwrap_or(0);
@@ -179,6 +205,11 @@ fn report(line: &str) -> i32 {
         }
     }
     println!("{}", line);
+    // Off a terminal the JSON stays on stdout (the panel reads it); an error is also said
+    // in words on stderr, for logs and scripts.
+    if let Some(e) = v.as_ref().and_then(|v| v.get("error")).and_then(|e| e.as_str()) {
+        eprintln!("omasim: {}", e);
+    }
     exit_code(line)
 }
 
@@ -925,7 +956,13 @@ fn lay_out(src: &std::path::Path, live: &std::path::Path) -> Result<Vec<String>,
         )
         .map_err(|e| e.to_string())?;
         if let Some((h, _)) = export::native_header(&text) {
-            for (key, v) in [("distance", h.distance), ("height", h.height)] {
+            // The same suggestions an imported formation's header gives its table.
+            for (key, v) in [
+                ("distance", h.distance),
+                ("height", h.height),
+                ("jitter", h.jitter),
+                ("density", h.start_density),
+            ] {
                 if let Some(v) = v {
                     toml =
                         config::Config::update_text(&toml, &name, key, &config::toml_value(key, v));
@@ -1633,7 +1670,7 @@ fn main() {
             eprintln!("usage: omasim screens mirror|independent");
             2
         }
-        _ => usage(),
+        [c, ..] => usage_of(c),
     };
     std::process::exit(code);
 }
@@ -1641,6 +1678,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn init_gives_each_formation_its_headers_camera_and_jitter() {
+        let live = std::env::temp_dir().join(format!("omasim-test-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&live);
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../formations");
+        let names = lay_out(&src, &live).unwrap();
+        let toml = std::fs::read_to_string(live.join("omasim.toml")).unwrap();
+        let _ = std::fs::remove_dir_all(&live);
+        let omarchy = names.iter().find(|n| n.ends_with("-omarchy")).unwrap();
+        let table = toml.split(&format!("[{}]", omarchy)).nth(1).unwrap();
+        let table = table.split("\n[").next().unwrap();
+        for line in ["distance = 56", "height = 6", "jitter = 0.5"] {
+            assert!(table.contains(line), "{} missing from {}", line, table);
+        }
+    }
 
     #[test]
     fn a_status_reads_as_one_line_at_a_terminal() {
@@ -1703,5 +1756,40 @@ mod tests {
         );
         assert_eq!(image_path(&fifo.display().to_string()), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    #[test]
+    fn a_commands_usage_is_its_own_lines() {
+        let set = super::usage_lines("set");
+        assert_eq!(set.len(), 2, "{set:?}");
+        assert!(set.iter().all(|l| l.starts_with("omasim set ")));
+        assert_eq!(super::usage_lines("enable").len(), 1);
+        assert_eq!(super::usage_lines("duplicate").len(), 1);
+        assert!(super::usage_lines("nosuch").is_empty());
+    }
+
+    /// Every command the usage text lists is in the man page (extras/omasim.1).
+    #[test]
+    fn man_page_covers_the_commands() {
+        let man = include_str!("../../extras/omasim.1");
+        let mut commands = vec![];
+        for l in super::USAGE.lines() {
+            let l = l.trim_start().trim_start_matches("usage:").trim_start();
+            if let Some(w) = l.strip_prefix("omasim ").and_then(|r| r.split_whitespace().next()) {
+                commands.extend(w.trim_start_matches('[').trim_end_matches(']').split('|').map(str::to_string));
+            }
+        }
+        assert!(commands.len() > 30, "{commands:?}");
+        // The whole word: "omasim screen" isn't found in "omasim screens".
+        let named = |c: &str| {
+            let w = format!("omasim {}", c);
+            man.match_indices(&w)
+                .any(|(i, _)| !man[i + w.len()..].chars().next().is_some_and(|n| n.is_ascii_alphanumeric() || n == '-'))
+        };
+        let missing: Vec<_> = commands.iter().filter(|c| !named(c)).collect();
+        assert!(missing.is_empty(), "not in extras/omasim.1: {missing:?}");
     }
 }

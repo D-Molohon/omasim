@@ -13,7 +13,22 @@ Breathing Lattice, Fibonacci Pulse, Hypernova, Conduits and Omarchy) and reads f
 pictures and GIFs into formations (see [Pictures and GIFs](#pictures-and-gifs)), and can import formations exported from
 [particles.casberry.in](https://particles.casberry.in) for your own use; Omasim ships none.
 
-![The eight formations: Star Tunnel, Ocean Grid, Dipole Field, Breathing Lattice, Fibonacci Pulse, Hypernova, Conduits and Omarchy](readme/formations.webp)
+The eight formations, recorded live at 1080p:
+
+<table>
+<tr>
+<td align="center"><img src="readme/formations/star-tunnel.webp" width="210" alt="Star Tunnel, running live"><br>Star Tunnel</td>
+<td align="center"><img src="readme/formations/ocean-grid.webp" width="210" alt="Ocean Grid, running live"><br>Ocean Grid</td>
+<td align="center"><img src="readme/formations/dipole-field.webp" width="210" alt="Dipole Field, running live"><br>Dipole Field</td>
+<td align="center"><img src="readme/formations/breathing-lattice.webp" width="210" alt="Breathing Lattice, running live"><br>Breathing Lattice</td>
+</tr>
+<tr>
+<td align="center"><img src="readme/formations/fibonacci-pulse.webp" width="210" alt="Fibonacci Pulse, running live"><br>Fibonacci Pulse</td>
+<td align="center"><img src="readme/formations/hypernova.webp" width="210" alt="Hypernova, running live"><br>Hypernova</td>
+<td align="center"><img src="readme/formations/conduits.webp" width="210" alt="Conduits, running live"><br>Conduits</td>
+<td align="center"><img src="readme/formations/omarchy.webp" width="210" alt="Omarchy, running live"><br>Omarchy</td>
+</tr>
+</table>
 
 ```text
 ~/.config/omarchy/themes/<theme>/
@@ -171,7 +186,8 @@ per-window colours, only when they've moved enough to see, and its border animat
 them in. With two windows open it costs about 0.3% of a core for Omasim, 1.3% for
 Hyprland (which redraws the borders) and about 1.3 W on an Intel laptop; it skips the
 bar's reserved area, and stops (giving every window the theme's border back) when
-`live_colors` or `match_window_colors` goes off or a formation sets its own colours.
+`live_colors` or `match_window_colors` goes off, a formation sets its own colours, or
+performance mode is on (see [Performance mode](#performance-mode)).
 
 ## Several monitors
 
@@ -215,8 +231,9 @@ backlight, window colours, the GPU) are shared either way.
 ## The lock screen (opt-in)
 
 `omasim lock-screen on` keeps the simulation running on the lock screen, with the
-password field over it, on every monitor. It clones Omarchy's own lock
-(`omarchy plugin clone omarchy.lock`) and applies a small patch to the copy
+password field over it, on every monitor. It copies Omarchy's own lock into a plugin
+of its own (`omasim.lock`, made the way `omarchy plugin clone` makes one) and applies a
+small patch to the copy
 (`/usr/share/omasim/omarchy-lock/omasim-lock.patch`): the lock surface still takes the
 keyboard and checks the password, and the patch adds a mirror of its field on a layer
 of its own, which Omasim lifts above the lock along with the wallpaper. Before the
@@ -224,9 +241,10 @@ displays blank the lock waits a minute instead of 5 s, so the wallpaper is there
 and the field shows on a key press or mouse move, in its own screen's live colours.
 `omasim lock-screen off` puts Omarchy's own lock back; `status` says what's installed.
 
-Locking shows no flash: as the lock is asked for, each screen saves a still of its
-current frame (in `$XDG_RUNTIME_DIR/omasim`), the lock's first frame shows it, and the
-live wallpaper goes over the lock as soon as the lock is up. (Lifted any earlier,
+Locking shows no flash: as the lock is asked for, the wallpaper covers the windows (a
+10 ms cut), each screen saves a still of its current frame every 100 ms until the lock
+is up (in `$XDG_RUNTIME_DIR/omasim`, readable only by you), the lock's first frame shows
+it, and the live wallpaper goes over the lock as soon as the lock is up. (Lifted any earlier,
 Hyprland leaves it out of the frames before the lock's first, and the plain background
 showed for a moment.)
 
@@ -239,11 +257,48 @@ It fails safe:
   to Omarchy's own and tells you.
 - Omasim lifts the wallpaper over the lock only once the patched lock says it's up (or
   its field's layer has been open 1.5 s), so a lock without it (Omarchy's own, or one
-  broken some other way) always keeps its own password field visible. If Omasim stops,
-  the lock shows its own picture again within 15 s.
+  broken some other way) always keeps its own password field visible. The patched
+  lock's own field shows too once woken, so it's never left without one even if
+  Hyprland drops Omasim's rule. If Omasim stops, the lock shows its own picture again
+  within 15 s.
+- `on`, `off` and `check` never change the lock screen while the session is locked, or
+  when Hyprland or the shell can't say whether it is (swapping it then would take the
+  lock away): they say so, and you run them again once unlocked. Hooks that run `check`
+  while locked leave it for the next boot or update.
 
 A clone of Omarchy's lock you made yourself is left alone: `on` refuses until it's
 removed or disabled.
+
+### The lock guard
+
+Hyprland 0.56 has a bug: if a monitor disconnects and reconnects while the screen is
+locked, it can close the lock screen's app (Omarchy's shell). The session stays locked
+behind Hyprland's "lockscreen app died" screen, with nowhere to type a password. Omarchy's
+own lock is affected the same way. Many DisplayPort monitors disconnect when their
+screens turn off, so a lock that blanks the displays can trigger it when they wake.
+
+Omarchy usually recovers by itself: it restarts the shell, and the new shell takes the
+lock over. But it stops trying after five restarts in a minute, or if Hyprland is slow to
+answer while it sets the displays up again. `omasim lock-screen on` therefore also turns
+on `omasim-lock-guard`, a small user service. When the session is locked with no lock
+screen for 12 s, it does what Omarchy does (`omarchy restart shell`, which locks again).
+It keeps retrying after failures. It never unlocks anything, and it leaves a working lock
+alone, whether that's the shell's lock or hyprlock. `off` turns the guard off. To use it
+with Omarchy's own lock, run `systemctl --user enable --now omasim-lock-guard`. It logs to
+the journal: `journalctl --user -u omasim-lock-guard`.
+
+If it happens anyway:
+
+1. Switch to a text console with Ctrl+Alt+F3 and log in there.
+2. Run `hyprctl --instance 0 eval 'hl.clear_crashed_lockscreen()'`. `--instance 0` is the
+   first running Hyprland, which is yours (`hyprctl instances` lists them). This clears
+   Hyprland's failsafe screen and leaves the session unlocked, which is why it's done
+   from a console you logged in to.
+3. Log out of the console (Ctrl+D) and go back to your session with Ctrl+Alt+F1 (or the
+   number in the failsafe screen's top-left corner).
+4. Run `omarchy restart shell` in a terminal to bring the bar and the lock screen back. A lasting fix on the monitor side is to turn off
+DisplayPort deep sleep in its on-screen menu. The monitor then stays connected while its
+screen is off.
 
 ## Choosing a GPU
 
@@ -316,15 +371,29 @@ like a more opaque window: the panel's **Window opacity** slider, or `window_opa
 0 (as the glass leaves it) to 1 (solid). Behind a 65% terminal, the default 0.5 looks like
 about 82%.
 
+## Video Force Wake: staying awake while media plays
+
+Watching a video without touching the mouse shouldn't count as idle. Firefox and Chromium
+ask the desktop to stay awake while they play, but on Hyprland that request usually goes
+to the desktop portal, which accepts it and does nothing, so Omarchy's screensaver and
+idle lock came on mid-video. So while any media player says it's playing (over MPRIS: a
+browser playing a video, mpv, a music player), Omasim keeps the session awake itself,
+with a Wayland idle inhibitor that Omarchy's idle service honours. Pausing or stopping
+lets the idle timers run again. It looks every 3 s and never once the screen is locked
+(a video left playing behind the lock doesn't keep the screens on). Music playing counts
+too: turn it off with "Video Force Wake" under System in the panel, or
+`video_force_wake = false`.
+
 ## Performance mode
 
 <img src="readme/panel-performance.webp" align="right" width="278" alt="The panel in performance mode, its changed settings in the accent colour">
 
 The speedometer button in the panel (or `omasim performance`) gets the wallpaper out of a game's
-way. The bar icon turns into a speedometer while it's on. The panel keeps one list of
-settings: the ones performance mode changes (frame rate, particles) show its values in the
-accent colour, with its own (keep it moving, resolution) beside them. They apply live and
-are kept with Save, like the rest:
+way. The bar icon turns into a speedometer while it's on. While it's on, its settings open
+as their own group at the top of the panel's list: keep it moving (hover it for what it
+does) and, while moving, its particles, sharpness and frame rate in the accent colour, in
+place of the usual frame rate. They're the machine's, for every monitor, even with the
+panel set to one. They apply live and are kept with Save, like the rest:
 
 ```toml
 performance_keep_moving = true # keep it moving (false: the formation's still image)
@@ -345,7 +414,12 @@ owe shows whenever Omasim isn't drawing; Omasim renders one for any formation wi
 such as a newly imported one, as `<formation>.png`), then drops the surfaces, renderer and Vulkan
 device: 0% CPU, 0% GPU, no GPU memory, waking every 2 s only to answer the bar. No screensaver starts on top of it.
 
-Either way, leaving performance mode brings the full wallpaper back at once, with the
+Either way, live window colours go off while it's on: reading the screen behind every
+window is the heaviest thing Omasim does besides drawing, so every window gets the theme's
+border back. The setting is kept but can't be changed until performance mode ends (the
+panel shows it off and locked; `omasim set live_colors` says why), and comes back with it.
+
+Leaving performance mode brings the full wallpaper back at once, with the
 particles that sat out already in the formation rather than flying back into it. Fullscreen games
 already pause Omasim without it (owe reports them); performance mode is for windowed and
 borderless ones.
@@ -373,8 +447,8 @@ listed app runs keeps it off until those apps close.
 ## Install
 
 ```sh
-curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.0/omasim-1.2.0-1-x86_64.pkg.tar.zst
-sudo pacman -U omasim-1.2.0-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.1/omasim-1.2.1-1-x86_64.pkg.tar.zst
+sudo pacman -U omasim-1.2.1-1-x86_64.pkg.tar.zst
 omasim init omasim
 ```
 
@@ -419,9 +493,16 @@ changes that default: if you chose opaque windows, they stay opaque.
 
 ### Uninstall
 
+If you turned the live lock screen on, turn it off first, while Omasim is still
+installed: it puts Omarchy's own lock back and removes its update hooks and the guard.
+
 ```sh
+omasim lock-screen off
 sudo pacman -R omasim
 ```
+
+(Forgot? `omarchy plugin remove omasim.lock --yes` and
+`rm -f ~/.config/omarchy/hooks/post-{update,boot}.d/omasim-lock` do the same.)
 
 Removing the package stops the service and puts your theme's border and bar colours (and
 Hyprland's blur, if Omasim had paused it) back. Then undo what `omasim init` set up:
@@ -596,6 +677,7 @@ dim_with_brightness = true # dim with the display backlight (the shell's brightn
 match_window_colors = true # window borders and the bar accent follow the formation
 live_colors = true        # ...and keep following it as it changes
 pause_blur = true         # turn Hyprland's blur off while the wallpaper moves
+video_force_wake = true    # no screensaver or idle lock while media plays
 particle_shape = "circle" # or "square"
 window_opacity = 0.5      # how much of the wallpaper is hidden behind windows, 0 to 1
 low_battery = true        # performance mode on by itself when the battery runs low...
@@ -668,7 +750,8 @@ expose knobs like `SCALE` or `SPREAD` at the top.
 At a terminal, a command says in a line what's showing afterwards (or what went wrong);
 when its output goes to a script or the panel, it's the daemon's JSON status, as
 `omasim status` always gives. A formation is named by its file (`6-conduits`, `conduits`)
-or the name the panel shows (`"Ocean Grid"`).
+or the name the panel shows (`"Ocean Grid"`). `man omasim` has every command, option
+and setting.
 
 | Command | Does |
 |---|---|
@@ -695,7 +778,7 @@ or the name the panel shows (`"Ocean Grid"`).
 | `omasim restore-colors` | put the theme's own border and accent colours back (the service runs it as it stops) |
 | `omasim status` | JSON: theme, formations, current one, paused and why, next switch |
 | `omasim reload` | re-read `live/` and `omasim.toml` |
-| `omasim set KEY VALUE [--screen MONITOR]` | adjust the running formation now: `density`, `jitter`, `brightness`, `soften_highlights`, `saturation`, `red`, `green`, `blue`, `zoom`, `tilt`, `roll`, `move_x`, `move_y`, `camera_x`, `camera_y`, `camera_z`, `distance`, `height`, `orbit`, `speed`, `const.NAME`, and globally `fps`, `interval`, `dim_with_brightness`, `match_window_colors`, `live_colors`, `pause_blur`, `window_opacity`, `brightness_floor` |
+| `omasim set KEY VALUE [--screen MONITOR]` | adjust the running formation now: `density`, `jitter`, `brightness`, `soften_highlights`, `saturation`, `red`, `green`, `blue`, `zoom`, `tilt`, `roll`, `move_x`, `move_y`, `camera_x`, `camera_y`, `camera_z`, `distance`, `height`, `orbit`, `speed`, `const.NAME`, and globally `fps`, `interval`, `particle_shape`, `window_opacity`, `dim_with_brightness`, `brightness_floor`, `match_window_colors`, `live_colors`, `pause_blur`, `video_force_wake`, `lock_screen`, `performance_keep_moving`, `performance_fps`, `performance_particles`, `performance_sharpness` (`man omasim` lists them all) |
 | `omasim save` | write the adjustments: formation ones to the theme's `live/omasim.toml`, global ones to `~/.config/omasim/config.toml` |
 | `omasim reset` / `omasim reset all` | drop the current formation's unsaved adjustments / every formation's |
 | `omasim defaults` | every formation, the panel's settings (frame rate, window opacity, particle shape, brightness and colour following, performance settings) and the interval at Omasim's defaults (and each formation's own suggestions), until `omasim save`; the lock screen, blur, live colours and brightness floor stay as they are |
