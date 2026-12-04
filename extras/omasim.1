@@ -180,6 +180,21 @@ Choose a picture, GIF or video in the desktop's file picker and add it.
 .BR "omasim init " [\fITHEME\fR]
 Make a theme live with Omasim's own formations (the current theme with no word), and
 set up the bar widget, the screensaver and glassy windows.
+.TP
+.BR "omasim uninstall " [\fB\-\-purge\fR] " " [\fB\-\-keep\-package\fR]
+Undo what
+.B omasim init
+set up (the bar widget, the screensaver and its menu entry, glassy windows, the live
+lock screen, the service), leaving anything the user changed, then remove the package
+with
+.BR "sudo pacman \-R omasim" .
+.B \-\-purge
+also removes the settings, every theme's
+.I live/
+folder and the Omasim theme (unless it's the current one);
+.B \-\-keep\-package
+leaves the package installed. Removing the package runs the undo for every signed-in
+user.
 .PP
 Picture flags, for
 .BR import ,

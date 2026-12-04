@@ -193,9 +193,12 @@ still_unlocked() {
 case ${1:-status} in
 on | off | check)
   # One at a time: two runs at once raced each other's clone.
+  # The lock file lives in the session's runtime folder, which goes at logout, so it
+  # isn't left among the user's plugins.
   mkdir -p "$PLUGINS"
-  exec 9>"$PLUGINS/.omasim-lock-screen.lock"
+  exec 9>"${XDG_RUNTIME_DIR:-$PLUGINS}/omasim-lock-screen.lock"
   flock -w 120 9 || fail "another omasim-lock-screen is still running"
+  rm -f "$PLUGINS/.omasim-lock-screen.lock"   # where 1.2.1 and earlier kept it
   # Half-built copies left by a run that was killed (none can be in use: the lock is held).
   find "$PLUGINS" -maxdepth 1 -type d -name '.omasim-lock.??????' -exec rm -rf -- {} + 2>/dev/null
   if session_locked; then

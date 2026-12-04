@@ -447,8 +447,8 @@ listed app runs keeps it off until those apps close.
 ## Install
 
 ```sh
-curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.1/omasim-1.2.1-2-x86_64.pkg.tar.zst
-sudo pacman -U omasim-1.2.1-2-x86_64.pkg.tar.zst
+curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.1/omasim-1.2.1-3-x86_64.pkg.tar.zst
+sudo pacman -U omasim-1.2.1-3-x86_64.pkg.tar.zst
 omasim init omasim
 ```
 
@@ -493,33 +493,35 @@ changes that default: if you chose opaque windows, they stay opaque.
 
 ### Uninstall
 
-If you turned the live lock screen on, turn it off first, while Omasim is still
-installed: it puts Omarchy's own lock back and removes its update hooks and the guard.
-
 ```sh
-omasim lock-screen off
-sudo pacman -R omasim
+omasim uninstall
 ```
 
-(Forgot? `omarchy plugin remove omasim.lock --yes` and
-`rm -f ~/.config/omarchy/hooks/post-{update,boot}.d/omasim-lock` do the same.)
+It undoes everything `omasim init` set up, then removes the package (`sudo pacman -R
+omasim`, so it asks for your password): the bar widget comes off the bar, Omarchy's own
+screensaver, menu entry and window style come back, the live lock screen (if you turned
+it on) is switched off, and the wallpaper stops, putting your theme's border and bar
+colours and Hyprland's blur back. Something you changed yourself, such as an edited copy
+of the idle plugin or a menu line of your own, is left as you made it.
 
-Removing the package stops the service and puts your theme's border and bar colours (and
-Hyprland's blur, if Omasim had paused it) back. Then undo what `omasim init` set up:
+Your settings (`~/.config/omasim`) and the formations in your themes' `live/` folders
+stay, in case you come back. `omasim uninstall --purge` removes those too, and the Omasim
+theme unless it's the current one. `--keep-package` undoes the setup but leaves the
+package installed.
+
+Removed the package straight away with `sudo pacman -R omasim`? It runs the same undo for
+everyone signed in. For an account that wasn't, by hand as that user:
 
 ```sh
-omarchy plugin remove omasim.panel --yes     # the bar widget
-omarchy plugin remove "$USER.idle" --yes     # the screensaver: Omarchy's idle plugin comes back
-omarchy hyprland window transparency transparent   # windows as Omarchy has them
+omarchy plugin disable omasim.panel; rm -f ~/.config/omarchy/plugins/omasim{,.panel}
+omarchy plugin remove "$USER.idle" --yes          # Omarchy's screensaver comes back
+omarchy plugin remove omasim.lock --yes 2>/dev/null; rm -f ~/.config/omarchy/hooks/post-{update,boot}.d/omasim-lock
+omarchy hyprland window transparency transparent  # windows as Omarchy has them
+systemctl --user disable omasim 2>/dev/null
 ```
 
-Set up by Omasim 1.2.1 or older (and `omasim init` not run since)? The widget's link is
-named `omasim` there, which `omarchy plugin remove` doesn't match to the widget, so take it
-out of the bar first: `omarchy plugin disable omasim.panel`, then
-`omarchy plugin remove omasim --yes`.
-
-Your themes keep their `live/` folders and `~/.config/omasim/` keeps the settings; delete
-them to remove every trace.
+and delete the Omasim `system.screensaver` lines in
+`~/.config/omarchy/extensions/omarchy-menu.jsonc`.
 
 ### What it needs, and what it doesn't do
 

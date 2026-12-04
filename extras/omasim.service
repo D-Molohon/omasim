@@ -11,6 +11,8 @@ ExecStartPre=-+/usr/bin/mkdir -p %E/omasim %h/.local/share/Trash/files %h/.local
 ExecStart=/usr/bin/omasim daemon
 # A formation's border and accent colours go back to the theme's when the wallpaper stops.
 ExecStopPost=-/usr/bin/omasim restore-colors
+# The control socket goes with the daemon, rather than lingering until logout.
+ExecStopPost=-/usr/bin/rm -f %t/omasim.sock
 Restart=on-failure
 RestartSec=3
 # Rendering is the lowest-priority work on the machine.

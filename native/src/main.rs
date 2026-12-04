@@ -40,7 +40,7 @@ fn picture_size(v: &str) -> (u32, u32) {
     }
 }
 
-const USAGE: &str = "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim reset all   (every unsaved change, every formation: the theme as saved)\n       omasim defaults   (every formation and the panel's settings at their defaults, until saved)\n       omasim set KEY VALUE [FORMATION]   (FORMATION: that one's setting, not the one showing)\n       omasim set KEY VALUE --screen MONITOR   (independent screens: that monitor's own: its formation's view settings, particle_shape, window_opacity, fps)\n       omasim reset [FORMATION | --screen MONITOR]   (unsaved changes; no word: the one showing)\n       omasim enable|disable|goto|delete|duplicate FORMATION   (duplicate: a copy named Name_1)\n       omasim rename FORMATION NEW NAME   (up to 20 characters)\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim gpu [auto|ID]   (list the GPUs, or draw with one: an ID from the list, or auto)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation; no word: toggle)\n       omasim version   (what it was built and tested with, and the ffmpeg it finds)\n       omasim init [THEME]   (make a theme live with Omasim's own formations)\n       omasim restore-colors\n       omasim lock-screen on|off|check|status   (opt-in: the simulation keeps running on the lock screen, through a patched copy of Omarchy's lock; off puts Omarchy's own back)\n       omasim import FILE|- [picture flags]   (a .formation.js file, formation code, or a picture or video)\n       omasim image FILE|- [--name NAME] [picture flags]   (a picture or GIF as a turning formation of dots)\n       omasim pick [picture flags]   (choose a picture or GIF in the file picker, and import it)\n         picture flags: --dots N, --layers 1-4, --force (an animation past 7200 frames, at your peril), --density 25-200 (percent) and --jitter 0-1 (to 10, as experimental mode allows) to start at (both live later, for any formation: omasim set density|jitter N)\n       omasim shot <formation> <out.png> [--time S] [--size WxH, to 8192] [--fps N] [--distance D] [--height H] [--shape circle|square]\n       omasim still <formation> <out.png> [--size WxH] [--distance D] [--height H] [--move-x|y N] [--camera-x|y|z N] [--tilt|--roll DEG] [--zoom N]   (a theme background)\n       omasim clip <formation> <outdir> [--from S] [flags as still]   (frames ending on the still, for an intro video)\n       omasim palette <formation> [flags as still]   (the border and accent colours it gives, as JSON)\n       omasim bench <formation> [--frames N] [--fps N] [--size WxH] [--particles SHARE] [--scale SHARE] [--shape circle|square] [--density 25-200]   (the renderer's cost per frame)";
+const USAGE: &str = "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim reset all   (every unsaved change, every formation: the theme as saved)\n       omasim defaults   (every formation and the panel's settings at their defaults, until saved)\n       omasim set KEY VALUE [FORMATION]   (FORMATION: that one's setting, not the one showing)\n       omasim set KEY VALUE --screen MONITOR   (independent screens: that monitor's own: its formation's view settings, particle_shape, window_opacity, fps)\n       omasim reset [FORMATION | --screen MONITOR]   (unsaved changes; no word: the one showing)\n       omasim enable|disable|goto|delete|duplicate FORMATION   (duplicate: a copy named Name_1)\n       omasim rename FORMATION NEW NAME   (up to 20 characters)\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim gpu [auto|ID]   (list the GPUs, or draw with one: an ID from the list, or auto)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation; no word: toggle)\n       omasim version   (what it was built and tested with, and the ffmpeg it finds)\n       omasim init [THEME]   (make a theme live with Omasim's own formations)\n       omasim uninstall [--purge] [--keep-package]   (undo what init set up, then remove the package; --purge: the settings and every theme's live/ folder too)\n       omasim restore-colors\n       omasim lock-screen on|off|check|status   (opt-in: the simulation keeps running on the lock screen, through a patched copy of Omarchy's lock; off puts Omarchy's own back)\n       omasim import FILE|- [picture flags]   (a .formation.js file, formation code, or a picture or video)\n       omasim image FILE|- [--name NAME] [picture flags]   (a picture or GIF as a turning formation of dots)\n       omasim pick [picture flags]   (choose a picture or GIF in the file picker, and import it)\n         picture flags: --dots N, --layers 1-4, --force (an animation past 7200 frames, at your peril), --density 25-200 (percent) and --jitter 0-1 (to 10, as experimental mode allows) to start at (both live later, for any formation: omasim set density|jitter N)\n       omasim shot <formation> <out.png> [--time S] [--size WxH, to 8192] [--fps N] [--distance D] [--height H] [--shape circle|square]\n       omasim still <formation> <out.png> [--size WxH] [--distance D] [--height H] [--move-x|y N] [--camera-x|y|z N] [--tilt|--roll DEG] [--zoom N]   (a theme background)\n       omasim clip <formation> <outdir> [--from S] [flags as still]   (frames ending on the still, for an intro video)\n       omasim palette <formation> [flags as still]   (the border and accent colours it gives, as JSON)\n       omasim bench <formation> [--frames N] [--fps N] [--size WxH] [--particles SHARE] [--scale SHARE] [--shape circle|square] [--density 25-200]   (the renderer's cost per frame)";
 
 fn usage() -> ! {
     eprintln!("{}", USAGE);
@@ -1103,8 +1103,17 @@ fn init(theme: Option<&str>) -> Result<String, String> {
 /// The menu's Screensaver item (Super+Escape) launches Omarchy's screensaver directly:
 /// the user's menu extensions override it to try Omasim's first, as the idle clone does.
 /// An override of that item the user wrote is left alone.
+const MENU_ENTRY: &str = "  // Omasim: its screensaver when the wallpaper is live, Omarchy's otherwise.\n  \"system.screensaver\": {\"icon\":\"\u{f1104}\",\"label\":\"Screensaver\",\"action\":\"omasim-screensaver || omarchy-launch-screensaver force\"},\n";
+/// The idle plugin's screensaver command: Omarchy's, and as `omasim init` changes it.
+const IDLE_STOCK: &str = "|| omarchy-launch-screensaver\"";
+const IDLE_OURS: &str = "|| { omasim-screensaver || omarchy-launch-screensaver; }\"";
+/// Where the package puts the bar widget, which init links into Omarchy's plugins.
+const WIDGET: &str = "/usr/share/omasim/omarchy-plugin/omasim";
+/// What `omasim init` changed that isn't plain to see afterwards, for `omasim uninstall`.
+const INIT_NOTES: &str = "omasim/init.toml";
+
 fn menu_screensaver(file: &std::path::Path) -> String {
-    const ENTRY: &str = "  // Omasim: its screensaver when the wallpaper is live, Omarchy's otherwise.\n  \"system.screensaver\": {\"icon\":\"\u{f1104}\",\"label\":\"Screensaver\",\"action\":\"omasim-screensaver || omarchy-launch-screensaver force\"},\n";
+    const ENTRY: &str = MENU_ENTRY;
     let text = std::fs::read_to_string(file).unwrap_or_default();
     if text.contains("omasim-screensaver") {
         return "Menu: Screensaver is already Omasim's while the theme is live".into();
@@ -1152,6 +1161,57 @@ mod menu_tests {
         assert!(!std::fs::read_to_string(&f).unwrap().contains("omasim"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn uninstall_takes_out_only_what_init_put_in() {
+        let dir = std::env::temp_dir().join(format!("omasim-unmenu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = dir.join("omarchy-menu.jsonc");
+        // A file init made: gone again.
+        super::menu_screensaver(&f);
+        assert!(super::menu_unset(&f).unwrap().contains("Omarchy's again"));
+        assert!(!f.exists());
+        // Omarchy's template with the user's own lines: exactly as it was before init.
+        let before = "{\n  // mine\n  \"about\": {\"label\":\"A\"},\n}\n";
+        std::fs::write(&f, before).unwrap();
+        super::menu_screensaver(&f);
+        super::menu_unset(&f);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), before);
+        // Nothing of Omasim's: untouched, nothing said.
+        assert!(super::menu_unset(&f).is_none());
+        // A line of the user's own naming omasim-screensaver: left, and said so.
+        std::fs::write(&f, "{\n  \"system.screensaver\": {\"action\":\"omasim-screensaver\"},\n}\n").unwrap();
+        assert!(super::menu_unset(&f).unwrap().contains("left as it is"));
+        assert!(std::fs::read_to_string(&f).unwrap().contains("omasim-screensaver"));
+
+        // The idle clone: the same as Omarchy's but for Omasim's command, or not.
+        let (stock, clone) = (dir.join("stock"), dir.join("clone"));
+        for d in [&stock, &clone] {
+            std::fs::create_dir_all(d.join("sub")).unwrap();
+            std::fs::write(d.join("sub/x.qml"), "x").unwrap();
+        }
+        std::fs::write(stock.join("manifest.json"), "{\"id\":\"omarchy.idle\"}").unwrap();
+        std::fs::write(clone.join("manifest.json"), "{\"id\":\"u.idle\"}").unwrap();
+        let stock_qml = format!("run(\"a {}", super::IDLE_STOCK);
+        std::fs::write(stock.join("Service.qml"), &stock_qml).unwrap();
+        std::fs::write(clone.join("Service.qml"), stock_qml.replace(super::IDLE_STOCK, super::IDLE_OURS)).unwrap();
+        assert!(super::same_tree(&clone, &stock, "manifest.json", ("Service.qml", &stock_qml)));
+        std::fs::write(clone.join("sub/x.qml"), "changed by the user").unwrap();
+        assert!(!super::same_tree(&clone, &stock, "manifest.json", ("Service.qml", &stock_qml)));
+        std::fs::write(clone.join("sub/x.qml"), "x").unwrap();
+        std::fs::write(clone.join("extra.qml"), "added by the user").unwrap();
+        assert!(!super::same_tree(&clone, &stock, "manifest.json", ("Service.qml", &stock_qml)));
+
+        // init's notes: once glassy, a later init that finds it glassy doesn't forget.
+        let home = dir.join("home");
+        super::note_init(&home, false);
+        let notes = home.join(".config").join(super::INIT_NOTES);
+        assert!(std::fs::read_to_string(&notes).unwrap().contains("= false"));
+        super::note_init(&home, true);
+        super::note_init(&home, false);
+        assert!(std::fs::read_to_string(&notes).unwrap().contains("windows_made_glassy = true"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The rest of a first run, so that installing a theme and running `omasim init` is all
@@ -1162,6 +1222,13 @@ mod menu_tests {
 fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
     use std::process::{Command, Stdio};
     let mut notes = vec![];
+    // Set up by an earlier init (one older than its notes, if there are none yet): the
+    // widget linked under either name it has had.
+    let set_up_before = ["omasim.panel", "omasim"].iter().any(|n| {
+        std::fs::read_link(home.join(".config/omarchy/plugins").join(n))
+            .is_ok_and(|t| t == std::path::Path::new(WIDGET))
+    });
+    let had_notes = home.join(".config").join(INIT_NOTES).exists();
     let quiet = |cmd: &str, args: &[&str]| {
         Command::new(cmd)
             .args(args)
@@ -1181,7 +1248,7 @@ fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
     };
 
     // The bar widget.
-    let widget = std::path::Path::new("/usr/share/omasim/omarchy-plugin/omasim");
+    let widget = std::path::Path::new(WIDGET);
     let plugins = home.join(".config/omarchy/plugins");
     // Named after the plugin's id, as Omarchy names its own: `omarchy plugin remove`
     // looks the folder name up as the id, and only an enabled plugin it finds by that id
@@ -1257,22 +1324,8 @@ fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
     // (`omarchy plugin clone omarchy.idle`, which then replaces the built-in) whose
     // launch command tries omasim-screensaver first. That exits 1 when the current
     // theme isn't live, so other themes keep Omarchy's screensaver.
-    let ours = "|| { omasim-screensaver || omarchy-launch-screensaver; }\"";
-    let stock = "|| omarchy-launch-screensaver\"";
-    let idle_clone = || {
-        std::fs::read_dir(&plugins)
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .find(|d| {
-                !d.file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
-                    && std::fs::read_to_string(d.join("manifest.json"))
-                        .ok()
-                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                        .is_some_and(|m| m["omarchy"]["clonedFrom"] == "omarchy.idle")
-            })
-    };
+    let (ours, stock) = (IDLE_OURS, IDLE_STOCK);
+    let idle_clone = || idle_clone(&plugins);
     if !plugins.parent().is_some_and(|d| d.is_dir()) {
         notes.push("Screensaver: skipped (not an Omarchy desktop)".into());
     } else {
@@ -1351,9 +1404,16 @@ fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
     let mode = |out: Option<String>| out.map(|s| s.trim().to_string());
     match mode(output("omarchy-hyprland-window-transparency", &[])).as_deref() {
         None => notes.push("Windows: skipped (not an Omarchy desktop)".into()),
-        Some("glassy") => notes.push("Windows: already glassy".into()),
+        Some("glassy") => {
+            // An init older than its notes made them glassy, as far as can be told.
+            if set_up_before && !had_notes {
+                note_init(home, true);
+            }
+            notes.push("Windows: already glassy".into())
+        }
         Some("transparent") => notes.push(
             if quiet("omarchy-hyprland-window-transparency", &["glassy"]) {
+                note_init(home, true);
                 "Windows: glassy, so the wallpaper shows behind terminals (omarchy hyprland window transparency transparent undoes it)".into()
             } else {
                 "Windows: couldn't make them glassy; run omarchy hyprland window transparency glassy".into()
@@ -1364,6 +1424,9 @@ fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
             m
         )),
     }
+    // Written whatever happened above, so `omasim uninstall` can tell a setup made by
+    // this init (which says whether it made the windows glassy) from an older one.
+    note_init(home, false);
 
     // The wallpaper itself.
     let unit = "omasim.service";
@@ -1384,6 +1447,302 @@ fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
         );
     }
     notes
+}
+
+/// The first clone of Omarchy's idle plugin among the user's plugins, if any.
+fn idle_clone(plugins: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(plugins)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|d| {
+            !d.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                && std::fs::read_to_string(d.join("manifest.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .is_some_and(|m| m["omarchy"]["clonedFrom"] == "omarchy.idle")
+        })
+}
+
+/// Records what init changed (only ever set to true: a second init that finds the
+/// windows already glassy keeps the first one's answer).
+fn note_init(home: &std::path::Path, made_glassy: bool) {
+    let f = home.join(".config").join(INIT_NOTES);
+    let was = std::fs::read_to_string(&f).ok();
+    if was.as_deref().is_some_and(|t| t.contains("windows_made_glassy = true")) {
+        return;
+    }
+    if was.is_some() && !made_glassy {
+        return;
+    }
+    let _ = f.parent().map(std::fs::create_dir_all);
+    let _ = paths::replace(
+        &f,
+        format!("# What omasim init changed, for omasim uninstall to undo.\nwindows_made_glassy = {}\n", made_glassy).as_bytes(),
+    );
+}
+
+/// Takes Omasim's entry out of the menu extensions, as `menu_screensaver` put it in; a
+/// file that held nothing else (init made it) goes too.
+fn menu_unset(file: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    if !text.contains(MENU_ENTRY) {
+        return text.contains("omasim-screensaver").then(|| {
+            format!("Menu: {} still names omasim-screensaver, in a line of your own; left as it is", file.display())
+        });
+    }
+    let new = text.replacen(MENU_ENTRY, "", 1);
+    let empty = new.chars().filter(|c| !c.is_whitespace()).collect::<String>() == "{}";
+    let done = if empty {
+        std::fs::remove_file(file).is_ok()
+    } else {
+        paths::replace(file, new.as_bytes()).is_ok()
+    };
+    Some(if done {
+        "Menu: Screensaver is Omarchy's again".into()
+    } else {
+        format!("Menu: couldn't write {}", file.display())
+    })
+}
+
+/// Whether two folders hold the same files (no links), `skip` left out, `changed` read
+/// as given rather than from `a`.
+fn same_tree(a: &std::path::Path, b: &std::path::Path, skip: &str, changed: (&str, &str)) -> bool {
+    fn files(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) -> bool {
+        let Ok(rd) = std::fs::read_dir(dir) else { return false };
+        for e in rd.flatten() {
+            let Ok(t) = e.file_type() else { return false };
+            if t.is_dir() {
+                if !files(root, &e.path(), out) {
+                    return false;
+                }
+            } else if t.is_file() {
+                out.push(e.path().strip_prefix(root).unwrap_or(&e.path()).to_string_lossy().into_owned());
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+    let (mut fa, mut fb) = (vec![], vec![]);
+    if !files(a, a, &mut fa) || !files(b, b, &mut fb) {
+        return false;
+    }
+    fa.retain(|f| f != skip);
+    fb.retain(|f| f != skip);
+    fa.sort();
+    fb.sort();
+    fa == fb
+        && fa.iter().all(|f| {
+            let mine = if f == changed.0 {
+                Some(changed.1.as_bytes().to_vec())
+            } else {
+                std::fs::read(a.join(f)).ok()
+            };
+            mine.is_some() && mine == std::fs::read(b.join(f)).ok()
+        })
+}
+
+/// `omasim uninstall`: undoes what `omasim init` set up, in the user's own session, and
+/// then removes the package (unless `keep_package`; the package's removal runs it that
+/// way for each signed-in user, so `pacman -R omasim` alone cleans up too). What's the
+/// user's own stays: an idle clone they changed, a menu line they wrote, their settings
+/// and their themes' formations (unless `purge`).
+fn uninstall(purge: bool, keep_package: bool) -> i32 {
+    use std::process::{Command, Stdio};
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        eprintln!("omasim: HOME isn't set");
+        return 1;
+    };
+    let quiet = |cmd: &str, args: &[&str]| {
+        Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let output = |cmd: &str, args: &[&str]| {
+        Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let is_link = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    let mut notes: Vec<String> = vec![];
+    let omarchy = home.join(".config/omarchy");
+    let plugins = omarchy.join("plugins");
+
+    // The live lock screen first, while its script is still there.
+    let hooks = ["post-update.d", "post-boot.d"].map(|d| omarchy.join("hooks").join(d).join("omasim-lock"));
+    if plugins.join("omasim.lock").exists() || hooks.iter().any(|h| h.exists()) {
+        notes.push(match output("omasim-lock-screen", &["off"]) {
+            Some(o) => format!("Lock screen: {}", o.trim().trim_start_matches("omasim-lock-screen: ")),
+            None => "Lock screen: couldn't turn it off; run omasim lock-screen off".into(),
+        });
+    }
+    let _ = std::fs::remove_file(plugins.join(".omasim-lock-screen.lock"));
+
+    // The bar widget: disabled by its id (which takes it out of the bar), then its link,
+    // under either name an install gave it.
+    let links: Vec<_> = ["omasim.panel", "omasim"]
+        .iter()
+        .map(|n| plugins.join(n))
+        .filter(|l| std::fs::read_link(l).is_ok_and(|t| t == std::path::Path::new(WIDGET)))
+        .collect();
+    let shell_json = omarchy.join("shell.json");
+    let on_bar = || std::fs::read_to_string(&shell_json).is_ok_and(|t| t.contains("\"omasim.panel\""));
+    if !links.is_empty() || on_bar() {
+        quiet("omarchy-plugin-disable", &["omasim.panel"]);
+        for l in &links {
+            let _ = std::fs::remove_file(l);
+        }
+        quiet("omarchy-shell", &["shell", "rescanPlugins"]);
+        notes.push(if on_bar() {
+            "Bar widget: link removed, but the shell didn't take it off the bar (is it running?); omarchy plugin disable omasim.panel does".into()
+        } else {
+            "Bar widget: removed from the bar".into()
+        });
+    }
+
+    // The screensaver: init's idle clone goes if it's still just Omarchy's with Omasim's
+    // command; one the user changed since keeps their changes, with Omarchy's command back.
+    if let Some(clone) = idle_clone(&plugins).filter(|d| !is_link(d)) {
+        let service = clone.join("Service.qml");
+        let text = std::fs::read_to_string(&service).unwrap_or_default();
+        let id = std::fs::read_to_string(clone.join("manifest.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|m| m["id"].as_str().map(String::from))
+            .unwrap_or_default();
+        if text.contains(IDLE_OURS) && !id.is_empty() {
+            let reverted = text.replacen(IDLE_OURS, IDLE_STOCK, 1);
+            let stock = output("omarchy-plugin-catalog", &[])
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| {
+                    v.as_array()?
+                        .iter()
+                        .find(|p| p["id"] == "omarchy.idle")
+                        .and_then(|p| p["sourceDir"].as_str().map(std::path::PathBuf::from))
+                });
+            let untouched = stock.is_some_and(|s| same_tree(&clone, &s, "manifest.json", ("Service.qml", &reverted)));
+            if untouched {
+                quiet("omarchy-plugin-disable", &[&id]);
+                let gone = std::fs::remove_dir_all(&clone).is_ok();
+                quiet("omarchy-shell", &["shell", "rescanPlugins"]);
+                notes.push(if gone {
+                    format!("Screensaver: Omarchy's again ({} removed, Omarchy's idle plugin back)", id)
+                } else {
+                    format!("Screensaver: couldn't remove {}; omarchy plugin remove {} --yes does", clone.display(), id)
+                });
+            } else if paths::replace(&service, reverted.as_bytes()).is_ok() {
+                notes.push(format!(
+                    "Screensaver: Omarchy's again from the next login (or omarchy restart shell); {} has changes of yours, so it stays",
+                    id
+                ));
+            } else {
+                notes.push(format!("Screensaver: couldn't write {}", service.display()));
+            }
+        }
+    }
+    if let Some(n) = menu_unset(&omarchy.join("extensions/omarchy-menu.jsonc")) {
+        notes.push(n);
+    }
+
+    // Glassy windows, if init made them so (a setup older than its notes: as its README
+    // said to undo it).
+    let init_notes = std::fs::read_to_string(home.join(".config").join(INIT_NOTES)).ok();
+    let made_glassy = init_notes.as_deref().is_none_or(|t| t.contains("windows_made_glassy = true"));
+    let was_set_up = init_notes.is_some() || !links.is_empty();
+    if made_glassy
+        && was_set_up
+        && output("omarchy-hyprland-window-transparency", &[]).is_some_and(|m| m.trim() == "glassy")
+    {
+        notes.push(if quiet("omarchy-hyprland-window-transparency", &["transparent"]) {
+            "Windows: as Omarchy has them again".into()
+        } else {
+            "Windows: couldn't change them back; omarchy hyprland window transparency transparent does".into()
+        });
+    }
+
+    // The wallpaper: stopping it puts the theme's colours and Hyprland's blur back.
+    let unit = "omasim.service";
+    if quiet("systemctl", &["--user", "cat", unit])
+        && (quiet("systemctl", &["--user", "is-enabled", unit]) || quiet("systemctl", &["--user", "is-active", unit]))
+    {
+        notes.push(if quiet("systemctl", &["--user", "disable", "--now", unit]) {
+            "Wallpaper: stopped, and no longer starts with the session".into()
+        } else {
+            "Wallpaper: couldn't stop it; systemctl --user disable --now omasim does".into()
+        });
+    }
+    let _ = std::fs::remove_file(daemon::socket_path());
+
+    // What's the user's own: kept unless asked.
+    let themes = omarchy.join("themes");
+    let live: Vec<_> = std::fs::read_dir(&themes)
+        .map(|rd| rd.flatten().map(|e| e.path().join("live")).filter(|l| std::fs::symlink_metadata(l).is_ok()).collect())
+        .unwrap_or_default();
+    let settings = home.join(".config/omasim");
+    if purge {
+        let remove = |p: &std::path::Path| {
+            if is_link(p) || p.is_file() {
+                std::fs::remove_file(p).is_ok()
+            } else {
+                std::fs::remove_dir_all(p).is_ok()
+            }
+        };
+        let mut gone = 0;
+        for l in &live {
+            gone += remove(l) as usize;
+        }
+        let copy = home.join(".local/state/omarchy/current/theme/live");
+        if std::fs::symlink_metadata(&copy).is_ok() {
+            remove(&copy);
+        }
+        if std::fs::symlink_metadata(&settings).is_ok() {
+            remove(&settings);
+        }
+        notes.push(format!("Purged: Omasim's settings and the live/ folders of {} theme(s)", gone));
+        let current = std::fs::read_to_string(home.join(".local/state/omarchy/current/theme.name")).unwrap_or_default();
+        if themes.join("omasim").is_dir() {
+            if current.trim() == "omasim" {
+                notes.push("Theme: Omasim is the current theme, so it stays; switch to another, then omarchy theme remove omasim".into());
+            } else if quiet("omarchy-theme-remove", &["omasim"]) {
+                notes.push("Theme: Omasim removed".into());
+            }
+        }
+    } else if !live.is_empty() || settings.exists() {
+        let names: Vec<_> = live
+            .iter()
+            .filter_map(|l| l.parent()?.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        let _ = std::fs::remove_file(home.join(".config").join(INIT_NOTES));
+        notes.push(format!(
+            "Kept: your settings (~/.config/omasim){} (omasim uninstall --purge removes them)",
+            if names.is_empty() { String::new() } else { format!(" and the formations of {}", names.join(", ")) }
+        ));
+    }
+    if notes.is_empty() {
+        notes.push("Nothing of Omasim's to undo".into());
+    }
+    for n in &notes {
+        println!("{}", n);
+    }
+
+    if keep_package || !quiet("pacman", &["-Q", "omasim"]) {
+        return 0;
+    }
+    println!("Removing the package: sudo pacman -R omasim");
+    let err = std::os::unix::process::CommandExt::exec(Command::new("sudo").args(["pacman", "-R", "omasim"]));
+    eprintln!("omasim: sudo: {}; remove it with sudo pacman -R omasim", err);
+    1
 }
 
 fn cpu_ticks() -> f64 {
@@ -1618,6 +1977,11 @@ fn main() {
                 1
             }
         },
+        ["uninstall", rest @ ..]
+            if rest.iter().all(|a| matches!(*a, "--purge" | "--keep-package")) =>
+        {
+            uninstall(rest.contains(&"--purge"), rest.contains(&"--keep-package"))
+        }
         ["palette", file, rest @ ..] => match palette(
             file,
             &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
