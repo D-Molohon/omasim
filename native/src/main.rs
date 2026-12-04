@@ -1183,7 +1183,18 @@ fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
     // The bar widget.
     let widget = std::path::Path::new("/usr/share/omasim/omarchy-plugin/omasim");
     let plugins = home.join(".config/omarchy/plugins");
-    let link = plugins.join("omasim");
+    // Named after the plugin's id, as Omarchy names its own: `omarchy plugin remove`
+    // looks the folder name up as the id, and only an enabled plugin it finds by that id
+    // is disabled, which is what takes the widget out of the bar. 1.2.1 and earlier
+    // named the link `omasim`, so removing it left the widget's bar entry behind; such a
+    // link is renamed.
+    let link = plugins.join("omasim.panel");
+    let old_link = plugins.join("omasim");
+    if std::fs::symlink_metadata(&link).is_err()
+        && std::fs::read_link(&old_link).is_ok_and(|t| t == widget)
+    {
+        let _ = std::fs::rename(&old_link, &link);
+    }
     let enabled = || {
         output("omarchy-plugin-list", &["--json"])
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -1265,9 +1276,28 @@ fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
     if !plugins.parent().is_some_and(|d| d.is_dir()) {
         notes.push("Screensaver: skipped (not an Omarchy desktop)".into());
     } else {
+        let mut fresh = None;
         let clone = idle_clone().or_else(|| {
-            quiet("omarchy-plugin-clone", &["omarchy.idle"]);
-            idle_clone()
+            // omarchy-plugin-clone ends with a notification of its own, "Editing Cloned
+            // Plugin: Original plugin has been replace by clone", which reads like an
+            // error when it pops up during `omasim init`. The clone runs with
+            // omarchy-notification-send replaced by a bash function that does nothing,
+            // and Omasim says what it did instead.
+            let cloned = Command::new("omarchy-plugin-clone")
+                .arg("omarchy.idle")
+                .env("BASH_FUNC_omarchy-notification-send%%", "() { :; }")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            let clone = idle_clone();
+            if cloned {
+                fresh = clone
+                    .as_ref()
+                    .and_then(|d| d.file_name())
+                    .map(|n| n.to_string_lossy().into_owned());
+            }
+            clone
         });
         let service = clone.as_ref().map(|d| d.join("Service.qml"));
         match service.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
@@ -1296,6 +1326,20 @@ fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
                 "Screensaver: {} doesn't launch the screensaver the expected way; change its command to omasim-screensaver || omarchy-launch-screensaver",
                 service.unwrap().display()
             )),
+        }
+        // Sent after the shell restart above, which would otherwise take it away.
+        if let Some(name) = fresh {
+            quiet(
+                "omarchy-notification-send",
+                &[
+                    "-g",
+                    "\u{f0379}",
+                    "Omasim is the screensaver",
+                    &format!(
+                        "Idle now runs from a copy, {name}. To undo: omarchy plugin remove {name}"
+                    ),
+                ],
+            );
         }
         notes.push(menu_screensaver(&home.join(".config/omarchy/extensions/omarchy-menu.jsonc")));
     }

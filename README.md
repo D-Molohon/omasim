@@ -508,10 +508,15 @@ Removing the package stops the service and puts your theme's border and bar colo
 Hyprland's blur, if Omasim had paused it) back. Then undo what `omasim init` set up:
 
 ```sh
-omarchy plugin remove omasim --yes           # the bar widget
+omarchy plugin remove omasim.panel --yes     # the bar widget
 omarchy plugin remove "$USER.idle" --yes     # the screensaver: Omarchy's idle plugin comes back
 omarchy hyprland window transparency transparent   # windows as Omarchy has them
 ```
+
+Set up by Omasim 1.2.1 or older (and `omasim init` not run since)? The widget's link is
+named `omasim` there, which `omarchy plugin remove` doesn't match to the widget, so take it
+out of the bar first: `omarchy plugin disable omasim.panel`, then
+`omarchy plugin remove omasim --yes`.
 
 Your themes keep their `live/` folders and `~/.config/omasim/` keeps the settings; delete
 them to remove every trace.
@@ -655,7 +660,7 @@ says it's untested.
 `omasim init` adds the widget to the bar. To add it by hand instead:
 
 ```sh
-ln -s /usr/share/omasim/omarchy-plugin/omasim ~/.config/omarchy/plugins/omasim
+ln -s /usr/share/omasim/omarchy-plugin/omasim ~/.config/omarchy/plugins/omasim.panel
 omarchy-shell shell rescanPlugins
 omarchy plugin enable omasim.panel --section right
 ```
