@@ -1832,6 +1832,21 @@ Panel {
             onMoved: function(v) { root.send("window_opacity", v.toFixed(2)) }
             onReleased: function(v) { root.send("window_opacity", v.toFixed(2)) }
           }
+          // How bright the other windows' borders stay, next to the focused one's, while
+          // live colours colour each window: 0 to 75%, or in experimental mode 0 to 100%.
+          // One setting for every monitor.
+          OmasimSlider {
+            visible: root.live && !!root.status.live_colors && !!root.status.focus_borders
+            bar: root.bar
+            accent: root.accent
+            label: strings.t("Unfocused borders")
+            minimum: 0; maximum: root.experimental ? 1 : 0.75; step: 0.05
+            value: root.status.unfocused_brightness !== undefined ? root.status.unfocused_brightness : 0.75
+            format: function(v) { return Math.round(v * 100) + "%" }
+            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 1 ? n / 100 : n }
+            onMoved: function(v) { root.run(["set", "unfocused_brightness", v.toFixed(2)]) }
+            onReleased: function(v) { root.run(["set", "unfocused_brightness", v.toFixed(2)]) }
+          }
 
           // Discs or squares.
           Item {

@@ -177,9 +177,18 @@ With `live_colors` on, each window's border also shows what's right behind it. W
 windows are open, the wallpaper's final picture (brightness, trails, bloom and all) is
 copied at 320 pixels wide every 50 ms, riding on a frame the GPU draws anyway. Each window's
 frame is read at 96 points and fitted with a gradient of up to 10 colours (Hyprland's
-most) at whichever of 12 angles matches best; the inactive border gets a quieter version.
-Borders never light up with nothing behind them: over empty space they go black, and a
-point is never brighter than the particles right behind it or close by. In a sparse
+most) at whichever of 12 angles matches best. Borders never light up with nothing behind
+them: over empty space they go black, and a point is never brighter than the particles
+right behind it or close by.
+
+The focused window still stands out (`focus_borders`, on by default): its border is never
+darker than a mid grey, leaning on the formation's accent where nothing behind lights it,
+so it shows even over black (as in the Omarchy formation), while every other window's
+border keeps the live colours at 75% of their brightness (same hue and saturation), a
+step behind the focused one where a busy formation such as Star Tunnel lights both. The
+panel's **Unfocused borders** slider (in **System**) sets that share from 0 to 75%, or
+0 to 100% in experimental mode (`unfocused_brightness`). With `focus_borders = false`, every border follows
+what's behind it alike, the unfocused ones a little quieter. In a sparse
 field of dots (rain, stars), the border takes a soft glow along the whole stretch inside
 the field, so it doesn't flicker on and off between dots. Changes go to Hyprland as
 per-window colours, only when they've moved enough to see, and its border animation fades
@@ -447,8 +456,8 @@ listed app runs keeps it off until those apps close.
 ## Install
 
 ```sh
-curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.1/omasim-1.2.1-3-x86_64.pkg.tar.zst
-sudo pacman -U omasim-1.2.1-3-x86_64.pkg.tar.zst
+curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.2/omasim-1.2.2-1-x86_64.pkg.tar.zst
+sudo pacman -U omasim-1.2.2-1-x86_64.pkg.tar.zst
 omasim init omasim
 ```
 
@@ -684,6 +693,8 @@ dim_with_brightness = true # dim with the display backlight (the shell's brightn
 match_window_colors = true # window borders and the bar accent follow the formation
 live_colors = true        # ...and keep following it as it changes
 pause_blur = true         # turn Hyprland's blur off while the wallpaper moves
+focus_borders = true      # with live colours, the focused window's border always shows
+unfocused_brightness = 0.75 # ...and the others' at this share of the live colours (0-0.75)
 video_force_wake = true    # no screensaver or idle lock while media plays
 particle_shape = "circle" # or "square"
 window_opacity = 0.5      # how much of the wallpaper is hidden behind windows, 0 to 1

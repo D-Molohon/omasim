@@ -1,6 +1,6 @@
 .\" Omasim's manual page. Every command in `omasim`'s usage text and every key `omasim set`
 .\" and config.toml accept must appear here: a unit test (man_page_covers_the_cli) checks.
-.TH OMASIM 1 "December 2026" "omasim 1.2.1" "User Commands"
+.TH OMASIM 1 "December 2026" "omasim 1.2.2" "User Commands"
 .SH NAME
 omasim \- live particle formations as the Omarchy wallpaper, screensaver and lock screen
 .SH SYNOPSIS
@@ -419,6 +419,19 @@ And keep following it as it changes. Off, and locked off, in performance mode.
 .TP
 .BR pause_blur *
 Turn Hyprland's blur off while the wallpaper moves. Default true.
+.TP
+.BR focus_borders *
+With live colours, the focused window's border always shows: never darker than a mid
+grey, leaning on the formation's accent where nothing behind lights it (as on black),
+while the other windows' borders keep the live colours at
+.B unfocused_brightness
+of their brightness. False: every border
+follows what's behind it alike, the unfocused ones a little quieter. Default true.
+.TP
+.BR unfocused_brightness *
+With \fBfocus_borders\fR, the share of the live colours' brightness the other windows'
+borders keep (hue and saturation stay): 0 to 0.75, or 0 to 1 in experimental mode.
+The panel's System group has it as Unfocused borders. Default 0.75.
 .TP
 .BR video_force_wake *
 Video Force Wake: no screensaver or idle lock while a media player (a browser playing a

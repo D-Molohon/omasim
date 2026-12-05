@@ -108,6 +108,13 @@ pub enum Job {
         h: u32,
         /// Locked: colour the lock screen's password field, not the windows.
         locked: bool,
+        /// `focus_borders` on: Some, with the accent of what the screen shows (None
+        /// inside: not known, so Hyprland's own active colour). Off: None, the borders
+        /// as before (unfocused ones only a little quieter).
+        focus: Option<Option<[u8; 3]>>,
+        /// The share of the live colours' brightness the other windows' borders keep,
+        /// with `focus` (see `Config::unfocused_share`).
+        unfocused: f64,
     },
     /// Every window's border colours back to Hyprland's global ones.
     Reset,
@@ -139,8 +146,28 @@ impl Worker {
                             w,
                             h,
                             locked: true,
+                            ..
                         } => state.lock_field(&head, &px, w, h),
-                        Job::Frame { head, px, w, h, .. } => state.frame(&head, &px, w, h),
+                        Job::Frame {
+                            head,
+                            px,
+                            w,
+                            h,
+                            focus,
+                            unfocused,
+                            ..
+                        } => {
+                            state.unfocused = unfocused.clamp(0.0, 1.0);
+                            state.focus = focus.map(|a| {
+                                a.or_else(|| {
+                                    global("general:col.active_border")
+                                        .and_then(|g| first_colour(&g))
+                                })
+                                .unwrap_or([200, 200, 200])
+                                .map(f64::from)
+                            });
+                            state.frame(&head, &px, w, h)
+                        }
                         Job::Reset => state.reset(),
                     }
                 }
@@ -165,6 +192,10 @@ struct State {
     trace: Option<bool>,
     /// The reading being fitted, summed up (see `Sat`).
     sat: Sat,
+    /// `focus_borders`: the accent (0 to 255) the focused border leans on (see `focused`).
+    focus: Option<[f64; 3]>,
+    /// `unfocused_brightness` as it applies (see `Grad::focus_gradients`).
+    unfocused: f64,
 }
 
 /// A window's border: Hyprland's most stops, evenly spaced along one of `WANGLES`.
@@ -206,6 +237,27 @@ impl Grad {
             })
             .collect();
         format!("x {} {}deg", stops.join(" "), self.angle)
+    }
+
+    /// With `focus_borders`: the focused border (from the active stops) never darker than
+    /// a border needs to be seen, leaning on `accent` where nothing behind lights it (see
+    /// `focused`); every other window's border in the live colours at `share` of their
+    /// brightness (`unfocused_brightness`: every channel scaled alike, so hue and
+    /// saturation stay, a step behind the focused one where a busy formation lights both).
+    fn focus_gradients(&self, accent: [f64; 3], share: f64) -> (String, String) {
+        let act: [[f64; 3]; WSTOPS] = self.active.map(|c| focused(c, accent));
+        let ina: [[f64; 3]; WSTOPS] = self.active.map(|c| c.map(|v| v * share));
+        let form = |cols: &[[f64; 3]; WSTOPS], a: u8| {
+            let stops: Vec<String> = cols
+                .iter()
+                .map(|c| {
+                    let c = c.map(|v| v.round().clamp(0.0, 255.0) as u8);
+                    format!("rgba({:02x}{:02x}{:02x}{:02x})", c[0], c[1], c[2], a)
+                })
+                .collect();
+            format!("x {} {}deg", stops.join(" "), self.angle)
+        };
+        (form(&act, 0xee), form(&ina, 0xee))
     }
 
     /// Eases up towards the new reading by time (see `Fit::ease_from`), but goes down at
@@ -518,6 +570,46 @@ fn paint_light(colour: [f64; 3], e: f64, peak: f64, active: bool) -> [f64; 3] {
     // At full saturation the brightest channel is about twice the lightness.
     let l = l.min(peak * 0.6);
     crate::colors::hsl(h, s, l).map(|v| v as f64)
+}
+
+/// The least relative luminance a focused border has: about a mid grey, so it reads on a
+/// dark wallpaper whatever its hue (a dark blue at the same lightness as a yellow looks
+/// far darker, so lightness alone isn't enough).
+const FOCUS_LUMINANCE: f64 = 0.16;
+/// Relative luminance (WCAG) of a colour in 0 to 255.
+fn luminance(c: [f64; 3]) -> f64 {
+    let lin = |v: f64| {
+        let v = (v / 255.0).clamp(0.0, 1.0);
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+}
+
+/// The focused border's colour for a live one: as it is when it's bright enough to see;
+/// darker than that, mixed towards `accent` (black behind gives the accent itself), then
+/// lifted in lightness, keeping its hue, until it reaches `FOCUS_LUMINANCE`.
+fn focused(live: [f64; 3], accent: [f64; 3]) -> [f64; 3] {
+    let y = luminance(live);
+    if y >= FOCUS_LUMINANCE {
+        return live;
+    }
+    let t = 1.0 - y / FOCUS_LUMINANCE;
+    let mixed: [f64; 3] = std::array::from_fn(|c| live[c] * (1.0 - t) + accent[c] * t);
+    let (h, s, mut l) = to_hsl(mixed.map(|v| v / 255.0));
+    let mut out = mixed;
+    while luminance(out) < FOCUS_LUMINANCE && l < 0.95 {
+        l = (l + 0.02).min(0.95);
+        out = crate::colors::hsl(h, s, l).map(f64::from);
+    }
+    out
+}
+
+/// The first colour of a gradient in set_prop's form, as `global` gives it ("x
+/// rgba(rrggbbaa) … 45deg").
+fn first_colour(g: &str) -> Option<[u8; 3]> {
+    let word = g.split_whitespace().find(|w| w.starts_with("rgba("))?;
+    let hex = word.trim_start_matches("rgba(").trim_end_matches(')');
+    crate::colors::parse_hex(hex.get(..6)?)
 }
 
 /// How bright the picture is behind a border (see `energy_of`), 0 to 1. Empty space
@@ -937,7 +1029,10 @@ impl State {
             };
             let mut b = WinBorder::update(prev, grad, now);
             if b.changed(now) {
-                let (active, inactive) = (b.grad.gradient(true), b.grad.gradient(false));
+                let (active, inactive) = match self.focus {
+                    Some(accent) => b.grad.focus_gradients(accent, self.unfocused),
+                    None => (b.grad.gradient(true), b.grad.gradient(false)),
+                };
                 if trace {
                     eprintln!("omasim: border {} {}x{}: {}", c.address, c.w, c.h, active);
                 }
@@ -1520,6 +1615,33 @@ fn to_hsl([r, g, b]: [f64; 3]) -> (f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_focused_border_stands_out_even_on_black() {
+        // Live colours from nothing behind (black), a dim dark blue, a dim red, and a
+        // bright one; accents from a grey (Omarchy-like) to a dark blue and black.
+        for live in [[0.0, 0.0, 0.0], [10.0, 20.0, 90.0], [70.0, 10.0, 10.0], [60.0, 230.0, 240.0]] {
+            for accent in [[200.0, 200.0, 200.0], [76.0, 234.0, 240.0], [20.0, 40.0, 160.0], [0.0, 0.0, 0.0]] {
+                let f = focused(live, accent);
+                assert!(luminance(f) >= FOCUS_LUMINANCE - 1e-3, "{live:?} {accent:?}: focused {f:?}");
+            }
+        }
+        // The other windows keep the live colours' hue, at three quarters of their
+        // brightness; black behind stays black there while the focused one shows.
+        let g = Grad { angle: 45, active: [[200.0, 100.0, 40.0]; WSTOPS], inactive: [[0.0; 3]; WSTOPS] };
+        let (f, u) = g.focus_gradients([76.0, 234.0, 240.0], 0.75);
+        assert!(f.contains("rgba(c86428ee)") && u.contains("rgba(964b1eee)"), "{f} / {u}");
+        let g = Grad { angle: 45, active: [[0.0; 3]; WSTOPS], inactive: [[0.0; 3]; WSTOPS] };
+        let (f, u) = g.focus_gradients([76.0, 234.0, 240.0], 0.75);
+        assert!(u.contains("rgba(000000ee)") && !f.contains("rgba(000000"), "{f} / {u}");
+        // Bright enough already: kept as it is.
+        assert_eq!(focused([60.0, 230.0, 240.0], [0.0; 3]), [60.0, 230.0, 240.0]);
+        // Black behind takes the accent's hue.
+        let f = focused([0.0; 3], [76.0, 234.0, 240.0]);
+        assert!(f[2] > f[0] && f[1] > f[0], "{f:?}");
+        assert_eq!(first_colour("x rgba(39efe7ee) rgba(138decee) 45deg"), Some([0x39, 0xef, 0xe7]));
+        assert_eq!(first_colour("45deg"), None);
+    }
 
     const FULL: [f64; 4] = [0.0, 0.0, 1e9, 1e9];
 

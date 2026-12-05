@@ -1158,6 +1158,13 @@ impl State {
         if cfg!(test) {
             return;
         }
+        // The accent of what this screen shows, for the focused window's border where
+        // nothing behind lights it (None: Hyprland's own active colour, see behind.rs).
+        let shown = self
+            .pinned_file(head)
+            .map(|f| export::stem(&f).to_string())
+            .unwrap_or_else(|| self.current_name());
+        let accent = self.palette_of(&shown).flatten().map(|p| p.accent);
         self.behind
             .get_or_insert_with(crate::behind::Worker::start)
             .send(crate::behind::Job::Frame {
@@ -1166,6 +1173,8 @@ impl State {
                 w,
                 h,
                 locked: self.locked,
+                focus: self.config.focus_borders.then_some(accent),
+                unfocused: self.config.unfocused_share(),
             });
     }
 
@@ -1969,6 +1978,8 @@ impl State {
                 "match_window_colors" => self.config.follow_colors = *v != 0.0,
                 "live_colors" => self.config.live_colors = *v != 0.0,
                 "pause_blur" => self.config.pause_blur = *v != 0.0,
+                "focus_borders" => self.config.focus_borders = *v != 0.0,
+                "unfocused_brightness" => self.config.unfocused_brightness = *v,
                 "video_force_wake" => self.config.video_force_wake = *v != 0.0,
                 "lock_screen" => self.config.lock_screen = *v != 0.0,
                 "window_opacity" => self.config.window_shade = *v,
@@ -3047,6 +3058,7 @@ impl State {
                 | "match_window_colors"
                 | "live_colors"
                 | "pause_blur"
+                | "focus_borders"
                 | "video_force_wake"
                 | "lock_screen"
                 | "performance_keep_moving",
@@ -3057,6 +3069,7 @@ impl State {
                 | "match_window_colors"
                 | "live_colors"
                 | "pause_blur"
+                | "focus_borders"
                 | "video_force_wake"
                 | "lock_screen"
                 | "performance_keep_moving",
@@ -3067,6 +3080,7 @@ impl State {
                 | "match_window_colors"
                 | "live_colors"
                 | "pause_blur"
+                | "focus_borders"
                 | "video_force_wake"
                 | "lock_screen"
                 | "performance_keep_moving",
@@ -3095,6 +3109,7 @@ impl State {
             | "match_window_colors"
             | "live_colors"
             | "pause_blur"
+            | "focus_borders"
             | "video_force_wake"
             | "lock_screen"
             | "performance_keep_moving" => {
@@ -3109,6 +3124,9 @@ impl State {
                 self.live_global.insert(key.into(), v.clamp(0.02, 1.0));
             }
             "window_opacity" => {
+                self.live_global.insert(key.into(), v.clamp(0.0, 1.0));
+            }
+            "unfocused_brightness" => {
                 self.live_global.insert(key.into(), v.clamp(0.0, 1.0));
             }
             "particle_shape" => {
@@ -3520,6 +3538,8 @@ impl State {
             "live_colors": self.config.live_colors,
             "live_colors_locked": self.performance,
             "pause_blur": self.config.pause_blur,
+            "focus_borders": self.config.focus_borders,
+            "unfocused_brightness": self.config.unfocused_brightness,
             "video_force_wake": self.config.video_force_wake,
             "media_playing": MediaWatch::get().playing(),
             "lock_screen": self.config.lock_screen,
@@ -4438,6 +4458,27 @@ mod tests {
         s.set_option("video_force_wake", "false").unwrap();
         assert!(!s.stay_awake(true), "turned off");
         assert!(s.set_option("video_force_wake", "maybe").is_err());
+    }
+
+    #[test]
+    fn unfocused_borders_keep_their_usual_reach_outside_experimental_mode() {
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        assert_eq!(s.config.unfocused_share(), 0.75, "the default");
+        s.set_option("unfocused_brightness", "0").unwrap();
+        assert_eq!(s.config.unfocused_share(), 0.0, "down to 0 in any mode");
+        s.set_option("unfocused_brightness", "0.9").unwrap();
+        assert_eq!(s.config.unfocused_brightness, 0.9, "kept as set");
+        assert_eq!(s.config.unfocused_share(), 0.75, "held to 75% outside experimental mode");
+        s.config.experimental = true;
+        assert_eq!(s.config.unfocused_share(), 0.9);
+        // (Setting it rebuilds the configuration from what's saved, experimental mode too.)
+        s.set_option("unfocused_brightness", "1.5").unwrap();
+        s.config.experimental = true;
+        assert_eq!(s.config.unfocused_share(), 1.0, "kept to 0..1");
+        s.config.experimental = false;
+        assert_eq!(s.config.unfocused_share(), 0.75);
     }
 
     /// Performance mode turns live colours off and keeps them from being changed; the

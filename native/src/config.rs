@@ -78,6 +78,8 @@ pub fn zoom_factor(zoom: f64) -> f64 {
 
 /// Jitter's reach outside experimental mode (in it, 10).
 pub const JITTER_USUAL: f64 = 1.0;
+/// `unfocused_brightness`'s most outside experimental mode (in it, 1).
+pub const UNFOCUSED_USUAL: f64 = 0.75;
 
 impl ExportOptions {
     /// The camera's distance and height with the zoom applied: both scaled alike, so the
@@ -218,6 +220,11 @@ pub struct Config {
     pub live_colors: bool,
     /// Hyprland's blur is turned off while the wallpaper moves (see blur.rs).
     pub pause_blur: bool,
+    /// The focused window's border stands out from the rest (see behind.rs).
+    pub focus_borders: bool,
+    /// With `focus_borders`, the share of the live colours' brightness the other windows'
+    /// borders keep, as set (0 to 1; see `unfocused_share`).
+    pub unfocused_brightness: f64,
     /// Media playing (MPRIS) keeps the session from going idle: no screensaver, no idle lock.
     pub video_force_wake: bool,
     /// The wallpaper keeps moving on the lock screen, drawn above it (with Omasim's lock
@@ -337,6 +344,8 @@ impl Default for Config {
             hold_left: -1.0,
             live_colors: true,
             pause_blur: true,
+            focus_borders: true,
+            unfocused_brightness: 0.75,
             video_force_wake: true,
             lock_screen: false,
             low_battery: true,
@@ -427,6 +436,17 @@ impl Config {
             .cloned()
             .unwrap_or_else(|| self.defaults.clone());
         self.within_reach(o)
+    }
+
+    /// The share the other windows' borders keep (see behind.rs): as set in experimental
+    /// mode, otherwise up to `UNFOCUSED_USUAL`.
+    pub fn unfocused_share(&self) -> f64 {
+        let v = self.unfocused_brightness.clamp(0.0, 1.0);
+        if self.experimental {
+            v
+        } else {
+            v.min(UNFOCUSED_USUAL)
+        }
     }
 
     /// Past the usual reach only in experimental mode (kept as set, for when it's on).
@@ -573,6 +593,8 @@ impl Config {
                     ("hold", _) => c.hold = value == "true",
                     ("live_colors", _) => c.live_colors = value == "true",
                     ("pause_blur", _) => c.pause_blur = value == "true",
+                    ("focus_borders", _) => c.focus_borders = value == "true",
+                    ("unfocused_brightness", Some(v)) => c.unfocused_brightness = v.clamp(0.0, 1.0),
                     ("video_force_wake", _) => c.video_force_wake = value == "true",
                     ("lock_screen", _) => c.lock_screen = value == "true",
                     ("low_battery", _) => c.low_battery = value == "true",
@@ -825,6 +847,7 @@ pub fn toml_value(key: &str, v: f64) -> String {
         | "auto_performance"
         | "live_colors"
         | "pause_blur"
+        | "focus_borders"
         | "video_force_wake"
         | "lock_screen"
         | "experimental" => (if v != 0.0 { "true" } else { "false" }).into(),
