@@ -1,9 +1,9 @@
 --- a/LockView.qml
 +++ b/LockView.qml
-@@ -19,6 +19,24 @@
-   property bool loadBackground: true
+@@ -22,6 +22,24 @@
    property string passwordText: ""
    property bool syncingPasswordText: false
+   property bool viewReady: false
 +  // Omasim: the field alone, over a transparent background, for the panel that shows
 +  // it above the live wallpaper Omasim draws over the lock. It only mirrors the lock
 +  // surface's field, which keeps the keyboard and does the authentication.
@@ -25,7 +25,7 @@
  
    readonly property string placeholderText: Commons.I18n.t("lock.enterPassword")
    readonly property int fieldWidth: 381
-@@ -37,9 +55,16 @@
+@@ -40,9 +58,16 @@
      : 1
    readonly property bool showPasswordCursor: inputEnabled && !authenticatingPassword && failureMessage.length === 0
    readonly property bool errorState: failureMessage.length > 0
@@ -43,7 +43,7 @@
  
    // A video wallpaper shows its still poster: nothing plays behind the lock.
    readonly property bool video: Util.isVideoPath(root.backgroundPath)
-@@ -104,11 +129,12 @@
+@@ -118,11 +143,12 @@
  
    Rectangle {
      anchors.fill: parent
@@ -57,8 +57,8 @@
        anchors.fill: parent
        path: root.loadBackground ? (root.video ? root.videoPosterPath : root.backgroundPath) : ""
        version: root.backgroundVersion
-@@ -121,7 +147,22 @@
-       decodeSize: Qt.size(width, height)
+@@ -138,7 +164,22 @@
+         : Qt.size(width, height)
      }
  
 +    Image {
@@ -80,7 +80,7 @@
        anchors.fill: wallpaper
        source: wallpaper
        autoPaddingEnabled: false
-@@ -133,12 +174,25 @@
+@@ -150,12 +191,25 @@
      }
  
      MouseArea {
@@ -106,7 +106,7 @@
      BorderSurface {
        id: inputField
        width: root.fieldWidth
-@@ -148,6 +202,11 @@
+@@ -165,6 +219,11 @@
        borderSpec: root.inputBorderSpec
        radius: Style.cornerRadius
        clip: true
@@ -116,11 +116,11 @@
 +      // lifts that over the lock, and on its own when it doesn't.
 +      opacity: root.fieldShown ? 1 : 0
  
-       TextInput {
-         id: passwordInput
+       transform: Translate {
+         id: shakeTransform
 --- a/Service.qml
 +++ b/Service.qml
-@@ -47,6 +47,149 @@
+@@ -48,6 +48,149 @@
    property int knownScreenCount: 0
    property bool previewVisible: false
    property string enteredPassword: ""
@@ -270,7 +270,7 @@
    property string pendingPassword: ""
    property string failureMessage: ""
    property int failedAttempts: 0
-@@ -234,8 +377,24 @@
+@@ -242,8 +385,24 @@
      return true
    }
  
@@ -295,25 +295,25 @@
  
      lockRequested = false
      pendingSessionLock = false
-@@ -244,6 +403,9 @@
-     resetAuthenticationState()
+@@ -253,6 +412,9 @@
      idleBlankTimer.stop()
      sessionLock.locked = false
+     syncSessionLocked()
 +    // Omasim: its stills are removed at unlock; the next lock sends fresh ones.
 +    root.omasimStillWants = ({})
 +    root.omasimStills = ({})
      logEvent("unlocked")
      runWake()
    }
-@@ -255,6 +417,7 @@
+@@ -271,6 +433,7 @@
    }
  
-   function runWake() {
+   function runWake(delayMs) {
 +    displayBlanked = false
-     if (!wakeProcess.running) wakeProcess.running = true
-     if (lockRequested) armBlankTimer()
-     resumeFingerprint()
-@@ -349,6 +512,7 @@
+     if (lockRequested && fingerprintPaused && fingerprintResumeTimer.running
+         && FingerprintModel.spannedSleep(Date.now() - fingerprintResumeTimer.lastTickMs, fingerprintResumeTimer.interval)) {
+       fingerprintResumeTimer.stop()
+@@ -371,6 +534,7 @@
    }
  
    function runBlank() {
@@ -321,7 +321,7 @@
      pauseFingerprint()
      if (!blankProcess.running) blankProcess.running = true
    }
-@@ -471,6 +635,10 @@
+@@ -497,6 +661,10 @@
      onSecureStateChanged: {
        root.logEvent("secure=" + secure)
        if (secure) {
@@ -332,7 +332,7 @@
          root.pendingSessionLock = false
          sessionLockStabilizeTimer.stop()
          pendingSessionLockTimer.stop()
-@@ -522,9 +690,127 @@
+@@ -551,9 +719,127 @@
          onPasswordTextEdited: function(password) { root.enteredPassword = password }
          onSubmitPassword: function(password) { root.submitPassword(password) }
          onClearFailureRequested: root.failureMessage = ""
@@ -461,7 +461,7 @@
      }
    }
  
-@@ -766,7 +1052,9 @@
+@@ -853,7 +1139,9 @@
  
    Timer {
      id: idleBlankTimer
@@ -472,7 +472,7 @@
      // A resume reaches this as soon as the kernel thaws, seconds before the
      // panel lights (on NVIDIA it waits out a VT switch and a modeset), so the
      // idle run-up blanked the lock just as it appeared.
-@@ -911,6 +1199,55 @@
+@@ -1018,6 +1306,55 @@
        return "ok"
      }
  
