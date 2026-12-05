@@ -40,7 +40,7 @@ fn picture_size(v: &str) -> (u32, u32) {
     }
 }
 
-const USAGE: &str = "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim reset all   (every unsaved change, every formation: the theme as saved)\n       omasim defaults   (every formation and the panel's settings at their defaults, until saved)\n       omasim set KEY VALUE [FORMATION]   (FORMATION: that one's setting, not the one showing)\n       omasim set KEY VALUE --screen MONITOR   (independent screens: that monitor's own: its formation's view settings, particle_shape, window_opacity, fps)\n       omasim reset [FORMATION | --screen MONITOR]   (unsaved changes; no word: the one showing)\n       omasim enable|disable|goto|delete|duplicate FORMATION   (duplicate: a copy named Name_1)\n       omasim rename FORMATION NEW NAME   (up to 20 characters)\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim gpu [auto|ID]   (list the GPUs, or draw with one: an ID from the list, or auto)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation; no word: toggle)\n       omasim version   (what it was built and tested with, and the ffmpeg it finds)\n       omasim init [THEME]   (make a theme live with Omasim's own formations)\n       omasim uninstall [--purge] [--keep-package]   (undo what init set up, then remove the package; --purge: the settings and every theme's live/ folder too)\n       omasim restore-colors\n       omasim lock-screen on|off|check|status   (opt-in: the simulation keeps running on the lock screen, through a patched copy of Omarchy's lock; off puts Omarchy's own back)\n       omasim import FILE|- [picture flags]   (a .formation.js file, formation code, or a picture or video)\n       omasim image FILE|- [--name NAME] [picture flags]   (a picture or GIF as a turning formation of dots)\n       omasim pick [picture flags]   (choose a picture or GIF in the file picker, and import it)\n         picture flags: --dots N, --layers 1-4, --force (an animation past 7200 frames, at your peril), --density 25-200 (percent) and --jitter 0-1 (to 10, as experimental mode allows) to start at (both live later, for any formation: omasim set density|jitter N)\n       omasim shot <formation> <out.png> [--time S] [--size WxH, to 8192] [--fps N] [--distance D] [--height H] [--shape circle|square]\n       omasim still <formation> <out.png> [--size WxH] [--distance D] [--height H] [--move-x|y N] [--camera-x|y|z N] [--tilt|--roll DEG] [--zoom N]   (a theme background)\n       omasim clip <formation> <outdir> [--from S] [flags as still]   (frames ending on the still, for an intro video)\n       omasim palette <formation> [flags as still]   (the border and accent colours it gives, as JSON)\n       omasim bench <formation> [--frames N] [--fps N] [--size WxH] [--particles SHARE] [--scale SHARE] [--shape circle|square] [--density 25-200]   (the renderer's cost per frame)";
+const USAGE: &str = "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim reset all   (every unsaved change, every formation: the theme as saved)\n       omasim defaults   (every formation and the panel's settings at their defaults, until saved)\n       omasim set KEY VALUE [FORMATION]   (FORMATION: that one's setting, not the one showing)\n       omasim set KEY VALUE --screen MONITOR   (independent screens: that monitor's own: its formation's view settings, particle_shape, window_opacity, fps)\n       omasim reset [FORMATION | --screen MONITOR]   (unsaved changes; no word: the one showing)\n       omasim enable|disable|goto|delete|duplicate FORMATION   (duplicate: a copy named Name_1)\n       omasim rename FORMATION NEW NAME   (up to 20 characters)\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim gpu [auto|ID]   (list the GPUs, or draw with one: an ID from the list, or auto)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation; no word: toggle)\n       omasim version   (what it was built and tested with, and the ffmpeg it finds)\n       omasim init [THEME] [--lock-screen]   (make a theme live with Omasim's own formations; --lock-screen: the live lock screen too)\n       omasim uninstall [--purge] [--keep-package]   (undo what init set up, then remove the package; --purge: the settings and every theme's live/ folder too)\n       omasim restore-colors\n       omasim lock-screen on|off|check|status   (opt-in: the simulation keeps running on the lock screen, through a patched copy of Omarchy's lock; off puts Omarchy's own back; on|off --detach: run in the background, as the panel's switch does)\n       omasim import FILE|- [picture flags]   (a .formation.js file, formation code, or a picture or video)\n       omasim image FILE|- [--name NAME] [picture flags]   (a picture or GIF as a turning formation of dots)\n       omasim pick [picture flags]   (choose a picture or GIF in the file picker, and import it)\n         picture flags: --dots N, --layers 1-4, --force (an animation past 7200 frames, at your peril), --density 25-200 (percent) and --jitter 0-1 (to 10, as experimental mode allows) to start at (both live later, for any formation: omasim set density|jitter N)\n       omasim shot <formation> <out.png> [--time S] [--size WxH, to 8192] [--fps N] [--distance D] [--height H] [--shape circle|square]\n       omasim still <formation> <out.png> [--size WxH] [--distance D] [--height H] [--move-x|y N] [--camera-x|y|z N] [--tilt|--roll DEG] [--zoom N]   (a theme background)\n       omasim clip <formation> <outdir> [--from S] [flags as still]   (frames ending on the still, for an intro video)\n       omasim palette <formation> [flags as still]   (the border and accent colours it gives, as JSON)\n       omasim bench <formation> [--frames N] [--fps N] [--size WxH] [--particles SHARE] [--scale SHARE] [--shape circle|square] [--density 25-200]   (the renderer's cost per frame)";
 
 fn usage() -> ! {
     eprintln!("{}", USAGE);
@@ -1103,6 +1103,53 @@ fn init(theme: Option<&str>) -> Result<String, String> {
 /// The menu's Screensaver item (Super+Escape) launches Omarchy's screensaver directly:
 /// the user's menu extensions override it to try Omasim's first, as the idle clone does.
 /// An override of that item the user wrote is left alone.
+/// `omasim init`'s words: a theme, `--lock-screen`, both (in either order) or neither.
+fn init_args<'a>(rest: &[&'a str]) -> Option<(Option<&'a str>, bool)> {
+    let lock = rest.contains(&"--lock-screen");
+    let others: Vec<&str> = rest.iter().copied().filter(|a| *a != "--lock-screen").collect();
+    match others.as_slice() {
+        [] => Some((None, lock)),
+        [t] if !t.starts_with('-') && rest.len() <= 2 => Some((Some(*t), lock)),
+        _ => None,
+    }
+}
+
+/// init's last line: which lock screen is in use. With `turn_on`, Omasim's live lock
+/// screen is switched on first (`omasim lock-screen on`), saying how that went;
+/// otherwise, where it isn't on, how to have it.
+fn lock_note(turn_on: bool) -> String {
+    let ours = || {
+        std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join(".config/omarchy/plugins/omasim.lock/.omasim-lock"))
+            .is_some_and(|m| m.is_file())
+    };
+    if turn_on {
+        let out = std::process::Command::new("omasim-lock-screen")
+            .arg("on")
+            .stdin(std::process::Stdio::null())
+            .output();
+        let said = |o: &std::process::Output| {
+            let text = String::from_utf8_lossy(if o.status.success() { &o.stdout } else { &o.stderr }).into_owned();
+            text.lines()
+                .rfind(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches("omasim-lock-screen: ")
+                .to_string()
+        };
+        return match out {
+            Ok(o) if o.status.success() => format!("Lock screen: {}", said(&o)),
+            Ok(o) => format!("Lock screen: not turned on: {} (Omarchy's own lock stays)", said(&o)),
+            Err(e) => format!("Lock screen: couldn't run omasim-lock-screen ({}); Omarchy's own lock stays", e),
+        };
+    }
+    if ours() {
+        "Lock screen: Omasim's, the simulation keeps running on it (omasim lock-screen off puts Omarchy's back)".into()
+    } else {
+        "Lock screen: Omarchy's. omasim lock-screen on keeps the simulation running on it, with the password field over it".into()
+    }
+}
+
 const MENU_ENTRY: &str = "  // Omasim: its screensaver when the wallpaper is live, Omarchy's otherwise.\n  \"system.screensaver\": {\"icon\":\"\u{f1104}\",\"label\":\"Screensaver\",\"action\":\"omasim-screensaver || omarchy-launch-screensaver force\"},\n";
 /// The idle plugin's screensaver command: Omarchy's, and as `omasim init` changes it.
 const IDLE_STOCK: &str = "|| omarchy-launch-screensaver\"";
@@ -1160,6 +1207,19 @@ mod menu_tests {
         assert!(super::menu_screensaver(&f).contains("left as set"));
         assert!(!std::fs::read_to_string(&f).unwrap().contains("omasim"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_takes_a_theme_and_lock_screen_in_either_order() {
+        use super::init_args;
+        assert_eq!(init_args(&[]), Some((None, false)));
+        assert_eq!(init_args(&["omasim"]), Some((Some("omasim"), false)));
+        assert_eq!(init_args(&["--lock-screen"]), Some((None, true)));
+        assert_eq!(init_args(&["omasim", "--lock-screen"]), Some((Some("omasim"), true)));
+        assert_eq!(init_args(&["--lock-screen", "omasim"]), Some((Some("omasim"), true)));
+        assert_eq!(init_args(&["a", "b"]), None);
+        assert_eq!(init_args(&["--lock"]), None);
+        assert_eq!(init_args(&["omasim", "--lock-screen", "x"]), None);
     }
 
     #[test]
@@ -1683,6 +1743,17 @@ fn uninstall(purge: bool, keep_package: bool) -> i32 {
         });
     }
     let _ = std::fs::remove_file(daemon::socket_path());
+    // The session's runtime folder goes at logout anyway; Omasim's things in it go now:
+    // the lock screen's stills folder and the lock-screen script's lock file.
+    if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(std::path::PathBuf::from) {
+        let stills = run.join("omasim");
+        if is_link(&stills) {
+            let _ = std::fs::remove_file(&stills);
+        } else if stills.is_dir() {
+            let _ = std::fs::remove_dir_all(&stills);
+        }
+        let _ = std::fs::remove_file(run.join("omasim-lock-screen.lock"));
+    }
 
     // What's the user's own: kept unless asked.
     let themes = omarchy.join("themes");
@@ -1891,6 +1962,28 @@ fn main() {
         }
         ["screensaver", "stop"] => client("screensaver stop"),
         // The live lock screen's installer (extras/omasim-lock-screen), opt-in.
+        // From the panel's switch: on and off restart the shell the panel runs in, which
+        // would take a run started from it down part way, so it runs in the user's service
+        // manager instead, on its own, and says so in a notification if it fails. One at a
+        // time (the unit's name): a second while one runs is refused.
+        ["lock-screen", action @ ("on" | "off"), "--detach"] => {
+            let ok = std::process::Command::new("systemd-run")
+                .args(["--user", "--collect", "--quiet", "--unit=omasim-lock-screen-switch", "/bin/sh", "-c"])
+                .arg(r#"out=$(omasim-lock-screen "$1" 2>&1) || notify-send -a Omasim "Omasim lock screen" "$(printf '%s
+' "$out" | tail -n 1)""#)
+                .args(["sh", action])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                0
+            } else {
+                eprintln!("omasim: the lock screen is still being switched (or systemd-run couldn't start it); try again in a moment");
+                1
+            }
+        }
         ["lock-screen", rest @ ..] => {
             let err = std::os::unix::process::CommandExt::exec(
                 std::process::Command::new("omasim-lock-screen").args(rest),
@@ -1967,16 +2060,20 @@ fn main() {
                 client(&format!("rename {} {}", one_word(name), new))
             }
         }
-        ["init", rest @ ..] if rest.len() <= 1 => match init(rest.first().copied()) {
-            Ok(m) => {
-                println!("{}", m);
-                0
+        ["init", rest @ ..] if init_args(rest).is_some() => {
+            let (theme, lock) = init_args(rest).unwrap_or_default();
+            match init(theme) {
+                Ok(m) => {
+                    println!("{}", m);
+                    println!("{}", lock_note(lock));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("omasim: {}", e);
+                    1
+                }
             }
-            Err(e) => {
-                eprintln!("omasim: {}", e);
-                1
-            }
-        },
+        }
         ["uninstall", rest @ ..]
             if rest.iter().all(|a| matches!(*a, "--purge" | "--keep-package")) =>
         {

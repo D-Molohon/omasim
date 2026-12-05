@@ -1930,6 +1930,43 @@ Panel {
             }
           }
 
+          // The live lock screen (opt-in): the simulation keeps running behind the password
+          // field. The switch runs the whole of omasim lock-screen on/off (Omasim's copy of
+          // Omarchy's lock, its hooks and the guard), not only the setting, so off puts
+          // Omarchy's own lock back. Both restart the shell (and so this panel), so it runs
+          // in the background (--detach); a failure comes up as a notification.
+          Item {
+            visible: root.live
+            width: parent.width
+            implicitHeight: Math.max(lockLabel.implicitHeight, lockSwitch.implicitHeight)
+            Column {
+              id: lockLabel
+              anchors.left: parent.left
+              anchors.right: lockSwitch.left
+              anchors.verticalCenter: parent.verticalCenter
+              PanelSectionHeader {
+                text: strings.t("Live lock screen")
+                foreground: root.fg
+                fontFamily: root.bar.fontFamily
+              }
+              HoverHandler { id: lockHover }
+              PanelToolTip {
+                visible: lockHover.hovered
+                text: strings.t("The simulation keeps running on the lock screen, behind the password field. Off: Omarchy's own lock")
+                fontFamily: root.bar.fontFamily
+              }
+              Component.onCompleted: root.tintTip(this)
+            }
+            RowSwitch {
+              id: lockSwitch
+              checked: !!root.status.lock_screen && !!root.status.lock_plugin
+              foreground: root.fg
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              onToggled: root.run(["lock-screen", checked ? "off" : "on", "--detach"])
+            }
+          }
+
           Item {
             visible: root.live
             width: parent.width

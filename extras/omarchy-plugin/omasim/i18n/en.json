@@ -93,6 +93,8 @@
   "Soften highlights": "Soften highlights",
   "Window opacity": "Window opacity",
   "Unfocused borders": "Unfocused borders",
+  "Live lock screen": "Live lock screen",
+  "The simulation keeps running on the lock screen, behind the password field. Off: Omarchy's own lock": "The simulation keeps running on the lock screen, behind the password field. Off: Omarchy's own lock",
   "GLASS": "GLASS",
   "SOLID": "SOLID",
   "Square particles": "Square particles",

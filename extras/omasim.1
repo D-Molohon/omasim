@@ -1,6 +1,6 @@
 .\" Omasim's manual page. Every command in `omasim`'s usage text and every key `omasim set`
 .\" and config.toml accept must appear here: a unit test (man_page_covers_the_cli) checks.
-.TH OMASIM 1 "December 2026" "omasim 1.2.2" "User Commands"
+.TH OMASIM 1 "December 2026" "omasim 1.2.3" "User Commands"
 .SH NAME
 omasim \- live particle formations as the Omarchy wallpaper, screensaver and lock screen
 .SH SYNOPSIS
@@ -177,9 +177,13 @@ A picture, GIF or video as a turning formation of dots.
 .BR "omasim pick " [\fIpicture\ flags\fR]
 Choose a picture, GIF or video in the desktop's file picker and add it.
 .TP
-.BR "omasim init " [\fITHEME\fR]
+.BR "omasim init " [\fITHEME\fR] " " [\fB\-\-lock\-screen\fR]
 Make a theme live with Omasim's own formations (the current theme with no word), and
-set up the bar widget, the screensaver and glassy windows.
+set up the bar widget, the screensaver and glassy windows. Its last line says which lock
+screen is in use;
+.B \-\-lock\-screen
+also turns the live lock screen on (as
+.BR "omasim lock-screen on" ).
 .TP
 .BR "omasim uninstall " [\fB\-\-purge\fR] " " [\fB\-\-keep\-package\fR]
 Undo what
@@ -252,6 +256,12 @@ Omarchy's own;
 .B status
 says what's installed. None of them changes the lock screen while the session is
 locked, or when Hyprland or the shell can't say whether it is.
+.B on \-\-detach
+and
+.B off \-\-detach
+run in the background, in the user's service manager, and say in a notification if
+they fail: the panel's Live lock screen switch uses them, since both restart the shell
+the panel runs in.
 .TP
 .BR "omasim version" ", " "omasim \-\-version"
 What it was built and tested with, and the ffmpeg it finds.

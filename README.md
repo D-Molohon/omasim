@@ -240,7 +240,11 @@ backlight, window colours, the GPU) are shared either way.
 ## The lock screen (opt-in)
 
 `omasim lock-screen on` keeps the simulation running on the lock screen, with the
-password field over it, on every monitor. It copies Omarchy's own lock into a plugin
+password field over it, on every monitor (or set it up along with everything else:
+`omasim init omasim --lock-screen`, or the **Live lock screen** switch in the panel's
+**System** group). It's off until you turn it on, because it changes
+the lock that guards your session: `omasim init` ends by saying which lock screen is in
+use. It copies Omarchy's own lock into a plugin
 of its own (`omasim.lock`, made the way `omarchy plugin clone` makes one) and applies a
 small patch to the copy
 (`/usr/share/omasim/omarchy-lock/omasim-lock.patch`): the lock surface still takes the
@@ -456,8 +460,8 @@ listed app runs keeps it off until those apps close.
 ## Install
 
 ```sh
-curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.2/omasim-1.2.2-1-x86_64.pkg.tar.zst
-sudo pacman -U omasim-1.2.2-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.3/omasim-1.2.3-1-x86_64.pkg.tar.zst
+sudo pacman -U omasim-1.2.3-1-x86_64.pkg.tar.zst
 omasim init omasim
 ```
 
@@ -469,7 +473,8 @@ local file, not straight from a URL.
 formations, puts the bar widget in the bar, makes Omasim the screensaver, and starts the
 wallpaper (the `omasim` user service, which then starts with every session). Running it
 again changes only what's missing. Already installed the theme from the theme store? The
-same command makes it live.
+same command makes it live. Add `--lock-screen` to have the simulation keep running on
+the lock screen too (see [The lock screen](#the-lock-screen-opt-in)).
 
 To build from source instead, clone this repository and run `bin/install` (it needs a Rust
 toolchain, from mise or rustup).
