@@ -1970,7 +1970,7 @@ fn main() {
             let ok = std::process::Command::new("systemd-run")
                 .args(["--user", "--collect", "--quiet", "--unit=omasim-lock-screen-switch", "/bin/sh", "-c"])
                 .arg(r#"out=$(omasim-lock-screen "$1" 2>&1) || notify-send -a Omasim "Omasim lock screen" "$(printf '%s
-' "$out" | tail -n 1)""#)
+' "$out" | tail -n 1 | sed 's/^omasim-lock-screen: //')""#)
                 .args(["sh", action])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())

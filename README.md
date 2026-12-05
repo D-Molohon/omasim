@@ -187,7 +187,7 @@ so it shows even over black (as in the Omarchy formation), while every other win
 border keeps the live colours at 75% of their brightness (same hue and saturation), a
 step behind the focused one where a busy formation such as Star Tunnel lights both. The
 panel's **Unfocused borders** slider (in **System**) sets that share from 0 to 75%, or
-0 to 100% in experimental mode (`unfocused_brightness`). With `focus_borders = false`, every border follows
+0 to 100% in experimental mode (`unfocused_brightness`). With `focus_borders = false` (the **Focus borders** switch beside it), every border follows
 what's behind it alike, the unfocused ones a little quieter. In a sparse
 field of dots (rain, stars), the border takes a soft glow along the whole stretch inside
 the field, so it doesn't flicker on and off between dots. Changes go to Hyprland as
@@ -217,8 +217,8 @@ the largest, without restarting.
 
 Independent monitors also keep settings of their own. The widget opens on the monitor it
 was clicked on, and its sliders change that monitor only: the formation's view (density,
-jitter, speed, orbit, zoom, tilt, roll, move, camera, brightness, soften highlights, colour, a
-picture's Turn), the particle shape, window opacity and frame rate. The same formation on
+jitter, trails, speed, orbit, zoom, tilt, roll, move, camera, brightness, soften highlights,
+colour, a picture's Turn), the particle shape, window opacity and frame rate. The same formation on
 two monitors can look different on each. **Save** keeps them in `config.toml`, in a table
 per monitor and per formation on it:
 
@@ -460,8 +460,8 @@ listed app runs keeps it off until those apps close.
 ## Install
 
 ```sh
-curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.4/omasim-1.2.4-1-x86_64.pkg.tar.zst
-sudo pacman -U omasim-1.2.4-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.5/omasim-1.2.5-1-x86_64.pkg.tar.zst
+sudo pacman -U omasim-1.2.5-1-x86_64.pkg.tar.zst
 omasim init omasim
 ```
 
@@ -702,7 +702,7 @@ live_colors = true        # ...and keep following it as it changes
 pause_blur = true         # turn Hyprland's blur off while the wallpaper moves
 focus_borders = true      # with live colours, the focused window's border always shows
 uncapped = false          # experimental mode only: Density past 200% isn't held to 2 million particles (unstable)
-unfocused_brightness = 0.75 # ...and the others' at this share of the live colours (0-0.75)
+unfocused_brightness = 0.75 # ...and the others' at this share of the live colours (0-0.75, 0-1 in experimental mode)
 video_force_wake = true    # no screensaver or idle lock while media plays
 particle_shape = "circle" # or "square"
 window_opacity = 0.5      # how much of the wallpaper is hidden behind windows, 0 to 1
@@ -805,7 +805,7 @@ and setting.
 | `omasim restore-colors` | put the theme's own border and accent colours back (the service runs it as it stops) |
 | `omasim status` | JSON: theme, formations, current one, paused and why, next switch |
 | `omasim reload` | re-read `live/` and `omasim.toml` |
-| `omasim set KEY VALUE [--screen MONITOR]` | adjust the running formation now: `density`, `jitter`, `trails`, `brightness`, `soften_highlights`, `saturation`, `red`, `green`, `blue`, `zoom`, `tilt`, `roll`, `move_x`, `move_y`, `camera_x`, `camera_y`, `camera_z`, `distance`, `height`, `orbit`, `speed`, `const.NAME`, and globally `fps`, `interval`, `particle_shape`, `window_opacity`, `dim_with_brightness`, `brightness_floor`, `match_window_colors`, `live_colors`, `pause_blur`, `video_force_wake`, `lock_screen`, `performance_keep_moving`, `performance_fps`, `performance_particles`, `performance_sharpness` (`man omasim` lists them all) |
+| `omasim set KEY VALUE [--screen MONITOR]` | adjust the running formation now: `density`, `jitter`, `trails`, `brightness`, `soften_highlights`, `saturation`, `red`, `green`, `blue`, `zoom`, `tilt`, `roll`, `move_x`, `move_y`, `camera_x`, `camera_y`, `camera_z`, `distance`, `height`, `orbit`, `speed`, `const.NAME`, and globally `fps`, `interval`, `particle_shape`, `window_opacity`, `dim_with_brightness`, `brightness_floor`, `match_window_colors`, `live_colors`, `focus_borders`, `unfocused_brightness`, `pause_blur`, `video_force_wake`, `lock_screen`, `experimental`, `uncapped`, `performance_keep_moving`, `performance_fps`, `performance_particles`, `performance_sharpness` (`man omasim` lists them all) |
 | `omasim save` | write the adjustments: formation ones to the theme's `live/omasim.toml`, global ones to `~/.config/omasim/config.toml` |
 | `omasim reset` / `omasim reset all` | drop the current formation's unsaved adjustments / every formation's |
 | `omasim defaults` | every formation, the panel's settings (frame rate, window opacity, particle shape, brightness and colour following, performance settings) and the interval at Omasim's defaults (and each formation's own suggestions), until `omasim save`; the lock screen, blur, live colours and brightness floor stay as they are |

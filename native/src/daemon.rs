@@ -329,6 +329,8 @@ pub struct State {
     loaded: Option<Export>,
     pub backlight: Option<f64>,
     backlight_dev: Option<PathBuf>,
+    /// Each screen's density as drawn (`Export::density_of`), set by the renderer.
+    pub drawn_density: HashMap<String, f64>,
     signature: String,
     pending_reload: bool,
     /// The installed theme's live/ files as last seen (see `mirror_installed`): the theme's
@@ -542,6 +544,7 @@ impl State {
             loaded: None,
             backlight: None,
             backlight_dev: pick_backlight(),
+            drawn_density: HashMap::new(),
             signature: String::new(),
             installed: None,
             pending_reload: false,
@@ -924,9 +927,22 @@ impl State {
 
     /// Drops one monitor's unsaved settings of its own (its saved ones stay).
     fn reset_screen(&mut self, screen: &str) {
+        let trails = self.trail_frames();
         let prefix = format!("{}.", screen);
         self.live_screen.retain(|l, _| l != screen && !l.starts_with(&prefix));
         self.apply_overrides();
+        if self.trail_frames() != trails {
+            self.reload_formations();
+        }
+    }
+
+    /// For each formation on screen (the rotation's, and any monitor's own), whether it's
+    /// given trails it doesn't have (`Config::adds_trails`): a change after a reset means
+    /// their trails frames come or go, a reload.
+    fn trail_frames(&self) -> Vec<bool> {
+        let mut stems = vec![self.current_name()];
+        stems.extend(self.outputs.iter().map(|o| self.shown_on(o)));
+        stems.iter().map(|s| self.config.adds_trails(s)).collect()
     }
 
     /// The formation a screen shows (its stem): its own, or the rotation's.
@@ -1071,13 +1087,16 @@ impl State {
                 };
                 let picture = full.map(|f| json!({ "full": f }));
                 // Whether its formation has trails of its own (the Trails slider's 100%).
-                let trails = match self.view_key(o) {
-                    Some((k, _)) => self.pinned.get(&k).is_some_and(|(_, e)| e.trails.is_some() && !e.trails_added),
-                    None => self.loaded.as_ref().is_some_and(|e| e.trails.is_some() && !e.trails_added),
+                let ex = match self.view_key(o) {
+                    Some((k, _)) => self.pinned.get(&k).map(|(_, e)| e),
+                    None => self.loaded.as_ref(),
                 };
+                let trails = ex.is_some_and(|e| e.trails.is_some() && !e.trails_added);
+                let orbit_own = ex.map(own_orbit).unwrap_or(0.0);
                 json!({
                     "name": o, "formation": shown, "own": own.is_some(), "palette": palette,
-                    "options": options, "picture": picture, "trails": trails,
+                    "options": options, "picture": picture, "trails": trails, "orbit_own": orbit_own,
+                    "drawn_density": self.drawn_density.get(o.as_str()),
                     // Its drawing settings, and which of them (and of its formation's) are
                     // its own rather than shared.
                     "particle_shape": if self.square_for(o) { "square" } else { "circle" },
@@ -3291,12 +3310,13 @@ impl State {
     /// unsaved until it's saved to the theme.
     fn reset_all(&mut self, defaults: bool) {
         let before = self.current_options();
+        let trails = self.trail_frames();
         self.live_global.clear();
         self.live_export.clear();
         self.live_screen.clear();
         self.defaulted = defaults;
         self.apply_overrides();
-        if self.current_options().consts != before.consts {
+        if self.current_options().consts != before.consts || self.trail_frames() != trails {
             self.reload_formations();
         }
     }
@@ -3309,11 +3329,12 @@ impl State {
     /// Drops the unsaved global settings and formation `name`'s.
     fn reset_on(&mut self, name: &str) {
         let before = self.config.for_export(name);
+        let trails = self.trail_frames();
         self.live_global.clear();
         self.live_export.remove(name);
         self.apply_overrides();
         let now = self.config.for_export(name);
-        if now.consts != before.consts {
+        if now.consts != before.consts || self.trail_frames() != trails {
             self.reload_formations();
         }
     }
@@ -3574,7 +3595,8 @@ impl State {
             "pause_blur": self.config.pause_blur,
             "focus_borders": self.config.focus_borders,
             "uncapped": self.config.uncapped,
-            "unfocused_brightness": self.config.unfocused_brightness,
+            // The share in use: held to 75% outside experimental mode.
+            "unfocused_brightness": self.config.unfocused_share(),
             "video_force_wake": self.config.video_force_wake,
             "media_playing": MediaWatch::get().playing(),
             "lock_screen": self.config.lock_screen,
@@ -3612,6 +3634,14 @@ impl State {
             "picture": self.loaded.as_ref().and_then(|e| e.full).map(|f| json!({"full": f})),
             // The formation has trails of its own (`@trails`): the Trails slider's 100%.
             "trails": self.loaded.as_ref().is_some_and(|e| e.trails.is_some() && !e.trails_added),
+            // Its own orbit (`@spin`; 0 when it doesn't spin): what Orbit's -1 means.
+            "orbit_own": self.loaded.as_ref().map(own_orbit).unwrap_or(0.0),
+            // The density as drawn (the most of any screen's), when it's known.
+            "drawn_density": self.drawn_density.values().copied().fold(None, |a: Option<f64>, d| Some(a.map_or(d, |a| a.max(d)))),
+            // A backlight to follow: Dim with screen brightness does something.
+            "has_backlight": self.backlight_dev.is_some(),
+            // The formation has its own colours in omasim.toml: live colours leave it be.
+            "colors_fixed": self.config.palettes.get(&self.current_name()).is_some_and(|p| p.palette().is_some()),
             "unsupported": self.unsupported.iter().map(|(f, e)| json!({"file": f, "reason": e})).collect::<Vec<_>>(),
             "options": options_json(&o),
         })
@@ -3697,6 +3727,13 @@ impl State {
             ["set", "experimental", v @ ("true" | "false")] => {
                 // A mode rather than a setting to try out: kept at once, no Save needed.
                 let r = self.write_global(|t| Config::update_text(&t, "", "experimental", v));
+                result(r, self)
+            }
+            // Kept at once too: Uncapped belongs to experimental mode, and the lock screen
+            // is switched as a whole (`omasim lock-screen`, which writes it as well), so
+            // neither shows as an unsaved change, nor goes with Reset or Defaults.
+            ["set", k @ ("uncapped" | "lock_screen"), v @ ("true" | "false")] => {
+                let r = self.write_global(|t| Config::update_text(&t, "", k, v));
                 result(r, self)
             }
             ["set", "low_battery", v @ ("true" | "false")] => {
@@ -4351,6 +4388,11 @@ fn behind_interval() -> Duration {
     }))
 }
 
+/// A formation's own orbit, as Orbit's -1 draws it (see wl.rs): its `@spin` rate, or 0.
+fn own_orbit(e: &export::Export) -> f64 {
+    if e.spins { e.spin_rate } else { 0.0 }
+}
+
 /// A formation's settings as the panel reads them.
 fn options_json(o: &ExportOptions) -> Value {
     json!({
@@ -4555,8 +4597,57 @@ mod tests {
         }
         assert_eq!(seen.len(), 2, "formations with and without trails of their own");
         let st: Value = serde_json::from_str(&s.command("set uncapped true")).unwrap();
-        assert_eq!(st["uncapped"], true, "the switch is a setting like any");
+        assert_eq!(st["uncapped"], true, "{st}");
         assert!(!s.config.uncapped_now(), "but only counts in experimental mode");
+        assert!(!s.live_global.contains_key("uncapped"), "kept at once, like experimental mode");
+        assert!(std::fs::read_to_string(&s.config_path).unwrap().contains("uncapped = true"));
+        s.command("set lock_screen false");
+        assert!(!s.live_global.contains_key("lock_screen"), "the lock screen too");
+    }
+
+    /// Reset brings back trails a formation was only given (and their frames with them),
+    /// and drops them again: as Trails moving across 0 does.
+    #[test]
+    fn reset_reloads_for_trails_a_formation_was_given() {
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        for _ in 0..s.exports.len() {
+            if s.loaded.as_ref().is_some_and(|e| e.trails.is_none()) {
+                break;
+            }
+            s.command("next");
+        }
+        assert!(s.loaded.as_ref().unwrap().trails.is_none(), "a formation without trails");
+        s.command("set trails 50");
+        assert!(s.loaded.as_ref().unwrap().trails_added);
+        s.command("reset");
+        assert!(s.loaded.as_ref().unwrap().trails.is_none(), "reset drops the frames");
+        s.command("set trails 60");
+        s.command("reset all");
+        assert!(s.loaded.as_ref().unwrap().trails.is_none(), "reset all too");
+    }
+
+    /// The status gives the panel what's in use: the formation's own orbit for Orbit's
+    /// default, and Unfocused borders as held outside experimental mode.
+    #[test]
+    fn status_gives_the_values_in_use() {
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        let st = s.status();
+        let e = s.loaded.as_ref().unwrap();
+        assert_eq!(st["orbit_own"], if e.spins { e.spin_rate } else { 0.0 });
+        s.config.experimental = true;
+        s.set_option("unfocused_brightness", "0.9").unwrap();
+        s.config.experimental = false;
+        assert_eq!(s.status()["unfocused_brightness"], 0.75, "held to 75%");
+        let st = s.status();
+        assert!(st["has_backlight"].is_boolean() && st["colors_fixed"].is_boolean());
+        assert!(st["drawn_density"].is_null(), "unknown until a screen draws");
+        s.drawn_density.insert("DP-1".into(), 120.0);
+        s.drawn_density.insert("DP-2".into(), 180.0);
+        assert_eq!(s.status()["drawn_density"], 180.0, "the most of any screen's");
     }
 
     #[test]

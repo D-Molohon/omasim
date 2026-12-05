@@ -1377,6 +1377,9 @@ impl App {
             r.export.uncapped = self.state.config.uncapped_now();
             let n = r.export.count_for(opts.density, share);
             r.set_active(n);
+            // What that came to, for the panel to say when it's less than the density set.
+            let drawn = r.export.density_of(r.active(), share);
+            self.state.drawn_density.insert(h.name.clone(), drawn);
         }
 
         let p = FrameParams {

@@ -796,6 +796,20 @@ impl Export {
         thin(self.at_resolution(r), self.frames.is_some(), share)
     }
 
+    /// The density (percent each way) `n` particles at `share` amount to: what
+    /// `count_for` would need to be asked for to give them, past every limit. Below the
+    /// density set, it was held back (a picture's frames, the frame's work, 2 million,
+    /// or the GPU's room).
+    pub fn density_of(&self, n: u32, share: f64) -> f64 {
+        let file = self.file_count.max(1) as f64;
+        let usual = match self.full {
+            Some(f) if f > 0.0 => file * (100.0 / f).powi(2),
+            _ => file,
+        };
+        let raw = if self.frames.is_some() && n <= KEEP_WHOLE { n as f64 } else { n as f64 / share.max(1e-6) };
+        (raw / usual).sqrt() * 100.0
+    }
+
     pub fn thinned_count(&self, share: f64) -> u32 {
         thin(self.count, self.frames.is_some(), share)
     }
@@ -1253,6 +1267,18 @@ mod tests {
                 assert_eq!(ex.compiled.loop_budget, wgsl::LOOP_BUDGET, "{}", name);
             }
         }
+    }
+
+    #[test]
+    fn density_of_undoes_count_for() {
+        let ex = load("// @name T\n// @count 200000\ntarget.set(Math.sin(i), i, 0);\n", &HashMap::new()).unwrap();
+        for d in [25.0, 100.0, 150.0, 200.0] {
+            let n = ex.count_for(d, 0.75);
+            assert!((ex.density_of(n, 0.75) - d).abs() < 0.5, "{d}: {}", ex.density_of(n, 0.75));
+        }
+        // Held to 2 million at 500%: drawn at about 316%.
+        let n = ex.count_for(500.0, 1.0);
+        assert!((ex.density_of(n, 1.0) - 316.2).abs() < 1.0, "{}", ex.density_of(n, 1.0));
     }
 
     #[test]

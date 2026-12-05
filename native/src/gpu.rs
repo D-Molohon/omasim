@@ -365,6 +365,9 @@ pub struct Renderer {
     jitter: (f32, f32),
     /// How long trails last against the formation's own (`ExportOptions::trails` / 100).
     trail_length: f64,
+    /// A particle count the GPU refused room for (`set_active`): not asked for again,
+    /// every frame, until a different count is.
+    refused: Option<u32>,
     /// Particles in use, up to `capacity`: resolution changes this as it moves. The rest
     /// keep their place, undrawn, until they're used again.
     active: u32,
@@ -931,6 +934,7 @@ impl Renderer {
             grow: 1.0,
             jitter: (0.0, 0.0),
             trail_length: 1.0,
+            refused: None,
             active: count as u32,
             capacity: count as u32,
             shift: false,
@@ -1866,6 +1870,11 @@ impl Renderer {
         self.snap = 1;
     }
 
+    /// The particles in use (`set_active`): fewer than asked when the GPU refused room.
+    pub fn active(&self) -> u32 {
+        self.active
+    }
+
     /// Particles simulated and drawn: all of them, or every stride-th.
     fn drawn(&self) -> u32 {
         self.active.div_ceil(self.stride)
@@ -1879,10 +1888,12 @@ impl Renderer {
     /// a slider moving up grows them once.
     pub fn set_active(&mut self, n: u32) {
         let n = n.max(1);
-        if n > self.capacity {
+        if n > self.capacity && self.refused != Some(n) {
             let room = self.export.count_at(200.0).max(n);
             if let Err(e) = self.grow(room) {
-                eprintln!("omasim: {}", e);
+                // Drawn with the room there is; said once, not tried again each frame.
+                eprintln!("omasim: {} (drawing {} instead)", e, self.capacity);
+                self.refused = Some(n);
             }
         }
         let n = n.min(self.capacity);

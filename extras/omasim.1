@@ -1,6 +1,6 @@
 .\" Omasim's manual page. Every command in `omasim`'s usage text and every key `omasim set`
 .\" and config.toml accept must appear here: a unit test (man_page_covers_the_cli) checks.
-.TH OMASIM 1 "December 2026" "omasim 1.2.4" "User Commands"
+.TH OMASIM 1 "December 2026" "omasim 1.2.5" "User Commands"
 .SH NAME
 omasim \- live particle formations as the Omarchy wallpaper, screensaver and lock screen
 .SH SYNOPSIS
@@ -455,7 +455,12 @@ Experimental mode only (kept as set otherwise): Density past 200% isn't held to 
 million particles or to the frame's GPU work limit, up to 50 million. Unstable at high
 amounts: frames can stall, a formation too slow to draw is taken out of the rotation,
 or the GPU driver can reset. The panel's System group has it as Uncapped while
-experimental mode is on. Default false.
+experimental mode is on. Like
+.BR experimental ,
+.B omasim set uncapped
+keeps it at once (no
+.BR "omasim save" ).
+Default false.
 .TP
 .BR video_force_wake *
 Video Force Wake: no screensaver or idle lock while a media player (a browser playing a

@@ -200,13 +200,19 @@ Panel {
     root.run(["set", "experimental", on ? "true" : "false"])
     if (!root.opened) root.open()
     root.view = "main"
-    root.showError(on ? strings.t("Experimental mode on: zoom and camera moves reach 255 each way, jitter 10, density and trails 500%")
+    root.showError(on ? strings.t("Experimental mode on: zoom and camera moves reach 255 each way, jitter 10, density and trails 500%, unfocused borders 100%, and the Uncapped switch shows")
                       : strings.t("Experimental mode off: zoom and camera moves reach 100 each way, jitter 1, density and trails 200%"))
   }
   readonly property var picture: (root.perScreen ? root.targetScreen.picture : status.picture) || null
   // The formation shown has trails of its own (Star Tunnel's streaks): the Trails
   // slider starts at 100% for it, and at OFF for the rest.
+  // Live colours colour each window's border: Match window colours and Live colours on,
+  // not locked off by performance mode or by a formation's own colours.
+  readonly property bool liveColorsAtWork: !!status.match_window_colors && !!status.live_colors
+                                           && !status.live_colors_locked && !status.colors_fixed
   readonly property bool hasTrails: !!(root.perScreen ? root.targetScreen.trails : status.trails)
+  // The formation's own orbit (its @spin; 0 when it doesn't spin): Orbit's default.
+  readonly property real ownOrbit: Number((root.perScreen ? root.targetScreen.orbit_own : status.orbit_own) || 0)
   Timer { id: disarmTimer; interval: 3000; onTriggered: root.armedDelete = "" }
 
   // Commands run one at a time, so each one's answer can be read: the daemon replies
@@ -271,7 +277,12 @@ Panel {
   }
   // Status arrives after the panel opens, and the mode or the monitors can change while
   // it's open: until a target is picked, it follows this monitor.
-  onIndependentChanged: if (!root.targetPicked) root.screenTarget = root.homeTarget()
+  // Back to one simulation for every monitor (from the command line, say): a monitor
+  // picked before is no target any more.
+  onIndependentChanged: {
+    if (!root.independent) { root.targetPicked = false; root.screenTarget = "" }
+    if (!root.targetPicked) root.screenTarget = root.homeTarget()
+  }
   onScreenListChanged: {
     // A screen that's been unplugged can't be picked any more.
     if (root.screenTarget !== "" && !root.screenShows(root.screenTarget)) { root.targetPicked = false; root.screenTarget = "" }
@@ -378,6 +389,15 @@ Panel {
       if (!slowest || hz < slowest) slowest = hz
     }
     return slowest || 60
+  }
+
+  // A share typed into a percentage box: a whole number is a percentage ("1" 1%, "80"
+  // 80%, as is anything with "%"), a decimal up to `most` a share ("0.5" 50%), and a
+  // larger one a percentage ("12.5" 12.5%).
+  function percent(t, most) {
+    var n = root.number(t)
+    if (isNaN(n)) return NaN
+    return /%/.test(t) || !/\./.test(t) || n > most ? n / 100 : n
   }
 
   // The first number in typed text ("×1.5" -> 1.5), or NaN.
@@ -822,7 +842,7 @@ Panel {
               width: parent.width
               wrapMode: Text.Wrap
               textFormat: Text.PlainText
-              text: strings.t("This theme has no live wallpaper yet. Start it with Omasim's own six formations (a wave grid, a magnetic field, a star tunnel and more), then import your own from the formations list.")
+              text: strings.t("This theme has no live wallpaper yet. Start it with Omasim's own eight formations (a wave grid, a magnetic field, a star tunnel and more), then import your own from the formations list.")
               color: root.dim
               font.family: root.bar.fontFamily
               font.pixelSize: Style.font.body
@@ -1354,6 +1374,9 @@ Panel {
             width: parent.width
             spacing: Style.space(8)
             readonly property bool lightened: root.performance && !!root.status.performance_keep_moving
+            // Frozen performance mode: the still shows, nothing is drawn, so the drawing
+            // settings below wait (dimmed) until it ends.
+            readonly property bool frozen: root.performance && !root.status.performance_keep_moving
   
           // ---------- Performance mode: first, and only while it's on ----------
           // Moving or frozen, and (moving) how much it draws: the particles, the share of
@@ -1395,6 +1418,16 @@ Panel {
                 onToggled: root.run(["set", "performance_keep_moving", checked ? "false" : "true"])
               }
             }
+            Text {
+              visible: settingsColumn.frozen
+              width: parent.width
+              wrapMode: Text.Wrap
+              text: strings.t("Held still: the settings below change the wallpaper once performance mode ends")
+              textFormat: Text.PlainText
+              color: root.dim
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.caption
+            }
 
             // How much of each formation is drawn: fewer particles, less GPU work. In
             // performance mode, its own (smaller) share instead.
@@ -1408,7 +1441,7 @@ Panel {
               typedMinimum: 0.02
               value: root.status.performance_particles || 0.25
               format: function(v) { return Math.round(v * 100) + "%" }
-              parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 1 ? n / 100 : n }
+              parse: function(t) { return root.percent(t, 1) }
               onMoved: function(v) { root.send("performance_particles", v.toFixed(2)) }
               onReleased: function(v) { root.send("performance_particles", v.toFixed(2)) }
             }
@@ -1423,7 +1456,7 @@ Panel {
               minimum: 0.25; maximum: 1; step: 0.05
               value: root.status.performance_sharpness || 0.5
               format: function(v) { return Math.round(v * 100) + "%" }
-              parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 1 ? n / 100 : n }
+              parse: function(t) { return root.percent(t, 1) }
               onMoved: function(v) { root.send("performance_sharpness", v.toFixed(2)) }
               onReleased: function(v) { root.send("performance_sharpness", v.toFixed(2)) }
             }
@@ -1434,9 +1467,12 @@ Panel {
               bar: root.bar
               accent: root.accent
               label: strings.t("Frame rate")
-              minimum: 5; maximum: 30; step: 1
-              typedMinimum: 1; typedMaximum: 30
-              value: root.status.performance_fps || 15
+              // Performance mode only ever lowers the frame rate: past the usual one (the
+              // System group's, hidden meanwhile) it would change nothing, so it stops there.
+              readonly property real usual: root.status.fps || 30
+              minimum: Math.min(5, usual); maximum: Math.max(Math.min(5, usual), Math.min(30, usual)); step: 1
+              typedMinimum: 1; typedMaximum: maximum
+              value: Math.min(root.status.performance_fps || 15, usual)
               format: function(v) { return strings.t("%1 FPS").arg(Math.round(v)) }
               onMoved: function(v) { root.send("performance_fps", Math.round(v)) }
               onReleased: function(v) { root.send("performance_fps", Math.round(v)) }
@@ -1446,6 +1482,7 @@ Panel {
           // ---------- Simulation ----------
           SettingsGroup {
             title: strings.t("Simulation")
+            opacity: settingsColumn.frozen ? 0.5 : 1
             open: root.openSimulation
             onToggled: root.openSimulation = !root.openSimulation
 
@@ -1494,6 +1531,20 @@ Panel {
             // In steps of 5%, as the slider shows them.
             onMoved: function(v) { root.send("density", Math.round(v / 5) * 5) }
             onReleased: function(v) { root.send("density", Math.round(v / 5) * 5) }
+          }
+          // Less drawn than the density set: a picture's frames, the frame's GPU work, 2
+          // million particles, or the GPU's room held it back.
+          Text {
+            readonly property real drawn: Number((root.perScreen ? root.targetScreen.drawn_density : root.status.drawn_density) || 0)
+            readonly property real wanted: root.opts.density !== undefined ? root.opts.density : 100
+            visible: root.live && drawn > 0 && drawn < wanted - 2
+            width: parent.width
+            wrapMode: Text.Wrap
+            text: strings.t("Drawn at %1%: the most this formation and GPU allow").arg(Math.round(drawn))
+            textFormat: Text.PlainText
+            color: root.dim
+            font.family: root.bar.fontFamily
+            font.pixelSize: Style.font.caption
           }
           OmasimSlider {
             visible: root.live
@@ -1544,7 +1595,8 @@ Panel {
             accent: root.accent
             label: strings.t("Orbit")
             minimum: 0; maximum: 10; step: 0.1
-            value: root.opts.orbit >= 0 ? root.opts.orbit : 2
+            // Below 0, the formation's own (its @spin, or still).
+            value: root.opts.orbit >= 0 ? root.opts.orbit : root.ownOrbit
             typedMaximum: 30
             format: function(v) { return v <= 0.001 ? strings.t("STILL") : Number(v).toFixed(1) }
             parse: function(t) { return /still|off/i.test(t) ? 0 : root.number(t) }
@@ -1557,6 +1609,7 @@ Panel {
           // ---------- Camera ----------
           SettingsGroup {
             title: strings.t("Camera")
+            opacity: settingsColumn.frozen ? 0.5 : 1
             open: root.openCamera
             onToggled: root.openCamera = !root.openCamera
 
@@ -1715,6 +1768,7 @@ Panel {
           SettingsGroup {
             id: colorGroup
             title: strings.t("Color")
+            opacity: settingsColumn.frozen ? 0.5 : 1
             open: root.openColor
             onToggled: root.openColor = !root.openColor
 
@@ -1728,8 +1782,8 @@ Panel {
             group: "color"
             value: root.opts.saturation !== undefined ? root.opts.saturation : 1
             format: function(v) { return Math.round(v * 100) + "%" }
-            // Typed as a percentage ("80" or "80%"); 2 or less reads as a share.
-            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 2 ? n / 100 : n }
+            // Typed as a percentage ("80" or "80%"); a decimal of 2 or less reads as a share.
+            parse: function(t) { return root.percent(t, 2) }
             onMoved: function(v) { root.send("saturation", v.toFixed(2)) }
             onReleased: function(v) { root.send("saturation", v.toFixed(2)) }
           }
@@ -1743,8 +1797,8 @@ Panel {
             group: "color"
             value: root.opts.red !== undefined ? root.opts.red : 1
             format: function(v) { return Math.round(v * 100) + "%" }
-            // Typed as a percentage ("80" or "80%"); 2 or less reads as a share.
-            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 2 ? n / 100 : n }
+            // Typed as a percentage ("80" or "80%"); a decimal of 2 or less reads as a share.
+            parse: function(t) { return root.percent(t, 2) }
             onMoved: function(v) { root.send("red", v.toFixed(2)) }
             onReleased: function(v) { root.send("red", v.toFixed(2)) }
           }
@@ -1758,8 +1812,8 @@ Panel {
             group: "color"
             value: root.opts.green !== undefined ? root.opts.green : 1
             format: function(v) { return Math.round(v * 100) + "%" }
-            // Typed as a percentage ("80" or "80%"); 2 or less reads as a share.
-            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 2 ? n / 100 : n }
+            // Typed as a percentage ("80" or "80%"); a decimal of 2 or less reads as a share.
+            parse: function(t) { return root.percent(t, 2) }
             onMoved: function(v) { root.send("green", v.toFixed(2)) }
             onReleased: function(v) { root.send("green", v.toFixed(2)) }
           }
@@ -1773,8 +1827,8 @@ Panel {
             group: "color"
             value: root.opts.blue !== undefined ? root.opts.blue : 1
             format: function(v) { return Math.round(v * 100) + "%" }
-            // Typed as a percentage ("80" or "80%"); 2 or less reads as a share.
-            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 2 ? n / 100 : n }
+            // Typed as a percentage ("80" or "80%"); a decimal of 2 or less reads as a share.
+            parse: function(t) { return root.percent(t, 2) }
             onMoved: function(v) { root.send("blue", v.toFixed(2)) }
             onReleased: function(v) { root.send("blue", v.toFixed(2)) }
           }
@@ -1820,8 +1874,8 @@ Panel {
             minimum: 0.05; maximum: 2; step: 0.05
             value: root.opts.brightness !== undefined ? root.opts.brightness : 1
             format: function(v) { return Math.round(v * 100) + "%" }
-            // Typed as a percentage ("80" or "80%"); 2 or less reads as a gain.
-            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 2 ? n / 100 : n }
+            // Typed as a percentage ("80" or "80%"); a decimal of 2 or less reads as a gain.
+            parse: function(t) { return root.percent(t, 2) }
             onMoved: function(v) { root.send("brightness", v.toFixed(2)) }
             onReleased: function(v) { root.send("brightness", v.toFixed(2)) }
           }
@@ -1848,26 +1902,10 @@ Panel {
             minimum: 0; maximum: 1; step: 0.05
             value: root.screenOpts.window_opacity !== undefined ? root.screenOpts.window_opacity : 0.5
             format: function(v) { return v <= 0.001 ? strings.t("GLASS") : v >= 0.999 ? strings.t("SOLID") : "+" + Math.round(v * 100) + "%" }
-            parse: function(t) { if (/glass|off/i.test(t)) return 0; if (/solid/i.test(t)) return 1; var n = root.number(t); return /%/.test(t) || n > 1 ? n / 100 : n }
+            parse: function(t) { if (/glass|off/i.test(t)) return 0; if (/solid/i.test(t)) return 1; return root.percent(t, 1) }
             onMoved: function(v) { root.send("window_opacity", v.toFixed(2)) }
             onReleased: function(v) { root.send("window_opacity", v.toFixed(2)) }
           }
-          // How bright the other windows' borders stay, next to the focused one's, while
-          // live colours colour each window: 0 to 75%, or in experimental mode 0 to 100%.
-          // One setting for every monitor.
-          OmasimSlider {
-            visible: root.live && !!root.status.live_colors && !!root.status.focus_borders
-            bar: root.bar
-            accent: root.accent
-            label: strings.t("Unfocused borders")
-            minimum: 0; maximum: root.experimental ? 1 : 0.75; step: 0.05
-            value: root.status.unfocused_brightness !== undefined ? root.status.unfocused_brightness : 0.75
-            format: function(v) { return Math.round(v * 100) + "%" }
-            parse: function(t) { var n = root.number(t); return /%/.test(t) || n > 1 ? n / 100 : n }
-            onMoved: function(v) { root.run(["set", "unfocused_brightness", v.toFixed(2)]) }
-            onReleased: function(v) { root.run(["set", "unfocused_brightness", v.toFixed(2)]) }
-          }
-
           // Discs or squares.
           Item {
             visible: root.live
@@ -1891,8 +1929,9 @@ Panel {
             }
           }
 
+          // Only with a backlight to follow (a laptop's screen): without one it does nothing.
           Item {
-            visible: root.live
+            visible: root.live && root.status.has_backlight !== false
             width: parent.width
             implicitHeight: Math.max(followLabel.implicitHeight, followSwitch.implicitHeight)
             Column {
@@ -1969,7 +2008,7 @@ Panel {
               HoverHandler { id: uncappedHover }
               PanelToolTip {
                 visible: uncappedHover.hovered
-                text: strings.t("Lifts the 2 million particle limit and the GPU work limit on Density past 200%. Unstable at high amounts: frames can stall, the formation can be taken out of the rotation, or the GPU driver can reset")
+                text: strings.t("Density past 200% goes beyond 2 million particles (up to 50 million, as far as the GPU allows) with no GPU work limit. Unstable at high amounts: frames can stall, the formation can be taken out of the rotation, or the GPU driver can reset")
                 fontFamily: root.bar.fontFamily
               }
               Component.onCompleted: root.tintTip(this)
@@ -2006,7 +2045,7 @@ Panel {
               HoverHandler { id: lockHover }
               PanelToolTip {
                 visible: lockHover.hovered
-                text: strings.t("The simulation keeps running on the lock screen, behind the password field. Off: Omarchy's own lock")
+                text: strings.t("The simulation keeps running on the lock screen, behind the password field. Off: Omarchy's own lock. Switching takes a few seconds and restarts the bar")
                 fontFamily: root.bar.fontFamily
               }
               Component.onCompleted: root.tintTip(this)
@@ -2017,7 +2056,10 @@ Panel {
               foreground: root.fg
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              onToggled: root.run(["lock-screen", checked ? "off" : "on", "--detach"])
+              onToggled: {
+                root.run(["lock-screen", checked ? "off" : "on", "--detach"])
+                root.showError(strings.t("Switching the lock screen: the bar restarts in a few seconds"))
+              }
             }
           }
 
@@ -2051,7 +2093,10 @@ Panel {
           // and locks it until performance mode ends, when the setting comes back.
           Item {
             id: liveColorsRow
-            readonly property bool locked: !!root.status.live_colors_locked
+            // Locked off in performance mode, and for a formation with colours of its own
+            // in omasim.toml (live colours leave those be).
+            readonly property bool fixed: !!root.status.colors_fixed
+            readonly property bool locked: !!root.status.live_colors_locked || fixed
             visible: root.live && !!root.status.match_window_colors
             width: parent.width
             implicitHeight: Math.max(liveColorsLabel.implicitHeight, liveColorsSwitch.implicitHeight)
@@ -2069,7 +2114,7 @@ Panel {
                 visible: liveColorsRow.locked
                 width: parent.width
                 wrapMode: Text.Wrap
-                text: strings.t("Off in performance mode")
+                text: liveColorsRow.fixed ? strings.t("This formation has colours of its own") : strings.t("Off in performance mode")
                 textFormat: Text.PlainText
                 color: root.dim
                 font.family: root.bar.fontFamily
@@ -2086,6 +2131,59 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               onToggled: if (!liveColorsRow.locked) root.run(["set", "live_colors", checked ? "false" : "true"])
             }
+          }
+
+          // The focused window's border stands out from the live colours (`focus_borders`):
+          // never darker than a mid grey, leaning on the formation's accent. Shown while
+          // live colours are at work.
+          Item {
+            visible: root.live && root.liveColorsAtWork
+            width: parent.width
+            implicitHeight: Math.max(focusLabel.implicitHeight, focusSwitch.implicitHeight)
+            Column {
+              id: focusLabel
+              anchors.left: parent.left
+              anchors.right: focusSwitch.left
+              anchors.verticalCenter: parent.verticalCenter
+              PanelSectionHeader {
+                text: strings.t("Focus borders")
+                foreground: root.fg
+                fontFamily: root.bar.fontFamily
+              }
+              HoverHandler { id: focusHover }
+              PanelToolTip {
+                visible: focusHover.hovered
+                text: strings.t("The focused window's border always shows, even over black; off, every border follows what's behind it alike")
+                fontFamily: root.bar.fontFamily
+              }
+              Component.onCompleted: root.tintTip(this)
+            }
+            RowSwitch {
+              id: focusSwitch
+              checked: !!root.status.focus_borders
+              foreground: root.fg
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              onToggled: root.run(["set", "focus_borders", checked ? "false" : "true"])
+            }
+          }
+          // How bright the other windows' borders stay, next to the focused one's, while
+          // live colours colour each window: 0 to 75%, or in experimental mode 0 to 100%.
+          // One setting for every monitor. Shown only while live colours are at work: they
+          // need Match window colours (which hides their switch when off) and stop in
+          // performance mode (their switch shows off and locked).
+          OmasimSlider {
+            visible: root.live && root.liveColorsAtWork && !!root.status.focus_borders
+            bar: root.bar
+            accent: root.accent
+            label: strings.t("Unfocused borders")
+            minimum: 0; maximum: root.experimental ? 1 : 0.75; step: 0.05
+            // The share in use (held to 75% outside experimental mode), not only as set.
+            value: root.status.unfocused_brightness !== undefined ? root.status.unfocused_brightness : 0.75
+            format: function(v) { return Math.round(v * 100) + "%" }
+            parse: function(t) { return root.percent(t, 1) }
+            onMoved: function(v) { root.run(["set", "unfocused_brightness", v.toFixed(2)]) }
+            onReleased: function(v) { root.run(["set", "unfocused_brightness", v.toFixed(2)]) }
           }
 
           // Which GPU draws, with more than one to choose from. Automatic picks the one the
@@ -2160,7 +2258,9 @@ Panel {
               for (var i = 1; i < rates.length; i++) if (Math.abs(rates[i] - v) < Math.abs(rates[best] - v)) best = i
               return best
             }
-            visible: root.live && !settingsColumn.lightened
+            // Hidden in performance mode: moving, its own Frame rate stands in; frozen,
+            // nothing is drawn.
+            visible: root.live && !root.performance
             bar: root.bar
             accent: root.accent
             label: strings.t("Frame rate")

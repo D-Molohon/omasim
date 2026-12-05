@@ -213,7 +213,9 @@ Item {
     step: row.step
     value: Math.max(row.minimum, Math.min(row.maximum, row.current))
     onMoved: function(v) { if (valueField.activeFocus) valueField.focus = false; row.stepped = NaN; row.moved(v) }
-    onReleased: function(v) { row.released(v) }
+    // Held at the released value until the daemon's answer comes (a formation reloading
+    // for it can take a moment), rather than jumping back to the old one meanwhile.
+    onReleased: function(v) { row.stepped = v; steppedTimer.restart(); row.released(v) }
     // A drag always ends when the button goes up, wherever the pointer is. The shell's
     // slider ends one only on its release event: when the panel's scrolling took the
     // drag (a cancel), or the release was lost, it kept following the pointer. Its mouse
