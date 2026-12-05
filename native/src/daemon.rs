@@ -122,9 +122,13 @@ fn trusted_program(path: &std::path::Path) -> bool {
     let Ok(me) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
         return false;
     };
+    // A sticky folder others may write (/tmp) is fine above it: nobody but the owner of
+    // what's in it (root or this user, checked one step down) can rename or replace that.
     path.is_absolute()
         && path.ancestors().all(|p| {
-            std::fs::metadata(p).is_ok_and(|m| (m.uid() == 0 || m.uid() == me) && m.mode() & 0o022 == 0)
+            std::fs::metadata(p).is_ok_and(|m| {
+                (m.uid() == 0 || m.uid() == me) && (m.mode() & 0o022 == 0 || (p != path && m.is_dir() && m.mode() & 0o1000 != 0))
+            })
         })
 }
 
@@ -5174,6 +5178,31 @@ mod tests {
         assert_eq!(std::fs::read_to_string(live.join("omasim.toml")).unwrap(), "[defaults]\nspeed = 0.5\n");
         assert!(live.join("99-new.formation.js").is_file());
         assert!(!live.join(&gone).exists());
+    }
+
+    #[test]
+    fn only_a_program_nobody_else_can_change_is_trusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("omasim-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("shared")).unwrap();
+        for (f, dir) in [("ok", d.clone()), ("bad", d.join("shared"))] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(&d, 0o755);
+        // Under /tmp (sticky, everyone's), a folder of its own: trusted.
+        assert!(trusted_program(&d.join("ok")), "{}", d.display());
+        // A folder anyone may write, not sticky: not; nor a file anyone may write.
+        mode(&d.join("shared"), 0o777);
+        assert!(!trusted_program(&d.join("shared/bad")));
+        mode(&d.join("ok"), 0o666);
+        assert!(!trusted_program(&d.join("ok")));
+        // Sticky, it holds only what its owners put there.
+        mode(&d.join("shared"), 0o1777);
+        assert!(trusted_program(&d.join("shared/bad")));
+        assert!(!trusted_program(Path::new("relative")));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
