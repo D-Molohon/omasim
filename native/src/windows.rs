@@ -6,7 +6,6 @@
 //! only lower opacity). So Omasim darkens its own drawing under each window on screen,
 //! which reads like a more opaque window.
 
-use crate::colors::{hyprland_socket, request};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -19,10 +18,7 @@ pub struct Windows {
 }
 
 fn query(what: &str) -> Option<Value> {
-    let reply = request(
-        &hyprland_socket(".socket.sock")?,
-        format!("j/{}", what).as_bytes(),
-    )?;
+    let reply = crate::colors::hypr_query(what)?;
     serde_json::from_slice(&reply).ok()
 }
 

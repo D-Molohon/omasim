@@ -47,8 +47,11 @@ Item {
   // for the Reset and Randomize buttons.
   property string group: ""
   // Sets it to a random place on its slider, on its own steps.
+  // Randomize stays below this: experimental reaches (density and trails to 500%, jitter
+  // 10) are for choosing, not rolling into.
+  property real randomMaximum: maximum
   function randomize() {
-    var n = Math.round((row.maximum - row.minimum) / row.step)
+    var n = Math.round((Math.min(row.maximum, row.randomMaximum) - row.minimum) / row.step)
     var v = row.minimum + Math.floor(Math.random() * (n + 1)) * row.step
     row.stepped = v
     steppedTimer.restart()
@@ -235,6 +238,22 @@ Item {
         a.canceled.connect(slider.endDrag)
         a.positionChanged.connect(function(mouse) { if (!(mouse.buttons & Qt.LeftButton)) slider.endDrag() })
       }
+    }
+  }
+
+  // The wheel scrolls the panel, not the setting under the pointer: the shell's slider
+  // steps its value on the wheel, so scrolling a tall panel used to change whatever
+  // sliders passed under it. Takes no buttons, so clicks and drags still reach it.
+  MouseArea {
+    anchors.fill: slider
+    z: 1
+    acceptedButtons: Qt.NoButton
+    onWheel: function(wheel) {
+      var f = row.parent
+      while (f && (f.contentY === undefined || f.contentHeight === undefined)) f = f.parent
+      if (!f) return
+      var most = Math.max(0, f.contentHeight - f.height)
+      f.contentY = Math.max(0, Math.min(most, f.contentY - wheel.angleDelta.y))
     }
   }
 }

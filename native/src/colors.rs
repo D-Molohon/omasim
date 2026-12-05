@@ -257,7 +257,7 @@ impl Theme {
     }
 
     /// The Hyprland `eval` Lua and the shell's `applyTheme` arguments.
-    fn requests(&self, p: Option<&Palette>) -> (Option<String>, [String; 2]) {
+    fn requests(&self, p: Option<&Palette>) -> (Option<HyprOp>, [String; 2]) {
         let (colors, shell, g) = match p {
             Some(p) => {
                 let (c, s) = self.recoloured(p);
@@ -265,24 +265,168 @@ impl Theme {
             }
             None => (self.colors.clone(), self.shell.clone(), self.border.clone()),
         };
-        let hypr = split_gradient(&g).map(|(stops, angle)| lua(&stops, angle));
+        let hypr = split_gradient(&g).map(|(stops, angle)| HyprOp::Border { stops, angle });
         (hypr, [base64(colors.as_bytes()), base64(shell.as_bytes())])
     }
 }
 
 /// Borders first (a fraction of a millisecond), then the shell.
-fn send_all(hypr: Option<String>, shell: [String; 2]) {
-    if let Some(lua) = hypr
-        && !hyprland_eval(&lua)
-    {
-        run("hyprctl", &["eval", &lua]);
+fn send_all(hypr: Option<HyprOp>, shell: [String; 2]) {
+    if let Some(op) = hypr {
+        self::hypr(&op);
     }
-    if !shell_call(&["shell", "applyTheme", &shell[0], &shell[1]]) {
+    // The broker falls back to `omarchy-shell` itself (see `shell_here`).
+    if !shell_call(&["shell", "applyTheme", &shell[0], &shell[1]]) && !crate::broker::active() {
         run(
             "omarchy-shell",
             &["-q", "shell", "applyTheme", &shell[0], &shell[1]],
         );
     }
+}
+
+/// What Omasim has Hyprland do: these, and nothing else. The daemon asks the broker
+/// (broker.rs), which writes the Lua; elsewhere they're made here, through the same
+/// checks. Every part is checked to be what Omasim itself makes (colours, a window's
+/// address, the session's layer id), so nothing else reaches the Lua.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HyprOp {
+    /// The active border's gradient, every window's (a formation's colours).
+    Border { stops: Vec<String>, angle: u32 },
+    /// Windows' own border colours (behind.rs): address, active, inactive.
+    Props(Vec<[String; 3]>),
+    /// The rule that lifts Omasim's layers over the lock (daemon::lock_rule); off without
+    /// an id (`omasim restore-colors`, which doesn't know the daemon's).
+    LockRule { on: bool, id: Option<String> },
+    /// Hyprland's blur (blur.rs).
+    Blur(bool),
+}
+
+/// A colour as Omasim writes them: rgba(…), #hex, hex, or set_prop's leading word.
+fn colour_word(w: &str) -> bool {
+    !w.is_empty() && w.len() <= 64 && w.chars().all(|c| c.is_ascii_alphanumeric() || "(),.#".contains(c))
+}
+
+/// "x rgba(..) rgba(..) 45deg" or one colour: colours and an angle, nothing else.
+fn gradient_ok(g: &str) -> bool {
+    let words: Vec<&str> = g.split_whitespace().collect();
+    !words.is_empty()
+        && words.len() <= 17
+        && words.iter().all(|w| {
+            colour_word(w) || w.strip_suffix("deg").is_some_and(|d| !d.is_empty() && d.len() <= 3 && d.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// A session's layer id (daemon::layer_id): a random UUID, lower-case.
+pub fn layer_id_ok(id: &str) -> bool {
+    id.len() == 36
+        && id.char_indices().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_digit() || ('a'..='f').contains(&c) })
+}
+
+impl HyprOp {
+    /// Its Lua, or None if any part isn't what Omasim makes.
+    pub fn lua(&self) -> Option<String> {
+        match self {
+            HyprOp::Border { stops, angle } => (!stops.is_empty()
+                && stops.len() <= 16
+                && stops.iter().all(|s| colour_word(s)))
+                .then(|| lua(stops, *angle)),
+            HyprOp::Props(windows) => {
+                let address = |a: &str| a.strip_prefix("0x").is_some_and(|h| !h.is_empty() && h.len() <= 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+                if windows.is_empty() || windows.len() > 1024 || !windows.iter().all(|[a, on, off]| address(a) && gradient_ok(on) && gradient_ok(off)) {
+                    return None;
+                }
+                let calls: Vec<String> = windows.iter().map(|[a, on, off]| crate::behind::set_props(a, on, off)).collect();
+                // `eval` puts `return` before its code, so several statements go inside a
+                // function called on the spot.
+                Some(format!("(function() {} end)()", calls.join(" ")))
+            }
+            HyprOp::LockRule { on, id } => match id {
+                Some(i) if !layer_id_ok(i) => None,
+                _ => Some(crate::daemon::lock_rule(*on, id.as_deref())),
+            },
+            HyprOp::Blur(on) => Some(crate::blur::lua(*on)),
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            HyprOp::Border { stops, angle } => json!({"border": stops, "angle": angle}),
+            HyprOp::Props(w) => json!({"props": w}),
+            HyprOp::LockRule { on, id } => json!({"lock_rule": on, "id": id}),
+            HyprOp::Blur(on) => json!({"blur": on}),
+        }
+    }
+
+    pub fn from_json(v: &serde_json::Value) -> Option<HyprOp> {
+        let strings = |v: &serde_json::Value| -> Option<Vec<String>> { v.as_array()?.iter().map(|s| s.as_str().map(String::from)).collect() };
+        if let Some(stops) = v.get("border") {
+            return Some(HyprOp::Border { stops: strings(stops)?, angle: u32::try_from(v.get("angle")?.as_u64()?).ok()? });
+        }
+        if let Some(w) = v.get("props") {
+            let list = w.as_array()?.iter().map(|x| strings(x)?.try_into().ok()).collect::<Option<Vec<[String; 3]>>>()?;
+            return Some(HyprOp::Props(list));
+        }
+        if let Some(on) = v.get("lock_rule") {
+            let id = match v.get("id") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(i) => Some(i.as_str()?.to_string()),
+            };
+            return Some(HyprOp::LockRule { on: on.as_bool()?, id });
+        }
+        Some(HyprOp::Blur(v.get("blur")?.as_bool()?))
+    }
+}
+
+/// Makes the change: through the broker in the daemon, here otherwise.
+pub fn hypr(op: &HyprOp) -> bool {
+    if crate::broker::active() {
+        return crate::broker::hypr(op);
+    }
+    hypr_here(op)
+}
+
+/// Makes the change in this process (the broker, or a command), if it checks out.
+pub fn hypr_here(op: &HyprOp) -> bool {
+    if let HyprOp::Blur(on) = op {
+        return crate::blur::set_here(*on);
+    }
+    let Some(lua) = op.lua() else { return false };
+    if hyprland_eval(&lua) {
+        return true;
+    }
+    if matches!(op, HyprOp::Border { .. }) {
+        run("hyprctl", &["eval", &lua]);
+    }
+    false
+}
+
+/// Hyprland's read-only questions Omasim asks: the screens, the windows, an option.
+pub fn query_ok(what: &str) -> bool {
+    let mut w = what.splitn(2, ' ');
+    match (w.next(), w.next()) {
+        (Some("monitors" | "clients" | "workspaces" | "activeworkspace" | "layers" | "version"), None) => true,
+        (Some("getoption"), Some(o)) => !o.is_empty() && o.len() <= 64 && o.chars().all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c)),
+        _ => false,
+    }
+}
+
+/// `hyprctl -j WHAT`'s answer, for the questions `query_ok` allows.
+pub fn hypr_query(what: &str) -> Option<Vec<u8>> {
+    if !query_ok(what) {
+        return None;
+    }
+    if crate::broker::active() {
+        return crate::broker::hypr_query(what);
+    }
+    hypr_query_here(what)
+}
+
+pub fn hypr_query_here(what: &str) -> Option<Vec<u8>> {
+    if !query_ok(what) {
+        return None;
+    }
+    request(&hyprland_socket(".socket.sock")?, format!("j/{}", what).as_bytes())
 }
 
 fn run(cmd: &str, args: &[&str]) {
@@ -346,8 +490,8 @@ pub fn hyprland_socket(name: &str) -> Option<PathBuf> {
     Some(rt.join("hypr").join(sig).join(name))
 }
 
-/// `hyprctl eval LUA`, on Hyprland's request socket.
-pub fn hyprland_eval(lua: &str) -> bool {
+/// `hyprctl eval LUA`, on Hyprland's request socket. Only for `HyprOp`'s own Lua.
+pub(crate) fn hyprland_eval(lua: &str) -> bool {
     let Some(path) = hyprland_socket(".socket.sock") else {
         return false;
     };
@@ -373,10 +517,49 @@ pub(crate) fn shell_call(fields: &[&str]) -> bool {
 /// A shell call's answer: whether it said OK, or None if there was none (no shell, or
 /// none within the timeout).
 pub(crate) fn shell_answer(fields: &[&str]) -> Option<bool> {
-    if fields.iter().any(|f| f.contains(['\x1e', '\x1f'])) {
+    if !shell_fields_ok(fields) {
         return Some(false);
     }
+    if crate::broker::active() {
+        return crate::broker::shell(fields);
+    }
     shell_answer_at(&shell_socket()?, fields)
+}
+
+/// The shell calls Omasim makes, and nothing else: the theme's colours, and the patched
+/// lock's own calls (see extras/omarchy-lock), each argument in the form Omasim writes it.
+pub fn shell_fields_ok(fields: &[&str]) -> bool {
+    if fields.iter().any(|f| f.contains(['\x1e', '\x1f'])) {
+        return false;
+    }
+    let base64 = |s: &str| s.len() <= 1 << 20 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b));
+    let screen = |s: &str| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+    let line = |s: &str| s.len() <= 1024 && s.chars().all(|c| c.is_ascii_alphanumeric() || "(),.# ".contains(c));
+    let url = |s: &str| s.starts_with("file:///") && s.len() <= 512 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_.:?=-".contains(&b));
+    match fields {
+        ["shell", "applyTheme", a, b] => base64(a) && base64(b),
+        ["lock", "omasimBorderOn", s, l] => screen(s) && line(l),
+        ["lock", "omasimBorder", l] => line(l),
+        ["lock", "omasimDrawing", "0"] => true,
+        ["lock", "omasimDrawingAs", "0" | "1", id] => layer_id_ok(id),
+        ["lock", "omasimStill", s, u] => screen(s) && url(u),
+        _ => false,
+    }
+}
+
+/// A shell call made in this process (the broker, or a command): the theme's colours fall
+/// back to `omarchy-shell`, which finds the shell's socket itself.
+pub fn shell_here(fields: &[&str]) -> Option<bool> {
+    if !shell_fields_ok(fields) {
+        return Some(false);
+    }
+    let answer = shell_socket().and_then(|p| shell_answer_at(&p, fields));
+    if answer != Some(true)
+        && let ["shell", "applyTheme", a, b] = fields
+    {
+        run("omarchy-shell", &["-q", "shell", "applyTheme", a, b]);
+    }
+    answer
 }
 
 pub(crate) fn shell_answer_at(path: &Path, fields: &[&str]) -> Option<bool> {

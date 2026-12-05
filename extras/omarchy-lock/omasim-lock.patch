@@ -120,7 +120,7 @@
          id: passwordInput
 --- a/Service.qml
 +++ b/Service.qml
-@@ -47,6 +47,145 @@
+@@ -47,6 +47,149 @@
    property int knownScreenCount: 0
    property bool previewVisible: false
    property string enteredPassword: ""
@@ -139,10 +139,14 @@
 +  // failed attempt shows the theme's error border whatever this holds.
 +  property var liveBorder: null
 +  property real liveBorderAt: 0
-+  // Omasim says it draws the lock screen (the omasimDrawing IPC call below, every
++  // Omasim says it draws the lock screen (the omasimDrawingAs IPC call below, every
 +  // 5 s): the lock surface shows its plain background rather than the picture. Lapses
 +  // 15 s after the last call (three missed calls), so a stopped Omasim gets the picture back.
 +  property bool omasimDrawing: false
++  // Omasim's layer id (omasimDrawingAs below), a random UUID new each time Omasim starts:
++  // the field, backdrop and ready layers carry it in their names, and Omasim lifts only
++  // layers so named over the lock, so another program can't open one that shows there.
++  property string omasimLayerId: ""
 +  // Omasim: each screen's still for the lock (see LockView.stillSource), by screen name:
 +  // only ones already decoded (see omasimStillSlots).
 +  property var omasimStills: ({})
@@ -266,7 +270,7 @@
    property string pendingPassword: ""
    property string failureMessage: ""
    property int failedAttempts: 0
-@@ -234,8 +373,24 @@
+@@ -234,8 +377,24 @@
      return true
    }
  
@@ -291,7 +295,7 @@
  
      lockRequested = false
      pendingSessionLock = false
-@@ -244,6 +399,9 @@
+@@ -244,6 +403,9 @@
      resetAuthenticationState()
      idleBlankTimer.stop()
      sessionLock.locked = false
@@ -301,7 +305,7 @@
      logEvent("unlocked")
      runWake()
    }
-@@ -255,6 +413,7 @@
+@@ -255,6 +417,7 @@
    }
  
    function runWake() {
@@ -309,7 +313,7 @@
      if (!wakeProcess.running) wakeProcess.running = true
      if (lockRequested) armBlankTimer()
      resumeFingerprint()
-@@ -349,6 +508,7 @@
+@@ -349,6 +512,7 @@
    }
  
    function runBlank() {
@@ -317,7 +321,7 @@
      pauseFingerprint()
      if (!blankProcess.running) blankProcess.running = true
    }
-@@ -471,6 +631,10 @@
+@@ -471,6 +635,10 @@
      onSecureStateChanged: {
        root.logEvent("secure=" + secure)
        if (secure) {
@@ -328,7 +332,7 @@
          root.pendingSessionLock = false
          sessionLockStabilizeTimer.stop()
          pendingSessionLockTimer.stop()
-@@ -522,12 +686,103 @@
+@@ -522,9 +690,127 @@
          onPasswordTextEdited: function(password) { root.enteredPassword = password }
          onSubmitPassword: function(password) { root.submitPassword(password) }
          onClearFailureRequested: root.failureMessage = ""
@@ -337,48 +341,59 @@
 +        plainBackground: root.omasimDrawing
 +        fieldShown: !root.omasimDrawing || (root.fieldShown && sessionLock.secure)
 +        stillSource: lockSurface.screen ? (root.omasimStills[lockSurface.screen.name] || "") : ""
-       }
- 
-     }
-   }
- 
++      }
++
++    }
++  }
++
 +  // Omasim: the password field drawn above the live wallpaper, which Omasim's
 +  // `lock_screen` setting draws over the lock screen. Hyprland's `above_lock` layer rule
-+  // (set by Omasim for this namespace and its own) puts it there; it takes no input.
++  // (set by Omasim for these names and its own) puts it there; it takes no input.
 +  // Without that rule it stays under the lock surface, whose own field then shows.
 +  Variants {
-+    model: Quickshell.screens
++    // Remade when Omasim's layer id changes (a restarted Omasim has a new one): a
++    // layer's name is fixed when it opens. None before Omasim has said it.
++    model: root.omasimLayerId !== "" ? [root.omasimLayerId] : []
 +
-+    PanelWindow {
-+      required property var modelData
-+      screen: modelData
-+      // Open from the moment a lock is asked for (invisible until then: nothing drawn,
-+      // no input), so Omasim hears of the lock through Hyprland before it takes hold.
-+      visible: root.fieldPanelOpen
-+      implicitWidth: 381 + 40
-+      implicitHeight: 67 + 80
-+      color: "transparent"
-+      WlrLayershell.namespace: "omasim-lock-field"
-+      WlrLayershell.layer: WlrLayer.Overlay
-+      WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-+      exclusionMode: ExclusionMode.Ignore
-+      mask: Region {}
++    Scope {
++      id: fieldLayers
++      required property string modelData
 +
-+      LockView {
-+        anchors.fill: parent
-+        fieldOnly: true
-+        // Only once locked: until then this layer is over the desktop, and the field
-+        // still awake from the last unlock showed there as the lock was asked for.
-+        fieldShown: root.fieldShown && sessionLock.secure
-+        liveBorderGradient: root.liveBorders[modelData.name] || root.liveBorder
-+        loadBackground: false
-+        fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
-+        fingerprintUnavailable: root.fingerprintUnavailable
-+        authenticatingPassword: root.authenticatingPassword
-+        failureMessage: root.failureMessage
-+        failedAttempts: root.failedAttempts
-+        inputEnabled: false
-+        passwordText: root.enteredPassword
++      Variants {
++        model: Quickshell.screens
++
++        PanelWindow {
++          required property var modelData
++          screen: modelData
++          // Open from the moment a lock is asked for (invisible until then: nothing drawn,
++          // no input), so Omasim hears of the lock through Hyprland before it takes hold.
++          visible: root.fieldPanelOpen
++          implicitWidth: 381 + 40
++          implicitHeight: 67 + 80
++          color: "transparent"
++          WlrLayershell.namespace: "omasim-lock-field-" + fieldLayers.modelData
++          WlrLayershell.layer: WlrLayer.Overlay
++          WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
++          exclusionMode: ExclusionMode.Ignore
++          mask: Region {}
++
++          LockView {
++            anchors.fill: parent
++            fieldOnly: true
++            // Only once locked: until then this layer is over the desktop, and the field
++            // still awake from the last unlock showed there as the lock was asked for.
++            fieldShown: root.fieldShown && sessionLock.secure
++            liveBorderGradient: root.liveBorders[modelData.name] || root.liveBorder
++            loadBackground: false
++            fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
++            fingerprintUnavailable: root.fingerprintUnavailable
++            authenticatingPassword: root.authenticatingPassword
++            failureMessage: root.failureMessage
++            failedAttempts: root.failedAttempts
++            inputEnabled: false
++            passwordText: root.enteredPassword
++          }
++        }
 +      }
 +    }
 +  }
@@ -389,28 +404,39 @@
 +  // blank screen, flashed the undimmed wallpaper). On the top layer, under the field's
 +  // overlay; Hyprland draws it over the lock through the same `above_lock` rule.
 +  Variants {
-+    model: Quickshell.screens
++    // Remade when Omasim's layer id changes (a restarted Omasim has a new one): a
++    // layer's name is fixed when it opens. None before Omasim has said it.
++    model: root.omasimLayerId !== "" ? [root.omasimLayerId] : []
 +
-+    PanelWindow {
-+      required property var modelData
-+      screen: modelData
-+      visible: root.fieldPanelOpen
-+      anchors { top: true; bottom: true; left: true; right: true }
-+      color: "transparent"
-+      WlrLayershell.namespace: "omasim-lock-focus"
-+      WlrLayershell.layer: WlrLayer.Top
-+      WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-+      exclusionMode: ExclusionMode.Ignore
-+      mask: Region {}
++    Scope {
++      id: focusLayers
++      required property string modelData
 +
-+      // Only once locked, as the field: woken as the lock was asked for (the lock key's
-+      // release, the pointer), it was left over the lock's first frames, which Hyprland
-+      // draws with this layer's last picture, before the field went back to sleep.
-+      Rectangle {
-+        anchors.fill: parent
-+        color: "black"
-+        opacity: root.fieldShown && sessionLock.secure ? 0.85 : 0
-+      }
++      Variants {
++        model: Quickshell.screens
++
++        PanelWindow {
++          required property var modelData
++          screen: modelData
++          visible: root.fieldPanelOpen
++          anchors { top: true; bottom: true; left: true; right: true }
++          color: "transparent"
++          WlrLayershell.namespace: "omasim-lock-focus-" + focusLayers.modelData
++          WlrLayershell.layer: WlrLayer.Top
++          WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
++          exclusionMode: ExclusionMode.Ignore
++          mask: Region {}
++
++          // Only once locked, as the field: woken as the lock was asked for (the lock key's
++          // release, the pointer), it was left over the lock's first frames, which Hyprland
++          // draws with this layer's last picture, before the field went back to sleep.
++          Rectangle {
++            anchors.fill: parent
++            color: "black"
++            opacity: root.fieldShown && sessionLock.secure ? 0.85 : 0
++          }
++        }
+       }
 +    }
 +  }
 +
@@ -418,22 +444,24 @@
 +  // that Omasim hears of through Hyprland): only then does Omasim lift the wallpaper over
 +  // the lock. Lifted earlier, Hyprland left it out of the desktop it draws until the
 +  // lock's first frame, and the wallpaper went missing for that frame.
-+  PanelWindow {
-+    visible: sessionLock.secure && root.omasimDrawing
-+    implicitWidth: 1
-+    implicitHeight: 1
-+    color: "transparent"
-+    WlrLayershell.namespace: "omasim-lock-ready"
-+    WlrLayershell.layer: WlrLayer.Background
-+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-+    exclusionMode: ExclusionMode.Ignore
-+    mask: Region {}
-+  }
-+
-   PanelWindow {
-     id: previewWindow
-     // Right-to-left languages read this window mirrored.
-@@ -766,7 +1021,9 @@
++  Variants {
++    model: root.omasimLayerId !== "" ? [root.omasimLayerId] : []
+ 
++    PanelWindow {
++      required property string modelData
++      visible: sessionLock.secure && root.omasimDrawing
++      implicitWidth: 1
++      implicitHeight: 1
++      color: "transparent"
++      WlrLayershell.namespace: "omasim-lock-ready-" + modelData
++      WlrLayershell.layer: WlrLayer.Background
++      WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
++      exclusionMode: ExclusionMode.Ignore
++      mask: Region {}
+     }
+   }
+ 
+@@ -766,7 +1052,9 @@
  
    Timer {
      id: idleBlankTimer
@@ -444,7 +472,7 @@
      // A resume reaches this as soon as the kernel thaws, seconds before the
      // panel lights (on NVIDIA it waits out a VT switch and a modeset), so the
      // idle run-up blanked the lock just as it appeared.
-@@ -911,6 +1168,43 @@
+@@ -911,6 +1199,55 @@
        return "ok"
      }
  
@@ -477,8 +505,20 @@
 +      return "ok"
 +    }
 +
-+    // Omasim: it draws the lock screen ("1") or not ("0"; see omasimDrawing).
++    // Omasim: it no longer draws the lock screen ("0"; see omasimDrawing). That it
++    // draws comes only with its layer id (omasimDrawingAs).
 +    function omasimDrawing(on: string): string {
++      if (on !== "0") return "refused"
++      root.omasimDrawing = false
++      omasimDrawingTimer.stop()
++      return "ok"
++    }
++
++    // Omasim: it draws the lock screen ("1") or not ("0"), and the id in the names of
++    // the layers it lifts over the lock (see omasimLayerId).
++    function omasimDrawingAs(on: string, id: string): string {
++      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) return "refused"
++      root.omasimLayerId = id
 +      root.omasimDrawing = on === "1"
 +      if (root.omasimDrawing) omasimDrawingTimer.restart()
 +      else omasimDrawingTimer.stop()

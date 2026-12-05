@@ -1036,12 +1036,12 @@ impl State {
                 if trace {
                     eprintln!("omasim: border {} {}x{}: {}", c.address, c.w, c.h, active);
                 }
-                lua.push(set_props(&c.address, &active, &inactive));
+                lua.push([c.address.clone(), active.clone(), inactive.clone()]);
                 b.sent = Some((b.grad.angle, b.grad.stops(), now));
             }
             self.windows.insert(c.address.clone(), b);
         }
-        send(&lua);
+        send(lua);
     }
 
     /// The lock screen's password field: centred on the screen, 381 by 67 logical pixels
@@ -1124,7 +1124,7 @@ pub fn paint_windows(own: &[(String, crate::colors::Palette)]) {
     ) else {
         return;
     };
-    let lua: Vec<String> = clients
+    let lua: Vec<[String; 3]> = clients
         .iter()
         .map(|c| {
             let mine = monitors
@@ -1132,10 +1132,10 @@ pub fn paint_windows(own: &[(String, crate::colors::Palette)]) {
                 .find(|m| m.id == c.monitor)
                 .and_then(|m| own.iter().find(|(name, _)| *name == m.name))
                 .and_then(|(_, p)| palette_prop(p));
-            set_props(&c.address, mine.as_deref().unwrap_or(&active), &inactive)
+            [c.address.clone(), mine.unwrap_or_else(|| active.clone()), inactive.clone()]
         })
         .collect();
-    send(&lua);
+    send(lua);
 }
 
 /// A palette's border gradient in set_prop's form (see `from_hyprland_gradient`).
@@ -1167,8 +1167,7 @@ pub fn clear_lock_border() {
 
 /// Hyprland's global gradient for a colour option, as `set_prop` takes it.
 fn global(option: &str) -> Option<String> {
-    let path = crate::colors::hyprland_socket(".socket.sock")?;
-    let reply = crate::colors::request(&path, format!("j/getoption {}", option).as_bytes())?;
+    let reply = crate::colors::hypr_query(&format!("getoption {}", option))?;
     let v: serde_json::Value = serde_json::from_slice(&reply).ok()?;
     from_hyprland_gradient(v.get("gradient")?.as_str()?)
 }
@@ -1197,23 +1196,20 @@ fn from_hyprland_gradient(g: &str) -> Option<String> {
     (out.len() > 2).then(|| format!("{} {}deg", out.join(" "), angle.min(359)))
 }
 
-/// One window's two `set_prop` dispatches. The address is checked to be Hyprland's hex
-/// form and the values are built from numbers, so nothing else reaches the Lua.
-fn set_props(address: &str, active: &str, inactive: &str) -> String {
+/// One window's two `set_prop` dispatches (colors::HyprOp::Props checks the address is
+/// Hyprland's hex form and the values only colours, so nothing else reaches the Lua).
+pub fn set_props(address: &str, active: &str, inactive: &str) -> String {
     format!(
         "hl.dispatch(hl.dsp.window.set_prop({{ prop = 'active_border_color', value = '{active}', window = 'address:{address}' }})) \
          hl.dispatch(hl.dsp.window.set_prop({{ prop = 'inactive_border_color', value = '{inactive}', window = 'address:{address}' }}))"
     )
 }
 
-/// All the dispatches in one request. `eval` puts `return` before its code, so several
-/// statements go inside a function called on the spot.
-fn send(lua: &[String]) {
-    if lua.is_empty() {
-        return;
+/// All the windows' colours in one request.
+fn send(windows: Vec<[String; 3]>) {
+    if !windows.is_empty() {
+        crate::colors::hypr(&crate::colors::HyprOp::Props(windows));
     }
-    let code = format!("(function() {} end)()", lua.join(" "));
-    crate::colors::hyprland_eval(&code);
 }
 
 struct Monitor {
@@ -1252,8 +1248,7 @@ impl Client {
 }
 
 fn hypr_json(what: &str) -> Option<serde_json::Value> {
-    let path = crate::colors::hyprland_socket(".socket.sock")?;
-    let reply = crate::colors::request(&path, format!("j/{}", what).as_bytes())?;
+    let reply = crate::colors::hypr_query(what)?;
     serde_json::from_slice(&reply).ok()
 }
 

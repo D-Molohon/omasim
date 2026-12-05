@@ -72,7 +72,9 @@ pub struct Proc {
     /// The program's name: argv[0], and any argument naming a Windows program (Wine and
     /// Proton run `Battle.net.exe` as an argument), without folders or `.exe`.
     exes: Vec<String>,
-    cmdline: String,
+    /// Whether its command line names Minecraft's main class (kept as a bool, not the
+    /// command line: any process's can be megabytes).
+    minecraft: bool,
 }
 
 fn program(path: &str) -> String {
@@ -94,12 +96,13 @@ impl Proc {
             argv.iter()
                 .skip(1)
                 .filter(|a| a.to_lowercase().ends_with(".exe"))
+                .take(16)
                 .map(|a| program(a)),
         );
         Proc {
             comm: program(comm.trim()),
             exes,
-            cmdline: argv.join(" ").to_lowercase(),
+            minecraft: argv.iter().any(|a| a.to_lowercase().contains("net.minecraft")),
         }
     }
 }
@@ -129,6 +132,11 @@ impl Processes {
             self.by_pid.clear();
         }
         let me = std::process::id();
+        // Our own user, as /proc shows it (its folders belong to their process's user).
+        let Ok(uid) = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)) else {
+            self.by_pid.clear();
+            return;
+        };
         let Ok(rd) = std::fs::read_dir("/proc") else {
             self.by_pid.clear();
             return;
@@ -141,8 +149,19 @@ impl Processes {
                 continue;
             }
             let settled = self.by_pid.contains_key(&pid);
-            let p = std::fs::read_to_string(e.path().join("comm")).ok().filter(|c| c.trim() != "omasim").map(|comm| {
-                let raw = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+            // Only the user's own processes: another user's program has no say in this
+            // session's performance mode.
+            let ours = std::os::unix::fs::MetadataExt::uid(&match e.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            }) == uid;
+            let p = std::fs::read_to_string(e.path().join("comm")).ok().filter(|c| ours && c.trim() != "omasim").map(|comm| {
+                // At most 1 MB of a command line (a Java classpath can be long; a hostile
+                // one could be far longer).
+                let mut raw = vec![];
+                if let Ok(f) = std::fs::File::open(e.path().join("cmdline")) {
+                    let _ = std::io::Read::read_to_end(&mut std::io::Read::take(f, 1 << 20), &mut raw);
+                }
                 let text = String::from_utf8_lossy(&raw);
                 let argv: Vec<&str> = text.split('\0').filter(|s| !s.is_empty()).collect();
                 Proc::new(&comm, &argv)
@@ -179,7 +198,7 @@ pub fn matches(name: &str, p: &Proc) -> bool {
     }
     // Minecraft is a Java program: the game itself, and the popular launchers.
     if n == "minecraft" {
-        return p.cmdline.contains("net.minecraft")
+        return p.minecraft
             || ["prismlauncher", "multimc", "atlauncher"]
                 .iter()
                 .any(|l| named_as(l, p));

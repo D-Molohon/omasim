@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "omasim"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "ash",
  "bytemuck",

@@ -3,6 +3,10 @@ Description=Omasim live particle wallpaper
 Documentation=file:///usr/share/doc/omasim/README.md
 PartOf=graphical-session.target
 After=graphical-session.target
+# A daemon that dies at every start (a crash, or the memory limit below) stops after five
+# tries in two minutes, rather than starting the GPU up again every few seconds for good.
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 # The folders the sandbox below lets it write must be there before it starts (a fresh
@@ -23,7 +27,8 @@ Nice=10
 # Video Force Wake asks), and to write only its settings, the themes it makes live, their
 # active copy, and the trash a deleted formation goes to. The rest of the home folder
 # isn't there at all (not even to read), the system is read-only, and there's no network,
-# so a flaw in reading a theme can't read or change the rest of the account or reach out.
+# so a flaw in reading a theme can't read the rest of the account or reach out (the
+# session's sockets it needs are still there: see below).
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=tmpfs
@@ -37,6 +42,15 @@ BindReadOnlyPaths=-%h/.local/share/omarchy -%h/.drirc
 # The session's runtime folder (Wayland, Hyprland, the shell): ProtectHome= hides all of
 # /run/user, so it's bound back rather than only made writable.
 BindPaths=%t
+# ...without what in it the wallpaper never uses: the keyring, GPG and SSH agents, sound
+# and screen capture, and the service manager's own sockets. Hyprland's socket, the
+# shell's and the session bus stay, for the broker: the daemon itself confines itself
+# further with Landlock before it reads any theme (no socket but the broker's, no theme
+# file written but through it), so a flaw in it can't use them to start a program.
+InaccessiblePaths=-%t/gnupg -%t/keyring -%t/gcr -%t/p11-kit -%t/ssh-agent.socket -%t/openssh_agent
+InaccessiblePaths=-%t/pipewire-0 -%t/pipewire-0-manager -%t/pulse -%t/systemd -%t/at-spi -%t/dconf -%t/gvfs -%t/gvfsd
+# Not PrivateIPC=: a user's service manager can't make an IPC namespace, and the
+# commands that run when it stops (restore-colors) then failed to start at all.
 PrivateTmp=yes
 UMask=0077
 # No network: the daemon talks only over Unix sockets in the session's runtime folder.

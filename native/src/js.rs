@@ -388,6 +388,10 @@ impl Parser {
         let mut out = Vec::new();
         while !self.eat(")") {
             out.push(self.ident()?);
+            // Far past any formation's, and each one is a pass over the function's text.
+            if out.len() > 32 {
+                return err("a function takes at most 32 parameters");
+            }
             if self.is("=") {
                 return err("default parameters aren't supported");
             }

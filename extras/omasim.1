@@ -1,6 +1,7 @@
 .\" Omasim's manual page. Every command in `omasim`'s usage text and every key `omasim set`
-.\" and config.toml accept must appear here: a unit test (man_page_covers_the_cli) checks.
-.TH OMASIM 1 "December 2026" "omasim 1.2.5" "User Commands"
+.\" and config.toml accept must appear here: unit tests (man_page_covers_the_commands in
+.\" main.rs, man_page_covers_the_settings in daemon.rs) check.
+.TH OMASIM 1 "December 2026" "omasim 1.2.6" "User Commands"
 .SH NAME
 omasim \- live particle formations as the Omarchy wallpaper, screensaver and lock screen
 .SH SYNOPSIS
@@ -88,8 +89,10 @@ No word toggles. Kept across restarts.
 .B omasim reload
 Read the theme's
 .I live/
-folder and
+folder, its
 .I omasim.toml
+and
+.I config.toml
 again.
 .TP
 .BR "omasim screensaver " [ stop ]
@@ -103,14 +106,22 @@ No word toggles.
 .B \-\-always
 makes the low-battery switch follow the choice for good.
 .TP
-.BI "omasim app " add | remove | enable | disable " NAME"
+\fBomasim app add\fR|\fBremove\fR|\fBenable\fR|\fBdisable\fR \fINAME\fR
 The programs whose running turns performance mode on (auto performance mode).
 .SS Settings
 .TP
 .BI "omasim set " "KEY VALUE"
 Change a setting now, on the formation showing or machine-wide (see
 .BR "SETTINGS" ).
-It applies live and lasts until the daemon stops, unless saved.
+It applies live and lasts until the daemon stops, unless saved;
+.BR experimental ,
+.BR uncapped ,
+.BR lock_screen ,
+.BR low_battery ,
+.B low_battery_level
+and
+.B auto_performance
+are kept at once.
 .TP
 .BI "omasim set " "KEY VALUE FORMATION"
 A formation setting on that formation rather than the one showing.
@@ -121,9 +132,9 @@ With independent screens: that monitor's own setting. Its formation's settings, 
 .B window_opacity
 and
 .BR fps .
-Machine-wide keys given with
+Other machine-wide keys given with
 .B \-\-screen
-apply to every monitor.
+apply to every monitor; the ones kept at once are refused with it.
 .TP
 .B omasim save
 Write the changes: formation settings to the theme's
@@ -132,22 +143,34 @@ the rest to
 .IR config.toml .
 .TP
 .BR "omasim reset " [ \fIFORMATION\fR | \-\-screen " \fIMONITOR\fR]"
-Drop the unsaved changes of the formation showing, of the one named, or of one monitor.
+Drop the unsaved changes of the formation showing, of the one named (both also drop every
+unsaved machine-wide change), or of one monitor.
 .TP
 .B omasim reset all
 Drop every unsaved change of every formation: the theme as saved.
 .TP
 .B omasim defaults
-Every formation and the bar widget's settings at Omasim's defaults (and each
-formation's own suggestions), until
+Every formation at Omasim's defaults (and each formation's own suggestions), the theme's
+.B [defaults]
+dropped, every monitor's own settings cleared, and
+.BR interval ,
+.BR fps ,
+.BR window_opacity ,
+.BR particle_shape ,
+.BR dim_with_brightness ,
+.B match_window_colors
+and the
+.B performance_*
+settings at Omasim's, until
 .BR "omasim save" .
-The lock screen, blur, live colours and brightness floor stay as they are.
+Every other setting stays as it is: the lock screen, blur, live colours, focus borders,
+unfocused brightness, Video Force Wake, uncapped, the GPU and the brightness floor.
 .SS Formations
 .TP
 .BI "omasim enable " FORMATION ", omasim disable " FORMATION
 Put a formation in or out of the rotation (saved to the theme).
 .TP
-.BI "omasim move " FORMATION " up" | down | first | last
+\fBomasim move\fR \fIFORMATION\fR \fBup\fR|\fBdown\fR|\fBfirst\fR|\fBlast\fR
 Change the rotation order (saved to the theme).
 .TP
 .BI "omasim rename " "FORMATION NEW NAME"
@@ -155,14 +178,14 @@ Rename a formation, up to 20 characters. Its files, frames, still, settings and 
 monitor showing it follow.
 .TP
 .BI "omasim delete " FORMATION
-Move a formation's page and still to the trash and drop its settings.
+Move a formation's page, its frames and its still to the trash, and drop its settings.
 .TP
 .BI "omasim duplicate " FORMATION
 Copy a formation with its frames, still and settings, as
 .IR Name _1,
 right after it.
 .TP
-.BI "omasim import " FILE "\fR|\fP" "- \fR[\fIpicture flags\fR]"
+\fBomasim import\fR \fIFILE\fR|\fB\-\fR [\fIpicture flags\fR]
 Add a formation: a
 .I .formation.js
 file, a Casberry export (an HTML page or a Three.js module), formation code, or a
@@ -223,10 +246,10 @@ How much the dots shake to start with (to 10 in experimental mode).
 Take an animation longer than 7200 frames, at your peril.
 .SS Monitors and GPUs
 .TP
-.BR "omasim screens " mirror | independent
+\fBomasim screens mirror\fR|\fBindependent\fR
 One simulation on every monitor (the default), or one each.
 .TP
-.BI "omasim screen " "MONITOR FORMATION" "\fR | \fP" "omasim screen " MONITOR " follow"
+\fBomasim screen\fR \fIMONITOR FORMATION\fR | \fBomasim screen\fR \fIMONITOR\fR \fBfollow\fR
 With independent screens: give a monitor its own formation, or put it back on the
 rotation.
 .TP
@@ -241,8 +264,8 @@ list, or
 Put the theme's own window border and bar accent colours back. The service runs it as
 it stops.
 .TP
-.BR "omasim lock-screen " on | off | check | status
-Opt-in: the simulation keeps running on the lock screen, with the password field over
+\fBomasim lock-screen\fR [\fBon\fR|\fBoff\fR|\fBcheck\fR|\fBstatus\fR]
+No word: status. Opt-in: the simulation keeps running on the lock screen, with the password field over
 it, through a patched copy of Omarchy's lock (runs
 .BR omasim-lock-screen ).
 .B on
@@ -265,10 +288,16 @@ the panel runs in.
 .TP
 .BR "omasim version" ", " "omasim \-\-version"
 What it was built and tested with, and the ffmpeg it finds.
+.TP
+.BR "omasim help" ", " "omasim \-\-help" ", " "omasim \-h"
+The command list, on standard output.
 .SS Rendering offscreen
 These run without the daemon or a display.
+.I FILE
+is a formation file's path, not its name, for example
+.IR ~/.local/state/omarchy/current/theme/live/6-conduits.formation.js .
 .TP
-.BI "omasim shot " "FORMATION OUT" .png " \fR[\fIoptions\fR]"
+.BI "omasim shot " "FILE OUT" .png " \fR[\fIoptions\fR]"
 Render one frame.
 .BI \-\-time " S"
 (simulated up to there, an hour at most),
@@ -285,18 +314,20 @@ Render one frame.
 .BR \-\-size ,
 as performance mode renders).
 .TP
-.BI "omasim still " "FORMATION OUT" .png " \fR[\fIview options\fR]"
+.BI "omasim still " "FILE OUT" .png " \fR[\fIview options\fR]"
 The formation's still image, as a theme background.
 .TP
-.BI "omasim clip " "FORMATION OUTDIR \fR[\fB\-\-from\fR \fIS\fR] [\fIview options\fR]"
+.BI "omasim clip " "FILE OUTDIR \fR[\fB\-\-from\fR \fIS\fR] [\fIview options\fR]"
 Frames ending on the still, for an intro video, starting
 .B \-\-from
 seconds before it (default 4).
+.I OUTDIR
+must be new or empty.
 .TP
-.BI "omasim palette " "FORMATION \fR[\fIview options\fR]"
+.BI "omasim palette " "FILE \fR[\fIview options\fR]"
 The window border and accent colours the formation gives, as JSON.
 .TP
-.BI "omasim bench " "FORMATION \fR[\fIoptions\fR]"
+.BI "omasim bench " "FILE \fR[\fIoptions\fR]"
 Measure the renderer's cost per frame:
 .BI \-\-frames " N" ,
 .BI \-\-fps " N" ,
@@ -332,7 +363,10 @@ and
 .BI \-\-seconds " S" ,
 and
 .BI \-\-const " NAME" = VALUE
-(repeatable). They mean what the formation settings of the same names do.
+(repeatable). They mean what the formation settings of the same names do;
+.B \-\-highlights
+is
+.BR soften_highlights .
 .SH SETTINGS
 .SS Formation settings
 Each formation's own, in the theme's
@@ -343,30 +377,35 @@ table first seeds every table after it), and through
 .BR "omasim set" :
 .TP
 .BR distance ", " height
-The camera's distance (default 100) and height; the height sets the tilt when
+The camera's distance, 0.5 to 2000 (default 100), and height, \-2000 to 2000 (default
+0); the height sets the tilt when
 .B tilt
 isn't given.
 .TP
 .B zoom
-From that framing: 100 is a quarter of the distance, \-100 four times it.
+From that framing, \-100 to 100 (\-255 to 255 in experimental mode), default 0: 100 is a
+quarter of the distance, \-100 four times it.
 .TP
 .BR tilt ", " roll
-Degrees round the formation and of the picture's turn, \-180 to 180.
+Degrees round the formation and of the picture's turn, \-180 to 180. Tilt is unset by
+default.
 .TP
 .BR move_x ", " move_y
-The formation slid right and up, \-100 to 100.
+The formation slid right and up, \-100 to 100 (\-255 to 255 in experimental mode).
 .TP
 .BR camera_x ", " camera_y ", " camera_z
-The camera moved right, up and back, \-100 to 100.
+The camera moved right, up and back, \-100 to 100 (\-255 to 255 in experimental mode).
 .TP
 .B orbit
-Auto-rotate speed (2: a turn every 2 minutes; 0: still).
+Auto-rotate speed, 0 to 30 (2: a turn every 2 minutes; 0: still); \-1 (the default) keeps
+the formation's own.
 .TP
 .B speed
-Animation speed (0 freezes the formation's own motion).
+Animation speed, 0 to 5, default 1 (0 freezes the formation's own motion).
 .TP
 .BR brightness ", " soften_highlights
-Gain (below 1 dims), and how much bright particles are compressed (0: off).
+Gain, 0.05 to 2, default 1 (below 1 dims), and how much bright particles are compressed,
+0 to 4 (default 0: off).
 .TP
 .BR saturation ", " red ", " green ", " blue
 Colour: 0 grey, 1 as drawn, 2 twice as vivid; and how much of each light shows, 0 to 2.
@@ -405,34 +444,53 @@ In
 .IR config.toml ;
 those marked * also through
 .BR "omasim set" .
+A theme's
+.I omasim.toml
+may set the look ones at its top, under config.toml's; never
+.BR experimental ,
+.BR uncapped ,
+.BR lock_screen ,
+.BR gpu ,
+.BR video_force_wake ,
+.BR screens ,
+.BR screen_formations ,
+.BR hold ,
+.BR performance_apps ,
+.BR auto_performance ,
+.BR low_battery ,
+.B low_battery_level
+or
+.BR pause_on_battery .
 .TP
 .BR interval *
 Seconds per formation (0: never rotate). Default 900.
 .TP
 .BR fps *
-Frame-rate cap, 1 to 240; frames follow the display (60 Hz: 60, 30, 20, 15). Default 15.
+Frame-rate cap, 1 to 240 whole frames a second; a rate that doesn't divide the display's
+refresh alternates whole intervals to average it. Default 30.
 Also per monitor.
 .TP
 .BR particle_shape *
 .B circle
 or
 .BR square .
-Also per monitor.
+Default circle. Also per monitor.
 .TP
 .BR window_opacity *
-How much of the wallpaper the windows hide, 0 to 1. Also per monitor.
+How much of the wallpaper the windows hide, 0 to 1. Default 0.5. Also per monitor.
 .TP
 .BR dim_with_brightness *
 Dim with the display backlight. Default true.
 .TP
 .BR brightness_floor *
-The gain at 0% backlight (1 at 100%). Default 0.3.
+The gain at 0% backlight (1 at 100%), 0 to 1. Default 0.3.
 .TP
 .BR match_window_colors *
 Window borders and the bar accent follow the formation. Default true.
 .TP
 .BR live_colors *
-And keep following it as it changes. Off, and locked off, in performance mode.
+And keep following it as it changes. Off, and locked off, in performance mode. Default
+true.
 .TP
 .BR pause_blur *
 Turn Hyprland's blur off while the wallpaper moves. Default true.
@@ -467,35 +525,47 @@ Video Force Wake: no screensaver or idle lock while a media player (a browser pl
 video, a video or music player, over MPRIS) says it's playing. Default true.
 .TP
 .BR lock_screen *
-The simulation on the lock screen (set by
-.BR "omasim lock-screen" ).
+The simulation on the lock screen. Default false. Use
+.B omasim lock-screen on
+or
+.BR off ,
+which install or remove the patched lock;
+.B omasim set
+only writes the setting.
 .TP
 .BR performance_keep_moving *
 In performance mode: a lighter wallpaper (true) or a frozen still with the GPU released
-(false).
+(false). Default true.
 .TP
 .BR performance_fps *
-In performance mode, moving: the frame-rate cap. Default 15.
+In performance mode, moving: the frame-rate cap, 1 to 240. Default 15.
 .TP
 .BR performance_particles *
 In performance mode, moving: the share of each formation's particles drawn, 0.02 to 1.
+Default 0.25.
 .TP
 .BR performance_sharpness *
-In performance mode, moving: the share of the screen's resolution rendered.
+In performance mode, moving: the share of the screen's resolution rendered, 0.25 to 1.
+Default 0.5.
 .TP
-.B auto_performance
+.BR auto_performance *
 Performance mode on while a program in
 .B performance_apps
-runs. Default true.
+runs. Default true. Kept at once.
 .TP
 .B performance_apps
 Those programs, comma-separated; ! before a name switches it off.
 .TP
-.BR low_battery ", " low_battery_level
-Performance mode on by itself on battery at this percentage or less (default 20).
+.BR low_battery *
+Performance mode on by itself on battery at
+.B low_battery_level
+or less. Default true. Kept at once.
+.TP
+.BR low_battery_level *
+That percentage, 1 to 99. Default 20. Kept at once.
 .TP
 .B pause_on_battery
-Pause the wallpaper on battery.
+Pause the wallpaper on battery. Default false.
 .TP
 .BR screens ", " screen_formations
 .B mirror
@@ -503,19 +573,27 @@ or
 .BR independent ;
 and, independent, each monitor's own formation
 .RB ( \(dqHDMI-A-1=3-breathing-lattice,\ DP-1=0-star-tunnel\(dq ).
+Default mirror.
 .TP
 .B gpu
 .B auto
 or an ID from
 .BR "omasim gpu" .
+Default auto.
 .TP
 .BR hold ", " hold_left
 The rotation is held, and its seconds left (set by
 .BR "omasim hold" ).
 .TP
-.B experimental
-Experimental mode (six quick clicks in the bar widget): the camera's moves and jitter
-reach further, and density and trails go to 500%.
+.BR experimental *
+Experimental mode (six quick clicks in the bar widget, or
+.BR "omasim set experimental true" ,
+kept at once): zoom, moves and camera reach 255 instead of 100, jitter 10, density and
+trails 500%,
+.B unfocused_brightness
+1, and
+.B uncapped
+takes effect. Default false.
 .PP
 A table
 .BI [screen. MONITOR ]
@@ -539,10 +617,45 @@ the active copy is under
 .IR ~/.local/state/omarchy/current/theme/live/ .
 .TP
 .I $XDG_RUNTIME_DIR/omasim.sock
-The daemon's control socket.
+The daemon's control socket
+.RI ( /tmp/omasim- UID
+without
+.BR XDG_RUNTIME_DIR ).
 .TP
 .I $XDG_RUNTIME_DIR/omasim/
-Private runtime folder: the lock screen's stills, the screensaver's state.
+Private runtime folder: the stills the live lock screen shows, the broker's socket
+(the daemon's way to Hyprland, the shell and theme files, as it confines itself),
+files on their way to ffmpeg or the daemon, and the blur marker.
+.TP
+.I ~/.config/omasim/init.toml
+What
+.B omasim init
+changed, for
+.BR "omasim uninstall" .
+.TP
+.I ~/.config/omarchy/plugins/omasim.panel
+The bar widget, linked there by
+.BR "omasim init" ;
+.I omasim.lock
+beside it is the live lock screen's patched copy of Omarchy's lock.
+.TP
+.I ~/.config/omarchy/extensions/omarchy-menu.jsonc
+The menu's Screensaver entry, pointed at
+.B omasim-screensaver
+by
+.BR "omasim init" .
+.TP
+.I ~/.config/omarchy/hooks/post-update.d/omasim-lock
+With the same in
+.IR post-boot.d/ :
+runs
+.B omasim lock-screen check
+when the live lock screen is on.
+.TP
+.I $XDG_DATA_HOME/Trash/
+Where
+.B omasim delete
+puts a formation's files.
 .TP
 .I /usr/lib/systemd/user/omasim.service
 The wallpaper's user service;
@@ -564,6 +677,19 @@ Where
 .I omasim/config.toml
 is (default
 .IR ~/.config ).
+.TP
+.B XDG_DATA_HOME
+The trash (default
+.IR ~/.local/share ).
+.TP
+.B OMASIM_FORMATIONS
+A folder of formations for
+.BR "omasim init" ,
+tried first.
+.TP
+.B OMARCHY_PATH
+Where Omarchy is installed (default
+.IR ~/.local/share/omarchy ).
 .TP
 .B DBUS_SESSION_BUS_ADDRESS
 The session bus: the file picker, and the media players Video Force Wake asks.

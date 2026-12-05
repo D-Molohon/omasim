@@ -11,7 +11,8 @@
 # The patched lock is a clone of Omarchy's (omarchy plugin clone omarchy.lock) with
 # extras/omarchy-lock/omasim-lock.patch applied. The lock surface's own field still takes
 # the keyboard and does the authentication; the patch adds a mirror of it on its own
-# layer (omasim-lock-field), which Omasim lifts above the lock with the wallpaper.
+# layer (omasim-lock-field-ID, with Omasim's random layer id), which Omasim lifts above
+# the lock with the wallpaper.
 #
 # It fails safe everywhere: a patch that doesn't fit this Omarchy, a clone that doesn't
 # load, or anything unexpected puts Omarchy's own lock back and lock_screen off. And the
@@ -19,7 +20,9 @@
 # a lock that broke some other way keeps its own password field.
 set -uo pipefail
 
-SHARE=${OMASIM_SHARE:-/usr/share/omasim}
+# The package's own patch, never another chosen through the environment: it changes the
+# lock screen's code.
+SHARE=/usr/share/omasim
 PATCH="$SHARE/omarchy-lock/omasim-lock.patch"
 STOCK=/usr/share/omarchy/shell/plugins/lock
 PLUGINS="$HOME/.config/omarchy/plugins"
@@ -34,7 +37,9 @@ fail() { say "$*" >&2; exit 1; }
 notify() { command -v notify-send >/dev/null && notify-send -a Omasim "Omasim lock screen" "$1" 2>/dev/null; true; }
 # What a clone was built from: Omarchy's lock files and the patch. Either changing (an
 # Omarchy or an Omasim update) means a rebuild.
-stock_sums() { (cd "$STOCK" && sha256sum LockView.qml Service.qml); sha256sum <"$PATCH" | sed 's/-$/patch/'; }
+# Every file of Omarchy's lock counts, not only the patched ones: a fix anywhere in it
+# (the fingerprint flow, its scripts) rebuilds the clone.
+stock_sums() { (cd "$STOCK" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum); sha256sum <"$PATCH" | sed 's/-$/patch/'; }
 
 # The clone of Omarchy's lock that matters, if any: its folder. The enabled one (the
 # shell's plugins in shell.json), else Omasim's own. A disabled clone of someone else's
@@ -151,7 +156,23 @@ install_hooks() {
   local h
   for h in post-update post-boot; do
     mkdir -p "$HOOKS/$h.d"
-    printf '#!/bin/sh\n# Omasim: rebuild its lock screen if Omarchy'"'"'s lock changed, or fall back to it.\nexec omasim-lock-screen check\n' >"$HOOKS/$h.d/$NAME"
+    # Standing on its own: if Omasim was removed with its lock screen still on (locked
+    # at the time, or another user's session), this puts Omarchy's own lock back and
+    # removes itself, rather than leave a copy of the lock that never gets Omarchy's fixes.
+    cat >"$HOOKS/$h.d/$NAME" <<'HOOK'
+#!/bin/sh
+# Omasim: rebuild its lock screen if Omarchy's lock changed, or fall back to it.
+command -v omasim-lock-screen >/dev/null 2>&1 && exec omasim-lock-screen check
+# Omasim is gone but its lock screen was left on: Omarchy's own lock back.
+d="$HOME/.config/omarchy/plugins/omasim.lock"
+if [ -f "$d/.omasim-lock" ] && [ ! -L "$d" ]; then
+  omarchy-plugin-disable omasim.lock >/dev/null 2>&1
+  rm -rf -- "$d"
+  omarchy-shell shell rescanPlugins >/dev/null 2>&1
+  omarchy restart shell >/dev/null 2>&1
+fi
+rm -f "$HOME/.config/omarchy/hooks/post-update.d/omasim-lock" "$HOME/.config/omarchy/hooks/post-boot.d/omasim-lock"
+HOOK
     chmod +x "$HOOKS/$h.d/$NAME"
   done
 }
@@ -280,7 +301,7 @@ check)
 status)
   if dir=$(clone_dir) && ours "$dir"; then
     echo "installed: $(clone_id "$dir") ($dir)"
-    [[ $(stock_sums) == "$(cat "$dir/$MARK")" ]] && echo "base: matches Omarchy's lock and this Omasim" || echo "base: Omarchy's lock or Omasim's patch has changed (run: omasim-lock-screen check)"
+    [[ $(stock_sums) == "$(cat "$dir/$MARK")" ]] && echo "base: matches Omarchy's lock and this Omasim" || echo "base: Omarchy's lock or Omasim's patch has changed (run: omasim lock-screen check)"
     lock_alive 2 && echo "loaded: yes" || echo "loaded: no"
   elif dir=$(clone_dir); then
     echo "not installed: the lock screen is $(clone_id "$dir") ($dir), a clone Omasim didn't make"
@@ -291,7 +312,7 @@ status)
   echo "lock guard: $(systemctl --user is-active omasim-lock-guard.service 2>/dev/null)"
   ;;
 *)
-  echo "usage: omasim-lock-screen on|off|check|status" >&2
+  echo "usage: omasim lock-screen [on|off|check|status]   (no word: status; on|off --detach: in the background)" >&2
   exit 2
   ;;
 esac

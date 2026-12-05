@@ -33,4 +33,4 @@ else
   echo "(cargo-auditable isn't installed: building without the embedded dependency list)" >&2
   run cargo build --release --frozen
 fi
-echo "built $(pwd)/target/release/omasim"
+echo "built ${CARGO_TARGET_DIR:-$(pwd)/target}/release/omasim"

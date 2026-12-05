@@ -12,7 +12,7 @@
 //! A marker file in the runtime directory says Omasim turned the blur off, so `omasim
 //! restore-colors` (run when the service stops, even after a crash) can turn it back on.
 
-use crate::colors::{hyprland_eval, hyprland_socket, request, runtime_dir};
+use crate::colors::{HyprOp, hyprland_eval, hyprland_socket, request};
 use std::path::PathBuf;
 
 #[derive(Default)]
@@ -24,16 +24,19 @@ pub struct Blur {
     found_off: bool,
 }
 
+/// In Omasim's private runtime folder, which the daemon's sandbox lets it write.
 fn marker() -> Option<PathBuf> {
-    Some(runtime_dir()?.join("omasim-blur-off"))
+    crate::paths::private_dir().ok().map(|d| d.join("blur-off"))
+}
+
+/// Where Omasim 1.2.5 and earlier left it.
+fn old_marker() -> Option<PathBuf> {
+    crate::colors::runtime_dir().map(|d| d.join("omasim-blur-off"))
 }
 
 /// Hyprland's blur setting right now, or None without Hyprland.
 fn enabled() -> Option<bool> {
-    let reply = request(
-        &hyprland_socket(".socket.sock")?,
-        b"j/getoption decoration:blur:enabled",
-    )?;
+    let reply = crate::colors::hypr_query("getoption decoration:blur:enabled")?;
     serde_json::from_slice::<serde_json::Value>(&reply)
         .ok()?
         .get("bool")?
@@ -41,12 +44,18 @@ fn enabled() -> Option<bool> {
 }
 
 fn set(on: bool) -> bool {
+    crate::colors::hypr(&HyprOp::Blur(on))
+}
+
+pub fn lua(on: bool) -> String {
+    format!("hl.config({{ decoration = {{ blur = {{ enabled = {} }} }} }})", on)
+}
+
+/// Sets it in this process (the broker, or a command).
+pub fn set_here(on: bool) -> bool {
     let v = if on { "true" } else { "false" };
     // Lua configs take `eval`; hyprlang ones (older Hyprland) take `keyword`.
-    hyprland_eval(&format!(
-        "hl.config({{ decoration = {{ blur = {{ enabled = {} }} }} }})",
-        v
-    )) || hyprland_socket(".socket.sock")
+    hyprland_eval(&lua(on)) || hyprland_socket(".socket.sock")
         .and_then(|p| {
             request(
                 &p,
@@ -94,9 +103,10 @@ impl Blur {
 
 /// Turns the blur back on if Omasim turned it off (the marker says so).
 pub fn restore() {
-    let Some(m) = marker() else { return };
-    if m.exists() {
-        set(true);
-        let _ = std::fs::remove_file(m);
+    for m in [marker(), old_marker()].into_iter().flatten() {
+        if m.exists() {
+            set(true);
+            let _ = std::fs::remove_file(m);
+        }
     }
 }

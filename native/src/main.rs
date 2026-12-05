@@ -3,6 +3,7 @@ mod apps;
 mod battery;
 mod behind;
 mod blur;
+mod broker;
 mod camera;
 mod colors;
 mod config;
@@ -40,24 +41,36 @@ fn picture_size(v: &str) -> (u32, u32) {
     }
 }
 
-const USAGE: &str = "usage: omasim [daemon]\n       omasim next|prev|status|reload|save|reset|screensaver [stop]\n       omasim reset all   (every unsaved change, every formation: the theme as saved)\n       omasim defaults   (every formation and the panel's settings at their defaults, until saved)\n       omasim set KEY VALUE [FORMATION]   (FORMATION: that one's setting, not the one showing)\n       omasim set KEY VALUE --screen MONITOR   (independent screens: that monitor's own: its formation's view settings, particle_shape, window_opacity, fps)\n       omasim reset [FORMATION | --screen MONITOR]   (unsaved changes; no word: the one showing)\n       omasim enable|disable|goto|delete|duplicate FORMATION   (duplicate: a copy named Name_1)\n       omasim rename FORMATION NEW NAME   (up to 20 characters)\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim gpu [auto|ID]   (list the GPUs, or draw with one: an ID from the list, or auto)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation; no word: toggle)\n       omasim version   (what it was built and tested with, and the ffmpeg it finds)\n       omasim init [THEME] [--lock-screen]   (make a theme live with Omasim's own formations; --lock-screen: the live lock screen too)\n       omasim uninstall [--purge] [--keep-package]   (undo what init set up, then remove the package; --purge: the settings and every theme's live/ folder too)\n       omasim restore-colors\n       omasim lock-screen on|off|check|status   (opt-in: the simulation keeps running on the lock screen, through a patched copy of Omarchy's lock; off puts Omarchy's own back; on|off --detach: run in the background, as the panel's switch does)\n       omasim import FILE|- [picture flags]   (a .formation.js file, formation code, or a picture or video)\n       omasim image FILE|- [--name NAME] [picture flags]   (a picture or GIF as a turning formation of dots)\n       omasim pick [picture flags]   (choose a picture or GIF in the file picker, and import it)\n         picture flags: --dots N, --layers 1-4, --force (an animation past 7200 frames, at your peril), --density 25-200 (percent) and --jitter 0-1 (to 10, as experimental mode allows) to start at (both live later, for any formation: omasim set density|jitter N)\n       omasim shot <formation> <out.png> [--time S] [--size WxH, to 8192] [--fps N] [--distance D] [--height H] [--shape circle|square]\n       omasim still <formation> <out.png> [--size WxH] [--distance D] [--height H] [--move-x|y N] [--camera-x|y|z N] [--tilt|--roll DEG] [--zoom N]   (a theme background)\n       omasim clip <formation> <outdir> [--from S] [flags as still]   (frames ending on the still, for an intro video)\n       omasim palette <formation> [flags as still]   (the border and accent colours it gives, as JSON)\n       omasim bench <formation> [--frames N] [--fps N] [--size WxH] [--particles SHARE] [--scale SHARE] [--shape circle|square] [--density 25-200]   (the renderer's cost per frame)";
-
-fn usage() -> ! {
-    eprintln!("{}", USAGE);
-    std::process::exit(2);
-}
+const USAGE: &str = "usage: omasim [daemon]   (no word: run the wallpaper; the systemd service does this)\n       omasim help\n       omasim next|prev|status|reload|save\n       omasim screensaver [stop]\n       omasim reset all   (every unsaved change, every formation: the theme as saved)\n       omasim defaults   (every formation and the panel's settings at their defaults, until saved)\n       omasim set KEY VALUE [FORMATION]   (FORMATION: that one's setting, not the one showing; KEY: man omasim lists them, e.g. density, trails, brightness, fps, window_opacity)\n       omasim set KEY VALUE --screen MONITOR   (independent screens: just that monitor; its formation's view settings, particle_shape, window_opacity, fps)\n       omasim reset [FORMATION | --screen MONITOR]   (unsaved changes; no word: the one showing)\n       omasim enable|disable|goto|delete|duplicate FORMATION   (duplicate: a copy named Name_1)\n       omasim rename FORMATION NEW NAME   (up to 20 characters)\n       omasim move FORMATION up|down|first|last\n       omasim performance [on|off|toggle] [--always]   (--always: low battery's switch follows, for good)\n       omasim app add|remove|enable|disable NAME   (programs that turn performance mode on)\n       omasim screens mirror|independent   (one simulation on every monitor, or one each)\n       omasim screen MONITOR FORMATION|follow   (a monitor's own formation, independent screens)\n       omasim gpu [auto|ID]   (list the GPUs, or draw with one: an ID from the list, or auto)\n       omasim hold [on|off|toggle]   (stop or resume the rotation on the current formation; no word: toggle)\n       omasim version   (what it was built and tested with, and the ffmpeg it finds)\n       omasim init [THEME] [--lock-screen]   (make a theme live with Omasim's own formations; --lock-screen: the live lock screen too)\n       omasim uninstall [--purge] [--keep-package]   (undo what init set up, then remove the package; --purge: the settings and every theme's live/ folder too)\n       omasim restore-colors\n       omasim lock-screen [on|off|check|status]   (no word: status; opt-in: the simulation keeps running on the lock screen, through a patched copy of Omarchy's lock; off puts Omarchy's own back; on|off --detach: run in the background, as the panel's switch does)\n       omasim import FILE|- [picture flags]   (a .formation.js file, formation code, or a picture or video)\n       omasim image FILE|- [--name NAME] [picture flags]   (a picture or GIF as a turning formation of dots)\n       omasim pick [picture flags]   (choose a picture or GIF in the file picker, and import it)\n         picture flags: --dots N, --layers 1-4, --force (an animation past 7200 frames, at your peril), --density 25-200 (percent), --jitter 0-1 (to 10 in experimental mode): starting values; change them later with omasim set density|jitter N\n       omasim shot <file> <out.png> [--time S] [--size WxH, to 8192] [--fps N] [--distance D] [--height H] [--shape circle|square] [--particles SHARE] [--scale SHARE]\n       omasim still <file> <out.png> [--size WxH] [--distance D] [--height H] [--move-x|y N] [--camera-x|y|z N] [--tilt|--roll DEG] [--zoom N]   (a theme background; colour and time flags: man omasim)\n       omasim clip <file> <outdir> [--from S] [flags as still]   (frames ending on the still, for an intro video)\n       omasim palette <file> [flags as still]   (the border and accent colours it gives, as JSON)\n       omasim bench <file> [--frames N] [--fps N] [--size WxH] [--particles SHARE] [--scale SHARE] [--shape circle|square] [--density 25-200]   (the renderer's cost per frame)\n         <file>: a .formation.js path, e.g. ~/.local/state/omarchy/current/theme/live/6-conduits.formation.js";
 
 /// A known command with its arguments missing or wrong: only its own usage lines.
 fn usage_of(command: &str) -> ! {
     let lines = usage_lines(command);
     if lines.is_empty() {
-        usage();
+        eprintln!("omasim: no command called {} (omasim help lists them)", command);
+        std::process::exit(2);
     }
     eprintln!("omasim {}: missing or unexpected arguments", command);
     for (i, l) in lines.iter().enumerate() {
         eprintln!("{}{}", if i == 0 { "usage: " } else { "       " }, l);
     }
     std::process::exit(2);
+}
+
+/// A rendering flag that's missing its value, isn't a number, or isn't known: says which,
+/// rather than every command's usage.
+fn flag_error<T>(flag: &str, why: &str) -> T {
+    eprintln!("omasim: {} {}", flag, why);
+    std::process::exit(2);
+}
+
+/// `--shape`: circle or square, and nothing else taken quietly as a circle.
+fn shape_flag(flag: &str, v: &str) -> bool {
+    match v {
+        "square" => true,
+        "circle" => false,
+        _ => flag_error(flag, "is circle or square"),
+    }
 }
 
 /// The usage lines whose command (`omasim a|b ...`) is `command`.
@@ -82,6 +95,8 @@ fn daemon_status() -> Option<serde_json::Value> {
         return None;
     }
     let mut s = std::os::unix::net::UnixStream::connect(&path).ok()?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+    s.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
     s.write_all(b"status\n").ok()?;
     let mut line = String::new();
     BufReader::new(&s).read_line(&mut line).ok()?;
@@ -181,9 +196,18 @@ fn ask(cmd: &str) -> Result<String, i32> {
         eprintln!("omasim: the daemon isn't running (systemctl --user start omasim)");
         return Err(1);
     };
+    // A daemon that took the connection and never answers (stopped, wedged, or something
+    // else at its socket) doesn't hold the command, or the panel calling it, for good.
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(5)));
     let _ = s.write_all(format!("{}\n", cmd).as_bytes());
     let mut line = String::new();
-    let _ = BufReader::new(&s).read_line(&mut line);
+    if let Err(e) = BufReader::new(&s).read_line(&mut line)
+        && matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+    {
+        eprintln!("omasim: the daemon didn't answer within 30 s");
+        return Err(1);
+    }
     Ok(line.trim().to_string())
 }
 
@@ -587,26 +611,26 @@ fn shot(file: &str, out: &str, args: &[String]) -> Result<(), String> {
     let mut share = 1.0f64;
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let v = it.next().unwrap_or_else(|| usage());
+        let v = it.next().unwrap_or_else(|| flag_error(a, "needs a value"));
         match a.as_str() {
             // Every frame up to --time is simulated: an hour at 240 fps at most.
-            "--time" => time = config::number(v).unwrap_or_else(|| usage()).clamp(0.0, 3600.0),
-            "--fps" => fps = config::number(v).unwrap_or_else(|| usage()).clamp(1.0, 240.0),
-            "--distance" => distance = v.parse().unwrap_or_else(|_| usage()),
-            "--height" => height = v.parse().unwrap_or_else(|_| usage()),
-            "--shape" => square = v == "square",
+            "--time" => time = config::number(v).unwrap_or_else(|| flag_error(a, "takes a number")).clamp(0.0, 3600.0),
+            "--fps" => fps = config::number(v).unwrap_or_else(|| flag_error(a, "takes a number")).clamp(1.0, 240.0),
+            "--distance" => distance = v.parse().unwrap_or_else(|_| flag_error(a, "takes a number")),
+            "--height" => height = v.parse().unwrap_or_else(|_| flag_error(a, "takes a number")),
+            "--shape" => square = shape_flag(a, v),
             // A share of the particles, as performance mode draws them (0.25 = every 4th).
             "--particles" => {
                 share = v
                     .parse::<f64>()
-                    .unwrap_or_else(|_| usage())
+                    .unwrap_or_else(|_| flag_error(a, "takes a number"))
                     .clamp(0.02, 1.0);
                 stride = (1.0 / share).round() as u32
             }
             // Renders at this share of --size, as performance mode does (the PNG is that size).
-            "--scale" => scale = v.parse::<f64>().unwrap_or_else(|_| usage()).clamp(0.1, 1.0),
+            "--scale" => scale = v.parse::<f64>().unwrap_or_else(|_| flag_error(a, "takes a number")).clamp(0.1, 1.0),
             "--size" => size = picture_size(v),
-            _ => usage(),
+            _ => flag_error(a, "isn't one of its flags (omasim help lists them)"),
         }
     }
     let mut ex = export::load_file(std::path::Path::new(file), &HashMap::new())
@@ -619,8 +643,8 @@ fn shot(file: &str, out: &str, args: &[String]) -> Result<(), String> {
     }
     let gpu = vk::Gpu::new(None)?;
     let size = (
-        ((size.0 as f64) * scale) as u32,
-        ((size.1 as f64) * scale) as u32,
+        (((size.0 as f64) * scale) as u32).max(1),
+        (((size.1 as f64) * scale) as u32).max(1),
     );
     let (w, h) = size;
     let mut cam = camera::Camera::new(distance, height, w as f64 / h as f64);
@@ -691,8 +715,8 @@ fn render_formation(
     let mut consts = HashMap::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let v = it.next().unwrap_or_else(|| usage());
-        let num = || v.parse::<f64>().unwrap_or_else(|_| usage());
+        let v = it.next().unwrap_or_else(|| flag_error(a, "needs a value"));
+        let num = || v.parse::<f64>().unwrap_or_else(|_| flag_error(a, "takes a number"));
         match a.as_str() {
             "--distance" => distance = num(),
             "--height" => height = num(),
@@ -719,10 +743,10 @@ fn render_formation(
             "--seconds" => secs = num().clamp(0.5, 120.0),
             "--size" => size = picture_size(v),
             "--const" => {
-                let (n, x) = v.split_once('=').unwrap_or_else(|| usage());
-                consts.insert(n.to_string(), x.parse::<f64>().unwrap_or_else(|_| usage()));
+                let (n, x) = v.split_once('=').unwrap_or_else(|| flag_error(a, "is NAME=NUMBER"));
+                consts.insert(n.to_string(), x.parse::<f64>().unwrap_or_else(|_| flag_error(a, "takes a number")));
             }
-            _ => usage(),
+            _ => flag_error(a, "isn't one of its flags (omasim help lists them)"),
         }
     }
     let ex = export::load_file(std::path::Path::new(file), &consts).map_err(|e| e.to_string())?;
@@ -841,7 +865,7 @@ fn clip(file: &str, out: &str, args: &[String]) -> Result<(), String> {
             from = it
                 .next()
                 .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or_else(|| usage());
+                .unwrap_or_else(|| flag_error(a, "takes a number"));
         } else {
             rest.push(a.clone());
         }
@@ -1117,7 +1141,8 @@ fn init_args<'a>(rest: &[&'a str]) -> Option<(Option<&'a str>, bool)> {
 /// init's last line: which lock screen is in use. With `turn_on`, Omasim's live lock
 /// screen is switched on first (`omasim lock-screen on`), saying how that went;
 /// otherwise, where it isn't on, how to have it.
-fn lock_note(turn_on: bool) -> String {
+/// What init says about the lock screen, and whether it went as asked.
+fn lock_note(turn_on: bool) -> (String, bool) {
     let ours = || {
         std::env::var_os("HOME")
             .map(|h| std::path::PathBuf::from(h).join(".config/omarchy/plugins/omasim.lock/.omasim-lock"))
@@ -1138,16 +1163,27 @@ fn lock_note(turn_on: bool) -> String {
                 .to_string()
         };
         return match out {
-            Ok(o) if o.status.success() => format!("Lock screen: {}", said(&o)),
-            Ok(o) => format!("Lock screen: not turned on: {} (Omarchy's own lock stays)", said(&o)),
-            Err(e) => format!("Lock screen: couldn't run omasim-lock-screen ({}); Omarchy's own lock stays", e),
+            Ok(o) if o.status.success() => (format!("Lock screen: {}", said(&o)), true),
+            Ok(o) => (format!("Lock screen: not turned on: {} (Omarchy's own lock stays)", said(&o)), false),
+            Err(e) => (format!("Lock screen: couldn't run omasim-lock-screen ({}); Omarchy's own lock stays", e), false),
         };
     }
+    // Rebuilt on this Omasim's patch if it's an older one's (a patch from before layer ids
+    // isn't drawn on); nothing happens if it's current.
     if ours() {
-        "Lock screen: Omasim's, the simulation keeps running on it (omasim lock-screen off puts Omarchy's back)".into()
-    } else {
-        "Lock screen: Omarchy's. omasim lock-screen on keeps the simulation running on it, with the password field over it".into()
+        let _ = std::process::Command::new("omasim-lock-screen")
+            .arg("check")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
+    let note = if ours() {
+        "Lock screen: Omasim's, the simulation keeps running on it (omasim lock-screen off puts Omarchy's back)"
+    } else {
+        "Lock screen: Omarchy's. omasim lock-screen on keeps the simulation running on it, with the password field over it"
+    };
+    (note.into(), true)
 }
 
 const MENU_ENTRY: &str = "  // Omasim: its screensaver when the wallpaper is live, Omarchy's otherwise.\n  \"system.screensaver\": {\"icon\":\"\u{f1104}\",\"label\":\"Screensaver\",\"action\":\"omasim-screensaver || omarchy-launch-screensaver force\"},\n";
@@ -1337,10 +1373,20 @@ fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
             "Bar widget: skipped (not an Omarchy desktop, or the widget isn't installed)".into(),
         );
     } else {
-        let linked = std::fs::symlink_metadata(&link).is_ok()
-            || (std::fs::create_dir_all(&plugins).is_ok()
-                && std::os::unix::fs::symlink(widget, &link).is_ok());
-        if !linked {
+        // Something else already at that name isn't Omasim's widget: it's left alone and
+        // not put on the bar.
+        let ours = |l: &std::path::Path| std::fs::read_link(l).is_ok_and(|t| t == std::path::Path::new(widget));
+        let other = std::fs::symlink_metadata(&link).is_ok() && !ours(&link);
+        let linked = !other
+            && (ours(&link)
+                || (std::fs::create_dir_all(&plugins).is_ok()
+                    && std::os::unix::fs::symlink(widget, &link).is_ok()));
+        if other {
+            notes.push(format!(
+                "Bar widget: {} is there and isn't Omasim's, so it's left as it is",
+                link.display()
+            ));
+        } else if !linked {
             notes.push(format!(
                 "Bar widget: couldn't link it into {}",
                 plugins.display()
@@ -1642,10 +1688,15 @@ fn uninstall(purge: bool, keep_package: bool) -> i32 {
     // The live lock screen first, while its script is still there.
     let hooks = ["post-update.d", "post-boot.d"].map(|d| omarchy.join("hooks").join(d).join("omasim-lock"));
     if plugins.join("omasim.lock").exists() || hooks.iter().any(|h| h.exists()) {
-        notes.push(match output("omasim-lock-screen", &["off"]) {
-            Some(o) => format!("Lock screen: {}", o.trim().trim_start_matches("omasim-lock-screen: ")),
-            None => "Lock screen: couldn't turn it off; run omasim lock-screen off".into(),
-        });
+        match output("omasim-lock-screen", &["off"]) {
+            Some(o) => notes.push(format!("Lock screen: {}", o.trim().trim_start_matches("omasim-lock-screen: "))),
+            // Nothing is removed yet: stopping here keeps the package's script for the
+            // patched lock, rather than leave a copy of Omarchy's lock nothing updates.
+            None => {
+                eprintln!("omasim: the live lock screen couldn't be turned off (the session is locked, or the shell can't say), so nothing was undone; run omasim uninstall again once unlocked");
+                return 1;
+            }
+        }
     }
     let _ = std::fs::remove_file(plugins.join(".omasim-lock-screen.lock"));
 
@@ -1758,9 +1809,29 @@ fn uninstall(purge: bool, keep_package: bool) -> i32 {
     // What's the user's own: kept unless asked.
     let themes = omarchy.join("themes");
     let live: Vec<_> = std::fs::read_dir(&themes)
-        .map(|rd| rd.flatten().map(|e| e.path().join("live")).filter(|l| std::fs::symlink_metadata(l).is_ok()).collect())
+        // Not through a theme folder that's a link (a checkout linked in: its live/ may be
+        // the only copy), and only a live/ that's Omasim's (formations or omasim.toml in it).
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path().join("live"))
+                .filter(|l| {
+                    std::fs::read_dir(l).is_ok_and(|mut rd| {
+                        rd.any(|f| f.is_ok_and(|f| {
+                            let n = f.file_name().to_string_lossy().into_owned();
+                            n == "omasim.toml" || n.ends_with(".formation.js")
+                        }))
+                    }) || is_link(l)
+                })
+                .collect()
+        })
         .unwrap_or_default();
-    let settings = home.join(".config/omasim");
+    // Where the daemon keeps them: $XDG_CONFIG_HOME/omasim when that's set.
+    let settings = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".config"))
+        .join("omasim");
     if purge {
         let remove = |p: &std::path::Path| {
             if is_link(p) || p.is_file() {
@@ -1811,7 +1882,7 @@ fn uninstall(purge: bool, keep_package: bool) -> i32 {
         return 0;
     }
     println!("Removing the package: sudo pacman -R omasim");
-    let err = std::os::unix::process::CommandExt::exec(Command::new("sudo").args(["pacman", "-R", "omasim"]));
+    let err = std::os::unix::process::CommandExt::exec(Command::new("/usr/bin/sudo").args(["/usr/bin/pacman", "-R", "omasim"]));
     eprintln!("omasim: sudo: {}; remove it with sudo pacman -R omasim", err);
     1
 }
@@ -1834,28 +1905,28 @@ fn bench(file: &str, args: &[String]) -> Result<(), String> {
     let (mut share, mut scale, mut square, mut density) = (1.0f64, 1.0f64, false, 100.0f64);
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let v = it.next().unwrap_or_else(|| usage());
+        let v = it.next().unwrap_or_else(|| flag_error(a, "needs a value"));
         match a.as_str() {
-            "--frames" => frames = v.parse::<u32>().unwrap_or_else(|_| usage()).clamp(1, 100_000),
-            "--fps" => fps = config::number(v).unwrap_or_else(|| usage()).clamp(1.0, 240.0),
+            "--frames" => frames = v.parse::<u32>().unwrap_or_else(|_| flag_error(a, "takes a number")).clamp(1, 100_000),
+            "--fps" => fps = config::number(v).unwrap_or_else(|| flag_error(a, "takes a number")).clamp(1.0, 240.0),
             // The share of the formation's particles drawn, as `particles` and performance
             // mode set it, and the share of the resolution rendered.
             "--particles" => {
                 share = v
                     .parse::<f64>()
-                    .unwrap_or_else(|_| usage())
+                    .unwrap_or_else(|_| flag_error(a, "takes a number"))
                     .clamp(0.02, 1.0)
             }
-            "--scale" => scale = v.parse::<f64>().unwrap_or_else(|_| usage()).clamp(0.1, 1.0),
-            "--shape" => square = v == "square",
+            "--scale" => scale = v.parse::<f64>().unwrap_or_else(|_| flag_error(a, "takes a number")).clamp(0.1, 1.0),
+            "--shape" => square = shape_flag(a, v),
             // The Density setting, 25 to 200 (percent).
             "--density" => {
                 density = config::number(v)
-                    .unwrap_or_else(|| usage())
+                    .unwrap_or_else(|| flag_error(a, "takes a number"))
                     .clamp(25.0, 200.0)
             }
             "--size" => size = picture_size(v),
-            _ => usage(),
+            _ => flag_error(a, "isn't one of its flags (omasim help lists them)"),
         }
     }
     let mut ex = export::load_file(std::path::Path::new(file), &HashMap::new())
@@ -1864,8 +1935,8 @@ fn bench(file: &str, args: &[String]) -> Result<(), String> {
     ex.count = ex.count_for(density, share);
     let gpu = vk::Gpu::new(None)?;
     let (w, h) = (
-        ((size.0 as f64) * scale) as u32,
-        ((size.1 as f64) * scale) as u32,
+        (((size.0 as f64) * scale) as u32).max(1),
+        (((size.1 as f64) * scale) as u32).max(1),
     );
     let cam = camera::Camera::new(100.0, 0.0, w as f64 / h as f64);
     let grow = gpu::particle_grow_for(&ex, sparse, scale);
@@ -1956,7 +2027,13 @@ fn main() {
                 }
             }
         }
+        // Started by the daemon only (broker.rs); not in the usage.
+        ["broker", sock] => broker::serve(sock),
         ["version" | "--version"] => version(),
+        ["help" | "--help" | "-h"] => {
+            println!("{}", USAGE);
+            0
+        }
         [c @ ("next" | "prev" | "status" | "reload" | "save" | "reset" | "screensaver")] => {
             client(c)
         }
@@ -1995,6 +2072,9 @@ fn main() {
         // One monitor's own setting, while screens are independent.
         ["set", k, v, "--screen", screen] => client(&format!("set-screen {} {} {}", one_word(screen), k, v)),
         ["reset", "--screen", screen] => client(&format!("reset-screen {}", one_word(screen))),
+        // --screen with no monitor after it: not a formation called --screen.
+        ["set", _, _, "--screen"] => usage_of("set"),
+        ["reset", "--screen"] => usage_of("reset"),
         // One formation's setting, by its file name or the name the panel shows.
         ["set", k, v, name @ ..] if !name.join("").trim().is_empty() => {
             client(&format!("set {} {} {}", k, v, one_word(&name.join(" "))))
@@ -2065,8 +2145,18 @@ fn main() {
             match init(theme) {
                 Ok(m) => {
                     println!("{}", m);
-                    println!("{}", lock_note(lock));
-                    0
+                    // The theme is live either way; a lock screen asked for and not turned
+                    // on goes to stderr, and the exit says so.
+                    match lock_note(lock) {
+                        (note, true) => {
+                            println!("{}", note);
+                            0
+                        }
+                        (note, false) => {
+                            eprintln!("{}", note);
+                            1
+                        }
+                    }
                 }
                 Err(e) => {
                     eprintln!("omasim: {}", e);
@@ -2114,16 +2204,17 @@ fn main() {
             // The lock's own picture, whatever the theme.
             colors::shell_call(&["lock", "omasimDrawing", "0"]);
             let home = std::env::var("HOME").unwrap_or_default();
+            // Whatever the theme: the wallpaper no longer drawn over the lock screen, and
+            // each window's own border colours back to Hyprland's (a theme Omasim can't
+            // read mustn't leave the lock rule on after a crash).
+            colors::hypr(&colors::HyprOp::LockRule { on: false, id: None });
+            behind::restore_all();
+            behind::clear_lock_border();
             match colors::Theme::load(
                 &std::path::PathBuf::from(home).join(".local/state/omarchy/current/theme"),
             ) {
                 Some(t) => {
                     t.apply_now(None);
-                    // Each window's own border colours, back to the theme's, and the
-                    // wallpaper no longer drawn over the lock screen.
-                    behind::restore_all();
-                    behind::clear_lock_border();
-                    colors::hyprland_eval(&daemon::lock_rule(false));
                     if unsafe { isatty(1) } == 1 {
                         println!("put the theme's own colours back");
                     }

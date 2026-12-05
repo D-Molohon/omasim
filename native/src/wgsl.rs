@@ -132,6 +132,14 @@ fn js_pow(b: f32, e: f32) -> f32 {
     return select(r, -r, abs(e) % 2.0 == 1.0);
 }
 
+// Each operand once (a formation's && chains, x ** 4 and hypot would otherwise repeat
+// their operands' text, doubling the shader at every level of nesting).
+fn js_and(a: f32, b: f32) -> f32 { return select(a, b, a != 0.0); }
+fn js_or(a: f32, b: f32) -> f32 { return select(b, a, a != 0.0); }
+fn js_pow2(x: f32) -> f32 { return x * x; }
+fn js_pow3(x: f32) -> f32 { return x * x * x; }
+fn js_pow4(x: f32) -> f32 { let y = x * x; return y * y; }
+
 fn js_cbrt(x: f32) -> f32 { return sign(x) * pow(abs(x), 1.0 / 3.0); }
 fn js_round(x: f32) -> f32 { return floor(x + 0.5); }
 
@@ -436,8 +444,21 @@ pub mod work {
         }
     }
 
+    /// Every function a name may stand for: each declared under it (a name declared in
+    /// two scopes counts as the costlier), and each name aliased to it (`const g = f;`),
+    /// so neither shadowing nor an alias makes a call look cheaper than it is.
+    type Funcs<'a> = HashMap<&'a str, Vec<Callee<'a>>>;
+    #[derive(Clone, Copy)]
+    enum Callee<'a> {
+        Body(&'a Stmt),
+        Alias(&'a str),
+    }
+    /// Calls nested deeper than this (a long chain of functions each calling the next)
+    /// count as too much, rather than walk on and run out of stack.
+    const MAX_CALL_DEPTH: usize = 64;
+
     struct Walk<'a> {
-        funcs: HashMap<&'a str, (&'a [String], &'a Stmt)>,
+        funcs: Funcs<'a>,
         done: HashMap<&'a str, Cost>,
         busy: Vec<&'a str>,
     }
@@ -458,6 +479,9 @@ pub mod work {
     /// The loop budget for code costing `c`, or an error if even its straight code is too
     /// much.
     pub fn budget_for(c: Cost) -> Result<u32> {
+        if c.once >= u64::MAX / 8 {
+            return e(format!("this formation's functions call each other more than {} deep", MAX_CALL_DEPTH));
+        }
         if c.once > MAX_WORK {
             return e(format!(
                 "this formation's code is too much work for the GPU ({} million operations a particle, at most {})",
@@ -497,6 +521,7 @@ pub mod work {
             w.find_funcs(s);
         }
         let mut z = Sizer { funcs: &w.funcs, done: HashMap::new(), busy: vec![], arrays: HashMap::new(), frames: vec![] };
+        let names: Vec<&str> = w.funcs.keys().copied().collect();
         // Arrays a function captures are passed to it by value: every inlined call copies them.
         for s in code {
             if let Stmt::Decl(_, decls) = s {
@@ -507,11 +532,14 @@ pub mod work {
                 }
             }
         }
-        code.iter().fold(0, |n: u64, s| n.saturating_add(z.stmt(s)))
+        let n = code.iter().fold(0, |n: u64, s| n.saturating_add(z.stmt(s)));
+        // Functions never called are still translated and compiled: their size counts once.
+        let uncalled: Vec<&str> = names.into_iter().filter(|f| !z.done.contains_key(f)).collect();
+        uncalled.into_iter().fold(n, |n, f| n.saturating_add(z.func(f)))
     }
 
     struct Sizer<'a, 'b> {
-        funcs: &'b HashMap<&'a str, (&'a [String], &'a Stmt)>,
+        funcs: &'b Funcs<'a>,
         done: HashMap<&'a str, u64>,
         busy: Vec<&'a str>,
         arrays: HashMap<&'a str, u64>,
@@ -524,14 +552,26 @@ pub mod work {
             if let Some(n) = self.done.get(name) {
                 return *n;
             }
-            let Some(&(_, body)) = self.funcs.get(name) else { return 0 };
+            let Some(callees) = self.funcs.get(name).cloned() else { return 0 };
             if self.busy.contains(&name) {
                 return 0;
             }
+            if self.busy.len() >= MAX_CALL_DEPTH {
+                return u64::MAX / 4;
+            }
             self.busy.push(name);
-            self.frames.push(Default::default());
-            let n = self.stmt(body);
-            self.frames.pop();
+            let mut n = 0;
+            for c in callees {
+                n = n.max(match c {
+                    Callee::Body(body) => {
+                        self.frames.push(Default::default());
+                        let n = self.stmt(body);
+                        self.frames.pop();
+                        n
+                    }
+                    Callee::Alias(to) => self.func(to),
+                });
+            }
             self.busy.pop();
             self.done.insert(name, n);
             n
@@ -613,8 +653,14 @@ pub mod work {
                 Stmt::Decl(_, decls) => {
                     for (name, init) in decls {
                         if let Some(x) = init {
-                            if let Expr::Arrow(params, body) = x {
-                                self.funcs.insert(name.as_str(), (params.as_slice(), &**body));
+                            match x {
+                                Expr::Arrow(_, body) => {
+                                    self.funcs.entry(name.as_str()).or_default().push(Callee::Body(body))
+                                }
+                                Expr::Ident(to) => {
+                                    self.funcs.entry(name.as_str()).or_default().push(Callee::Alias(to.as_str()))
+                                }
+                                _ => {}
                             }
                             self.find_funcs_expr(x);
                         }
@@ -651,12 +697,23 @@ pub mod work {
             if let Some(c) = self.done.get(name) {
                 return *c;
             }
-            let Some(&(_, body)) = self.funcs.get(name) else { return Cost::default() };
+            let Some(callees) = self.funcs.get(name).cloned() else { return Cost::default() };
             if self.busy.contains(&name) {
                 return Cost::default();
             }
+            if self.busy.len() >= MAX_CALL_DEPTH {
+                return Cost { once: u64::MAX / 4, per_iteration: 0 };
+            }
             self.busy.push(name);
-            let c = self.stmt(body);
+            let mut c = Cost::default();
+            for callee in callees {
+                let k = match callee {
+                    Callee::Body(body) => self.stmt(body),
+                    Callee::Alias(to) => self.func(to),
+                };
+                c.once = c.once.max(k.once);
+                c.per_iteration = c.per_iteration.max(k.per_iteration);
+            }
             self.busy.pop();
             self.done.insert(name, c);
             c
@@ -797,7 +854,13 @@ impl<'a> Gen<'a> {
     }
 
     fn num(&mut self, x: &Expr) -> Result<String> {
-        let (s, t) = self.expr(x)?;
+        let r = self.expr(x)?;
+        Self::num_of(r)
+    }
+
+    /// A translated expression as a number, without translating it again (each operand
+    /// translated once: twice at every level would take exponential time).
+    fn num_of((s, t): (String, Ty)) -> Result<String> {
         Ok(match t {
             Ty::Num => s,
             Ty::Bool => format!("select(0.0, 1.0, {})", s),
@@ -858,7 +921,19 @@ impl<'a> Gen<'a> {
         Ok(format!("js_u32({})", self.num(x)?))
     }
 
+    /// The most text one expression may become: far past any real formation, and a
+    /// backstop against code that grows as it's translated.
+    const MAX_EXPR: usize = 256 * 1024;
+
     fn expr(&mut self, x: &Expr) -> Result<(String, Ty)> {
+        let r = self.expr_inner(x)?;
+        if r.0.len() > Self::MAX_EXPR {
+            return e("this code grows too large when translated for the GPU");
+        }
+        Ok(r)
+    }
+
+    fn expr_inner(&mut self, x: &Expr) -> Result<(String, Ty)> {
         if let Some(v) = const_eval(x) {
             return Ok((lit(v), Ty::Num));
         }
@@ -884,12 +959,12 @@ impl<'a> Gen<'a> {
                     ("??", _, _) => (sa, ta),
                     (_, Ty::Bool, Ty::Bool) => (format!("({} {} {})", sa, op, sb), Ty::Bool),
                     ("&&", _, _) => {
-                        let (na, nb) = (self.num(a)?, self.num(b)?);
-                        (format!("select({}, {}, {} != 0.0)", na, nb, na), Ty::Num)
+                        let (na, nb) = (Self::num_of((sa, ta))?, Self::num_of((sb, tb))?);
+                        (format!("js_and({}, {})", na, nb), Ty::Num)
                     }
                     _ => {
-                        let (na, nb) = (self.num(a)?, self.num(b)?);
-                        (format!("select({}, {}, {} != 0.0)", nb, na, na), Ty::Num)
+                        let (na, nb) = (Self::num_of((sa, ta))?, Self::num_of((sb, tb))?);
+                        (format!("js_or({}, {})", na, nb), Ty::Num)
                     }
                 }
             }
@@ -900,7 +975,7 @@ impl<'a> Gen<'a> {
                 if ta == Ty::Bool && tb == Ty::Bool {
                     (format!("select({}, {}, {})", sb, sa, c), Ty::Bool)
                 } else {
-                    let (na, nb) = (self.num(a)?, self.num(b)?);
+                    let (na, nb) = (Self::num_of((sa, ta))?, Self::num_of((sb, tb))?);
                     (format!("select({}, {}, {})", nb, na, c), Ty::Num)
                 }
             }
@@ -978,7 +1053,7 @@ impl<'a> Gen<'a> {
                     (format!("({} {} {})", sa, wop, sb), Ty::Bool)
                 } else {
                     (
-                        format!("({} {} {})", self.num(a)?, wop, self.num(b)?),
+                        format!("({} {} {})", Self::num_of((sa, ta))?, wop, Self::num_of((sb, tb))?),
                         Ty::Bool,
                     )
                 }
@@ -1080,8 +1155,10 @@ impl<'a> Gen<'a> {
                         const_eval(&args[1]).filter(|k| k.fract() == 0.0 && (1.0..=4.0).contains(k))
                     {
                         let b = &a[0];
-                        let tmp = format!("({})", b);
-                        return Ok((format!("({})", vec![tmp; k as usize].join(" * ")), Ty::Num));
+                        return Ok((
+                            if k == 1.0 { format!("({})", b) } else { format!("js_pow{}({})", k as u32, b) },
+                            Ty::Num,
+                        ));
                     }
                     format!("js_pow({}, {})", a[0], a[1])
                 } else {
@@ -1098,7 +1175,7 @@ impl<'a> Gen<'a> {
             "hypot" if !a.is_empty() => format!(
                 "sqrt({})",
                 a.iter()
-                    .map(|x| format!("({0}) * ({0})", x))
+                    .map(|x| format!("js_pow2({})", x))
                     .collect::<Vec<_>>()
                     .join(" + ")
             ),

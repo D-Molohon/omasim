@@ -113,6 +113,21 @@ unsafe extern "C" {
     fn _exit(code: i32) -> !;
 }
 
+/// Whether the panel may run `path` as this user: an absolute path whose file and every
+/// folder above it belong to root or to us and can't be written by anyone else. A daemon
+/// run from a build in a shared folder (/tmp) is then never named for the panel to run,
+/// where another user could have put a program in its place.
+fn trusted_program(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(me) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
+        return false;
+    };
+    path.is_absolute()
+        && path.ancestors().all(|p| {
+            std::fs::metadata(p).is_ok_and(|m| (m.uid() == 0 || m.uid() == me) && m.mode() & 0o022 == 0)
+        })
+}
+
 /// What the daemon does when the GPU has been stuck for `vk::STUCK_WAIT`: it records the
 /// formation it was drawing, so the service's restart leaves it out, and ends at once
 /// (`_exit`: nothing that could wait on the GPU again runs on the way out).
@@ -485,6 +500,11 @@ pub fn configured_gpu() -> String {
     Config::default().with_global(&text, &mut vec![]).gpu
 }
 
+/// ~/.config/omasim, or under $XDG_CONFIG_HOME.
+pub fn config_dir() -> PathBuf {
+    global_config_path().parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
 /// ~/.config/omasim/config.toml, or under $XDG_CONFIG_HOME.
 fn global_config_path() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -617,7 +637,7 @@ impl State {
     fn read_config(&mut self) {
         let mut warnings = vec![];
         let theme = export::read_theme_code(&self.live_dir().join("omasim.toml"))
-            .map(|t| Config::parse(&t, &mut warnings))
+            .map(|t| Config::parse_theme(&t, &mut warnings))
             .unwrap_or_default();
         let global = export::read_code(&self.config_path).unwrap_or_default();
         self.file_config = theme.with_global(&global, &mut warnings);
@@ -1038,6 +1058,14 @@ impl State {
     fn set_screen(&mut self, screen: &str, formation: Option<&str>) -> Result<(), String> {
         // A monitor that's plugged in, or (to put it back) one given a formation before.
         let pinned = self.config.screen_formations.iter().any(|(s, _)| s == screen);
+        // A monitor's name as Wayland gives them (eDP-1, HDMI-A-1): it goes into a quoted
+        // config.toml line, so nothing that could end or split it.
+        if screen.is_empty()
+            || screen.len() > 64
+            || !screen.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+        {
+            return Err(format!("no monitor called {}", shown_name(screen)));
+        }
         if !self.outputs.is_empty()
             && !self.outputs.iter().any(|o| o == screen)
             && !(formation.is_none() && pinned)
@@ -1672,6 +1700,8 @@ impl State {
                 ("--camera-x", o.eye[0]),
                 ("--camera-y", o.eye[1]),
                 ("--camera-z", o.eye[2]),
+                // No tilt of its own: left out, and the still takes the tilt its distance
+                // and height make (as `omasim still` does without --tilt).
                 ("--tilt", o.tilt.unwrap_or(f64::NAN)),
                 ("--roll", o.roll),
                 ("--zoom", o.zoom),
@@ -1683,7 +1713,9 @@ impl State {
                 ("--green", o.rgb[1]),
                 ("--blue", o.rgb[2]),
             ] {
-                args.extend([k.to_string(), v.to_string()]);
+                if v.is_finite() {
+                    args.extend([k.to_string(), v.to_string()]);
+                }
             }
             for (k, v) in &o.consts {
                 args.extend(["--const".to_string(), format!("{}={}", k, v)]);
@@ -1854,8 +1886,12 @@ impl State {
         }
         // owe moves the background link; the shell, which draws stills, is told directly
         // (nothing watches the link: this is what `omarchy theme bg set` does too).
+        if crate::broker::active() {
+            crate::broker::set_background(Path::new(&path));
+            return;
+        }
         for args in [
-            vec!["owe", "set", &path],
+            vec!["/usr/bin/owe", "set", &path],
             vec!["omarchy-shell", "-q", "background", "set", &path],
         ] {
             if let Ok(c) = std::process::Command::new(args[0])
@@ -2156,7 +2192,7 @@ impl State {
         };
         let text = edit(text);
         for path in [source, self.live_dir().join("omasim.toml")] {
-            crate::paths::replace(&path, text.as_bytes())
+            crate::broker::write(&path, text.as_bytes())
                 .map_err(|e| format!("couldn't write {}: {}", path.display(), e))?;
         }
         self.read_config();
@@ -2377,7 +2413,7 @@ impl State {
             files.push((&file, body.as_bytes()));
             for (f, data) in files {
                 let dest = dir.join(f);
-                crate::paths::replace(&dest, data)
+                crate::broker::write(&dest, data)
                     .map_err(|e| format!("couldn't write {}: {}", dest.display(), e))?;
             }
         }
@@ -2511,6 +2547,8 @@ impl State {
                 ("--camera-x", o.eye[0]),
                 ("--camera-y", o.eye[1]),
                 ("--camera-z", o.eye[2]),
+                // No tilt of its own: left out, and the still takes the tilt its distance
+                // and height make (as `omasim still` does without --tilt).
                 ("--tilt", o.tilt.unwrap_or(f64::NAN)),
                 ("--roll", o.roll),
                 ("--zoom", o.zoom),
@@ -2522,7 +2560,9 @@ impl State {
                 ("--green", o.rgb[1]),
                 ("--blue", o.rgb[2]),
             ] {
-                args.extend([k.to_string(), v.to_string()]);
+                if v.is_finite() {
+                    args.extend([k.to_string(), v.to_string()]);
+                }
             }
             for (k, v) in &o.consts {
                 args.extend(["--const".to_string(), format!("{}={}", k, v)]);
@@ -2556,10 +2596,14 @@ impl State {
             source.join("backgrounds"),
             self.theme_dir.join("backgrounds"),
         ] {
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            crate::broker::mkdir(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+            // Never through a linked backgrounds/ (see `stills`).
+            if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                return Err(format!("{} is a link, not the theme's own folder", dir.display()));
+            }
             let dest = dir.join(format!("{}.png", name));
             std::fs::read(png)
-                .and_then(|data| crate::paths::replace(&dest, &data))
+                .and_then(|data| crate::broker::write(&dest, &data))
                 .map_err(|e| format!("{}: {}", dest.display(), e))?;
         }
         Ok(())
@@ -2598,13 +2642,13 @@ impl State {
                 trash.push(f);
             }
         }
-        crate::paths::trash(&trash).map_err(|e| format!("couldn't move the formation to the trash: {}", e))?;
-        let _ = std::fs::remove_file(self.live_dir().join(&file));
+        crate::broker::trash(&trash).map_err(|e| format!("couldn't move the formation to the trash: {}", e))?;
+        let _ = crate::broker::remove(self.live_dir().join(&file));
         if let Some(n) = &frames {
-            let _ = std::fs::remove_file(self.live_dir().join(n));
+            let _ = crate::broker::remove(self.live_dir().join(n));
         }
         if let Some(p) = still_in(&self.theme_dir.join("backgrounds"), &stem) {
-            let _ = std::fs::remove_file(p);
+            let _ = crate::broker::remove(p);
         }
         self.write_toml(|t| Config::remove_section(&t, &stem))?;
         self.sampled.remove(&stem);
@@ -2705,10 +2749,10 @@ impl State {
                 && dir.join(old).exists()
             {
                 read_plain(&dir.join(old))
-                    .and_then(|data| crate::paths::replace(&dir.join(new), &data))
+                    .and_then(|data| crate::broker::write(&dir.join(new), &data))
                     .map_err(|e| format!("{}: {}", new, e))?;
             }
-            crate::paths::replace(&dir.join(&new_file), body.as_bytes())
+            crate::broker::write(&dir.join(&new_file), body.as_bytes())
                 .map_err(|e| format!("{}: {}", new_file, e))?;
         }
         for bg in [
@@ -2720,8 +2764,9 @@ impl State {
                     .extension()
                     .map(|e| e.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                if let Ok(data) = read_plain(&p) {
-                    let _ = crate::paths::replace(&bg.join(format!("{}.{}", new_stem, e)), &data);
+                let to = bg.join(format!("{}.{}", new_stem, e));
+                if let (Ok(data), Err(_)) = (read_plain(&p), std::fs::symlink_metadata(&to)) {
+                    let _ = crate::broker::write(&to, &data);
                 }
             }
         }
@@ -2882,16 +2927,16 @@ impl State {
                 && old != new
                 && dir.join(old).exists()
             {
-                std::fs::rename(dir.join(old), dir.join(new))
+                crate::broker::rename(dir.join(old), dir.join(new))
                     .map_err(|e| format!("{}: {}", old, e))?;
             }
             if !dir.join(&file).exists() {
                 continue;
             }
-            crate::paths::replace(&dir.join(&new_file), body.as_bytes())
+            crate::broker::write(&dir.join(&new_file), body.as_bytes())
                 .map_err(|e| format!("{}: {}", new_file, e))?;
             if new_file != file {
-                let _ = std::fs::remove_file(dir.join(&file));
+                let _ = crate::broker::remove(dir.join(&file));
             }
         }
         if new_stem != stem {
@@ -2904,7 +2949,11 @@ impl State {
                         .extension()
                         .map(|e| e.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let _ = std::fs::rename(&p, bg.join(format!("{}.{}", new_stem, e)));
+                    // Not over a picture already there (a theme's own wallpaper of that name).
+                    let to = bg.join(format!("{}.{}", new_stem, e));
+                    if std::fs::symlink_metadata(&to).is_err() {
+                        let _ = crate::broker::rename(&p, to);
+                    }
                 }
             }
             self.write_toml(|t| Config::rename_section(&t, &stem, &new_stem))?;
@@ -3144,8 +3193,9 @@ impl State {
             "fps" | "performance_fps" if !(1.0..=240.0).contains(&v) => {
                 return Err(fps_range_error(key));
             }
+            // Whole frames a second, as Save and the per-screen tables keep it.
             "fps" => {
-                self.live_global.insert(key.into(), v);
+                self.live_global.insert(key.into(), v.trunc());
             }
             "interval" => {
                 self.live_global.insert(key.into(), v.max(0.0));
@@ -3395,14 +3445,14 @@ impl State {
             if export::read_theme_capped(&to, export::MAX_FRAMES.max(export::MAX_CODE)).is_ok_and(|d| d == data) {
                 continue;
             }
-            match crate::paths::replace(&to, &data) {
+            match crate::broker::write(&to, &data) {
                 Ok(()) => eprintln!("omasim: {} changed in the installed theme; copied to the active one", name),
                 Err(e) => eprintln!("omasim: {}: {}", to.display(), e),
             }
         }
         for name in before.keys().filter(|n| !now.contains_key(*n)) {
             let to = dst.join(name);
-            if std::fs::symlink_metadata(&to).is_ok_and(|m| !m.is_dir()) && std::fs::remove_file(&to).is_ok() {
+            if std::fs::symlink_metadata(&to).is_ok_and(|m| !m.is_dir()) && crate::broker::remove(&to).is_ok() {
                 eprintln!("omasim: {} is gone from the installed theme (or is no longer a plain file there); removed from the active one", name);
             }
         }
@@ -3561,7 +3611,7 @@ impl State {
                 let s = p.to_string_lossy();
                 std::path::PathBuf::from(s.strip_suffix(" (deleted)").unwrap_or(&s))
             })
-            .filter(|p| p.is_file())
+            .filter(|p| p.is_file() && trusted_program(p))
             .map(|p| p.to_string_lossy().into_owned());
         json!({
             "theme": self.theme,
@@ -3602,6 +3652,13 @@ impl State {
             "lock_screen": self.config.lock_screen,
             // The shell's lock is Omasim's patched one (omasim lock-screen on).
             "lock_plugin": self.lock_plugin_ok,
+            // The daemon's own sandbox (wl.rs `confine`): "sockets and files" with a kernel
+            // whose Landlock covers sockets, "files" with an older one, "no" without.
+            "confined": match crate::paths::CONFINED.load(std::sync::atomic::Ordering::Relaxed) {
+                n if n >= 9 => "sockets and files",
+                n if n >= 1 => "files",
+                _ => "no",
+            },
             "experimental": self.config.experimental,
             "locked": self.locked,
             "window_opacity": self.config.window_shade,
@@ -3780,6 +3837,16 @@ impl State {
                     self.scan_apps();
                 }
                 result(r, self)
+            }
+            // The switches above take only true or false: anything else says so, rather
+            // than "unknown setting" or "not a number" from the formation settings below.
+            ["set", k @ ("experimental" | "uncapped" | "lock_screen" | "low_battery" | "auto_performance"), _] => {
+                json!({ "error": format!("{} is true or false", k) }).to_string()
+            }
+            // Machine-wide: no formation's or screen's own.
+            ["set", k @ ("experimental" | "uncapped" | "lock_screen" | "low_battery" | "low_battery_level" | "auto_performance"), _, _]
+            | ["set-screen", _, k @ ("experimental" | "uncapped" | "lock_screen" | "low_battery" | "low_battery_level" | "auto_performance"), _] => {
+                json!({ "error": format!("{} is machine-wide: omasim set {} VALUE", k, k) }).to_string()
             }
             ["set", k, v] => {
                 let r = self.set_option(k, v);
@@ -4054,10 +4121,17 @@ impl State {
         if QUIET_UNTIL.lock().is_ok_and(|q| q.is_some_and(|t| Instant::now() < t)) {
             return;
         }
-        let Ok((stdout, _, finished)) = crate::picture::run_tool(
-            std::process::Command::new("/usr/bin/owe").arg("status").stdin(std::process::Stdio::null()),
-            Duration::from_secs(1),
-        ) else {
+        let status = if crate::broker::active() {
+            crate::broker::owe_status().ok_or(())
+        } else {
+            crate::picture::run_tool(
+                std::process::Command::new("/usr/bin/owe").arg("status").stdin(std::process::Stdio::null()),
+                Duration::from_secs(1),
+            )
+            .map(|(out, _, finished)| (out, finished))
+            .map_err(|_| ())
+        };
+        let Ok((stdout, finished)) = status else {
             return;
         };
         if !finished {
@@ -4182,12 +4256,18 @@ fn still_in(dir: &Path, base: &str) -> Option<PathBuf> {
     found.into_iter().next()
 }
 
-/// The pictures in a backgrounds/ folder that can be a formation's still.
+/// The pictures in a backgrounds/ folder that can be a formation's still: plain files in
+/// a real folder. A theme's backgrounds/ that's a link (a theme can ship one) is no
+/// folder of the theme's, so nothing in it is a still: delete, rename and duplicate then
+/// never reach files outside the theme through it.
 fn stills(dir: &Path) -> impl Iterator<Item = PathBuf> {
-    std::fs::read_dir(dir)
+    let real = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+    real.then(|| std::fs::read_dir(dir))
+        .and_then(Result::ok)
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .map(|e| e.path())
         .filter(|p| {
             p.extension().is_some_and(|e| {
@@ -4219,7 +4299,7 @@ const LOCK_STILL_EVERY: Duration = Duration::from_millis(100);
 
 /// The lock screen's socket calls, made off the frame loop (see `State::sync_lock_screen`),
 /// each kind on its own thread so a slow shell never holds up the rule: Hyprland's
-/// above-lock rule, in the order asked; and the patched lock's `omasimDrawing`, whose
+/// above-lock rule, in the order asked; and the patched lock's `omasimDrawingAs`, whose
 /// answer says the lock is Omasim's.
 struct LockCalls {
     drawing: std::sync::mpsc::Sender<&'static str>,
@@ -4240,7 +4320,10 @@ impl LockCalls {
             std::thread::spawn(move || {
                 let mut known = PluginOk::default();
                 for on in rx {
-                    let answer = crate::colors::shell_answer(&["lock", "omasimDrawing", on]);
+                    // With the layer id: the lock names its layers with it. A lock patched
+                    // before ids doesn't know the call, and so isn't drawn on (its fixed
+                    // layer names aren't lifted any more).
+                    let answer = crate::colors::shell_answer(&["lock", "omasimDrawingAs", on, layer_id()]);
                     ok.store(known.answer(answer), Ordering::Relaxed);
                 }
             });
@@ -4248,7 +4331,8 @@ impl LockCalls {
             let failed = rule_failed.clone();
             std::thread::spawn(move || {
                 for want in rx {
-                    if !crate::colors::hyprland_eval(&lock_rule(want)) {
+                    let op = crate::colors::HyprOp::LockRule { on: want, id: Some(layer_id().to_string()) };
+                    if !crate::colors::hypr(&op) {
                         failed.store(true, Ordering::Relaxed);
                     }
                 }
@@ -4331,8 +4415,15 @@ impl MediaWatch {
                 std::thread::spawn(move || {
                     // One connection kept between looks; none held while it isn't wanted.
                     let mut bus = None;
+                    let mut asked = false;
                     loop {
-                        let now = if w.load(Ordering::Relaxed) {
+                        let now = if crate::broker::active() {
+                            // The broker holds the bus (the daemon can't reach it).
+                            let want = w.load(Ordering::Relaxed);
+                            let r = if want || asked { crate::broker::media(want) } else { false };
+                            asked = want;
+                            r
+                        } else if w.load(Ordering::Relaxed) {
                             // Answers come from any program on the bus: should reading one
                             // ever panic, it counts as not playing, on a new connection,
                             // rather than leaving the last answer (perhaps playing) stuck.
@@ -4367,10 +4458,36 @@ impl MediaWatch {
     }
 }
 
-pub fn lock_rule(on: bool) -> String {
-    format!(
-        "hl.layer_rule({{ name = 'omasim-above-lock', enabled = {on}, match = {{ namespace = '^(omasim|omasim-lock-field|omasim-lock-focus)$' }}, above_lock = 1 }})"
-    )
+/// The rule that lifts the wallpaper, and the patched lock's field and its backdrop, over
+/// the lock: by their names with this daemon's layer id (`layer_id`) in them, so a program
+/// that doesn't know the id can't open a layer the rule lifts over the lock (to draw a
+/// lock screen of its own there). Off with no id: a namespace nothing has.
+pub fn lock_rule(on: bool, id: Option<&str>) -> String {
+    let ns = match id {
+        Some(id) => format!("^omasim-(lock-field-|lock-focus-)?{id}$"),
+        None => "^omasim-none$".into(),
+    };
+    format!("hl.layer_rule({{ name = 'omasim-above-lock', enabled = {on}, match = {{ namespace = '{ns}' }}, above_lock = 1 }})")
+}
+
+/// This daemon's layer id: a random UUID, new at each start, in the names of its layers
+/// (`omasim-ID`) and of the patched lock's (told it with `omasimDrawingAs`), and nowhere
+/// else but the lock rule. A sandboxed app with a Wayland connection can't learn it.
+pub fn layer_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        use std::io::Read;
+        let mut b = [0u8; 16];
+        if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_err() {
+            // No /dev/urandom: the clock and the process, never all zeros.
+            let t = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            b = (t ^ ((std::process::id() as u128) << 64)).to_le_bytes();
+        }
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        let h: String = b.iter().map(|x| format!("{:02x}", x)).collect();
+        format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+    })
 }
 
 /// How often each screen is read for the border colours: the read rides on a frame and

@@ -94,7 +94,8 @@ Any picture can be a formation: a photo, a drawing, a logo, or an animated GIF, 
 playing. Omasim lays out one dot per pixel of a shrunken copy (20,000 dots by default),
 coloured like the picture, four layers deep so it has a solid edge, and turns it round once
 every 24 seconds, resting face-on in between. See-through parts stay see-through, so a
-cut-out keeps its shape.
+cut-out keeps its shape. The **Turn** switch under **Simulation** holds it where it is
+instead (`const.turning = 0`).
 
 - Copy a picture (from a browser, a screenshot, or the file in your file manager) and click
   **Import from clipboard** in the bar widget's formations view, or click **Open image…**
@@ -108,7 +109,7 @@ cut-out keeps its shape.
   but about three times the GPU time) and **Jitter** (0, still, to 1: the particles
   shake, equally hard on screen whatever the formation, resolution or zoom). They change the
   formation showing as you move them (particles join or leave as resolution moves, each
-  keeping its pace), and **Save** keeps them for it. A formation keeps GPU memory for its
+  keeping its pace), and **Save to theme** keeps them for it. A formation keeps GPU memory for its
   own resolution, growing it only when drawn higher. From a terminal: `omasim set
   density N` and `omasim set jitter N` (then `omasim save`), or `--density` and
   `--jitter` to start a new picture at them. A picture keeps its dots at up to 200%, so
@@ -153,7 +154,7 @@ borders change within about 10 ms of a switch, and the shell starts its own colo
 from its table in omasim.toml:
 
 ```toml
-[2-breathing-lattice]
+[3-breathing-lattice]
 border = "#3ee8b0 #2fb4f5"   # active-border gradient stops
 accent = "#2fb4f5"           # the bar's accent (defaults to the first border colour)
 ```
@@ -187,7 +188,7 @@ so it shows even over black (as in the Omarchy formation), while every other win
 border keeps the live colours at 75% of their brightness (same hue and saturation), a
 step behind the focused one where a busy formation such as Star Tunnel lights both. The
 panel's **Unfocused borders** slider (in **System**) sets that share from 0 to 75%, or
-0 to 100% in experimental mode (`unfocused_brightness`). With `focus_borders = false` (the **Focus borders** switch beside it), every border follows
+0 to 100% in experimental mode (`unfocused_brightness`). With `focus_borders = false` (the **Focus borders** switch above it; the slider shows only while it's on), every border follows
 what's behind it alike, the unfocused ones a little quieter. In a sparse
 field of dots (rain, stars), the border takes a soft glow along the whole stretch inside
 the field, so it doesn't flicker on and off between dots. Changes go to Hyprland as
@@ -219,7 +220,7 @@ Independent monitors also keep settings of their own. The widget opens on the mo
 was clicked on, and its sliders change that monitor only: the formation's view (density,
 jitter, trails, speed, orbit, zoom, tilt, roll, move, camera, brightness, soften highlights,
 colour, a picture's Turn), the particle shape, window opacity and frame rate. The same formation on
-two monitors can look different on each. **Save** keeps them in `config.toml`, in a table
+two monitors can look different on each. **Save to theme** keeps them in `config.toml`, in a table
 per monitor and per formation on it:
 
 ```toml
@@ -233,7 +234,7 @@ zoom = 40
 
 `omasim set KEY VALUE --screen DP-3` and `omasim reset --screen DP-3` do the same from a
 script. Mirrored (one shared simulation), every monitor uses the shared settings and
-these tables wait unused; **Defaults**, saved, clears them. Settings about the machine
+these tables wait unused; **Default**, saved, clears them. Settings about the machine
 rather than a monitor (performance mode and its sliders, low battery, dimming with the
 backlight, window colours, the GPU) are shared either way.
 
@@ -309,8 +310,9 @@ If it happens anyway:
    from a console you logged in to.
 3. Log out of the console (Ctrl+D) and go back to your session with Ctrl+Alt+F1 (or the
    number in the failsafe screen's top-left corner).
-4. Run `omarchy restart shell` in a terminal to bring the bar and the lock screen back. A lasting fix on the monitor side is to turn off
-DisplayPort deep sleep in its on-screen menu. The monitor then stays connected while its
+4. Run `omarchy restart shell` in a terminal to bring the bar and the lock screen back.
+
+A lasting fix on the monitor side is to turn off DisplayPort deep sleep in its on-screen menu. The monitor then stays connected while its
 screen is off.
 
 ## Choosing a GPU
@@ -460,13 +462,22 @@ listed app runs keeps it off until those apps close.
 ## Install
 
 ```sh
-curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.5/omasim-1.2.5-1-x86_64.pkg.tar.zst
-sudo pacman -U omasim-1.2.5-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.6/omasim-1.2.6-1-x86_64.pkg.tar.zst
+sudo pacman -U omasim-1.2.6-1-x86_64.pkg.tar.zst
 omasim init omasim
 ```
 
 The package is downloaded first because pacman only installs unsigned packages from a
 local file, not straight from a URL.
+
+To upgrade, download the new release the same way and `sudo pacman -U` it, then as your
+user:
+
+```bash
+systemctl --user daemon-reload && systemctl --user restart omasim
+omarchy restart shell
+omasim init     # once: renames an older bar widget's link to omasim.panel
+```
 
 `omasim init omasim` installs the [Omasim theme](https://github.com/D-Molohon/omarchy-omasim-theme)
 (a palette made from the formations) if it isn't installed yet, gives it its
@@ -490,7 +501,8 @@ built-in theme, Omarchy lays that folder over it) and they start straight away, 
 a still image rendered for it. Add more with **Import from clipboard** in the formations
 list or `omasim import FILE`.
 
-The package needs only Vulkan, `owe` (part of Omarchy), `jq` and `wl-clipboard`.
+The package needs Vulkan, Wayland, `owe` (part of Omarchy), `jq`, `wl-clipboard`, `patch`
+(for the lock screen) and ffmpeg 9.0 or newer (for videos).
 
 `omasim init` also makes it the screensaver while a live theme is on: it copies Omarchy's
 idle plugin (`omarchy plugin clone omarchy.idle`, Omarchy's way of customising a built-in
@@ -579,7 +591,7 @@ says it's untested.
 
 - **The service runs in a sandbox** (`omasim.service`).
   - It can write only its settings, the themes, their active copy, the trash and the GPU
-    drivers' shader caches (Mesa's and NVIDIA's).
+    drivers' shader caches (Mesa's and NVIDIA's); the daemon itself, less (see below).
   - The rest of your home folder isn't visible to it, not even to read. The system is
     read-only.
   - It has no network at all (Unix sockets only), no privilege gain (`sudo` can't work
@@ -593,10 +605,27 @@ says it's untested.
   system's folders and the one video, write no file, and open no socket of any kind (no
   network), whatever the video holds. A kernel without Landlock runs it as before, still
   limited to plain file input.
-- **Not a full boundary.** Omasim talks to Hyprland, and Hyprland's IPC can start
-  programs. The sandbox stops a fault in Omasim from writing your files or reaching the
-  network directly; it isn't a wall against everything a compromised wallpaper could ask
-  Hyprland to do.
+- **The daemon confines itself, and a broker does the rest.** Hyprland's socket, the
+  Omarchy shell's and the session bus can each start programs, and some of a theme's files
+  (its `hyprland.lua`, `neovim.lua`) are code other programs run. So before the daemon
+  reads any theme, it starts a small broker (a second `omasim` process) and confines
+  itself with Landlock, for good, every thread and every program it starts:
+  - it can't connect to any socket but the broker's (and the Wayland and Hyprland event
+    connections it already has), make socket files, or signal anything outside itself;
+  - it can write only its settings, its private runtime folder, temporary files and the
+    shader caches; not a theme's files, not the trash.
+  The broker answers only the daemon that started it, and does only what Omasim needs,
+  checked: border colours and the blur (it writes the Lua itself), the rule lifting
+  Omasim's layers over the lock, Hyprland's read-only queries, the lock screen's calls,
+  whether media is playing, owe's status and the background, and writing, renaming or
+  trashing files in a theme's `live/` and `backgrounds/` folders only. A fault that took
+  over the daemon could recolour your borders, but not start a program or plant code.
+  The socket rules need a kernel with Landlock 9 (`omasim status` and the daemon's log
+  say when it's older): an older kernel confines file writes only.
+- **Only Omasim's own layers go over the lock.** Hyprland's `above_lock` rule matches
+  layer names carrying a random id the daemon makes at each start and tells only the
+  patched lock, so an app with a Wayland connection (a sandboxed one included) can't open
+  a layer that shows over the lock screen.
 
 ### Supply chain
 
@@ -638,19 +667,28 @@ says it's untested.
     **Roll** (turns the picture about the line of sight), **Move X/Y** (slides the
     formation across the screen) and **Camera X/Y/Z** (moves the camera right, up and back
     while it stays aimed at the formation; below 0, Z flies on forward through it). Each
-    has − and + buttons (hold to repeat), and **Randomize** puts the camera somewhere new.
-  - **System**: brightness, highlight softening, window opacity, square particles,
-    dimming with the screen, matching window colours, and the frame rate.
+    has − and + buttons (hold to repeat), and **Randomise** puts the camera somewhere new
+    (Shift: every slider, kept within the usual reach).
+  - **Colour** (shut at first): saturation, red, green and blue, with **Randomise** and
+    **Reset colours**.
+  - **System**: brightness, soften highlights, window opacity, square particles, dim with
+    screen brightness, Video Force Wake, Live lock screen, Match window colours (with Live
+    window colours, Focus borders and Unfocused borders), the GPU (with more than one),
+    Uncapped (experimental mode only) and the frame rate.
+  - **Performance mode** (while it's on): Keep it moving, and its particles, sharpness and
+    frame rate.
 
   Click a slider's number to type a value instead (Enter sets it, Esc cancels); typed
   values can go past the slider's ends where Omasim allows, such as a speed of 5. Changes
-  stay in memory, marked **unsaved**, until **Save to theme** writes them into
-  `live/omasim.toml` (keeping its comments). **Reset** drops every unsaved change, in
-  every formation; **Default** puts every formation and the panel's settings at Omasim's
-  defaults (and the formation's own suggestions) until you save, or Reset brings the saved ones back.
-  The frame-rate slider only offers rates that divide the screen's refresh rate (15, 20,
-  30 and 60 at 60 Hz), and a typed rate snaps to the nearest of those.
-- **Formations** (click the formation's name or "1 / 7"; the arrow goes back): every
+  stay in memory, marked **unsaved**, until **Save to theme** writes each formation's into
+  `live/omasim.toml` (keeping its comments) and the rest into `~/.config/omasim/config.toml`. **Reset** drops every unsaved change, in
+  every formation; **Default** puts every formation and most settings at Omasim's
+  defaults (and the formation's own suggestions) until you save, or Reset brings the saved ones back
+  (window colours' live and focus borders, Video Force Wake, the lock screen and the GPU stay as
+  they are).
+  The frame-rate slider offers the usual rates up to the screen's refresh rate (15, 30 and
+  60 at 60 Hz; 15 to 165 at 165 Hz), and a typed rate snaps to the nearest of those.
+- **Formations** (click the formation's name or "1 / 8"; the arrow goes back): every
   formation in rotation order. The switch puts one in or out of the rotation, the arrows
   move it earlier or later, and clicking a name shows it now. These save to the theme
   straight away. The pencil renames one (up to 20 characters, so it fits the list; Enter
@@ -663,11 +701,16 @@ says it's untested.
   click. Omasim checks it can draw it, names it from its title, adds it to the theme and
   shows it. **Open image…** beside it chooses a picture or GIF in the file picker instead
   (see [Pictures and GIFs](#pictures-and-gifs)).
-- **Match window colours** turns `match_window_colors` on and off; the **speedometer** button
-  turns performance mode on and off; the previous and next arrows above the auto
-  performance and speedometer buttons switch formations (hidden in performance mode,
-  without the buttons below them moving).
-- Scroll on the icon, or press ←/→ in the panel, to switch formations.
+- The **speedometer** button turns performance mode on and off; the previous and next
+  arrows above the auto performance and speedometer buttons switch formations (hidden while
+  performance mode holds the wallpaper still, without the buttons below them moving).
+- **Experimental mode**: click the bar icon or the panel's background six times quickly
+  (again to leave). Zoom, Move and Camera then reach 255 each way, jitter 10, density and
+  trails 500%, unfocused borders 100%, and the **Uncapped** switch shows. It's kept at once
+  in `config.toml`.
+- Scroll on the icon, or press ←/→ in the panel, to switch formations (the targeted
+  screen's, with independent screens). Scrolling over the panel's sliders scrolls the panel;
+  it doesn't change them.
 - Click **NEXT IN m:ss** under the formation's name to hold the rotation on the current
   formation; it shows **HELD** until clicked again, then the countdown carries on from
   where it stopped.
@@ -688,21 +731,26 @@ The shell keeps the panel files it loaded at startup, so after upgrading Omasim 
 
 ## Settings
 
-Global settings live in `~/.config/omasim/config.toml`; the bar widget's **Save** and the
+Global settings live in `~/.config/omasim/config.toml`; the bar widget's **Save to theme** and the
 app list write there. Top-level settings in a theme's `omasim.toml` still count, but
-config.toml overrides them.
+config.toml overrides them. A theme can't set the machine-wide switches (`experimental`,
+`uncapped`, `lock_screen`, `gpu`, `video_force_wake`, `screens`, `screen_formations`,
+`hold`, the app list, low battery and `pause_on_battery`): themes come from anywhere, so
+those come from `config.toml` only.
 
 ```toml
 interval = 900          # seconds per formation (0 = never rotate)
-fps = 15                # frame-rate cap; snaps to refresh / N (60 Hz: 60, 30, 20, 15)
+fps = 30                # frame-rate cap, 1 to 240 (a rate that doesn't divide the refresh is averaged)
 pause_on_battery = false
 dim_with_brightness = true # dim with the display backlight (the shell's brightness slider)
 match_window_colors = true # window borders and the bar accent follow the formation
 live_colors = true        # ...and keep following it as it changes
 pause_blur = true         # turn Hyprland's blur off while the wallpaper moves
 focus_borders = true      # with live colours, the focused window's border always shows
-uncapped = false          # experimental mode only: Density past 200% isn't held to 2 million particles (unstable)
 unfocused_brightness = 0.75 # ...and the others' at this share of the live colours (0-0.75, 0-1 in experimental mode)
+experimental = false      # experimental mode: six quick clicks on the bar icon or panel background
+uncapped = false          # experimental mode only: Density past 200% isn't held to 2 million particles (unstable)
+lock_screen = false       # set by `omasim lock-screen on|off`, not by hand
 video_force_wake = true    # no screensaver or idle lock while media plays
 particle_shape = "circle" # or "square"
 window_opacity = 0.5      # how much of the wallpaper is hidden behind windows, 0 to 1
@@ -743,7 +791,7 @@ orbit = 0.5             # auto-rotate speed (2 = a turn every 2 min; 0 = still)
 speed = 0.5             # animation speed (0 freezes the formation's motion)
 brightness = 0.9        # gain; < 1 dims for dark themes
 soften_highlights = 0.3 # compresses bright particles (0 = off)
-saturation = 1.2        # colour: 0 grey, 1 as drawn, 2 twice as vivid (the panel's Color)
+saturation = 1.2        # colour: 0 grey, 1 as drawn, 2 twice as vivid (the panel's Colour)
 red = 1                 # how much red, green and blue light shows: 0 to 2, 1 as drawn
 green = 0.9
 blue = 1.1
@@ -760,8 +808,8 @@ step: `out = brightness · x / (1 + highlights · x)` on the brightest channel. 
 dense formations (spheres, planets) can look harsh on a dark desktop; `brightness = 0.3`
 to `0.8` with `soften_highlights` around `0.5` tames them without losing the glow.
 
-`saturation`, `red`, `green` and `blue` (the widget's **Color** group, with its own
-**Randomize** and **Reset**) recolour the simulation's light, the particles and their bloom,
+`saturation`, `red`, `green` and `blue` (the widget's **Colour** group, with its own
+**Randomise** and **Reset colours**) recolour the simulation's light, the particles and their bloom,
 before the theme's background shows through, so the background keeps its colour.
 
 With `dim_with_brightness` on, Omasim reads the backlight that the Omarchy shell's brightness
@@ -788,10 +836,14 @@ and setting.
 | `omasim screen MONITOR FORMATION` / `omasim screen MONITOR follow` | give a monitor its own formation (independent screens), or put it back on the rotation |
 | `omasim gpu` / `omasim gpu ID\|auto` | list the GPUs Omasim can draw with (and the one it does), or choose one; kept at once in `config.toml` |
 | `omasim hold [on\|off\|toggle]` | hold the rotation on the current formation, or resume the countdown where it stopped (also: click NEXT IN in the bar widget). Kept across restarts |
-| `omasim goto NAME` | show a formation now (`4-hydrodynamic` or just `hydrodynamic`) |
+| `omasim goto NAME` | show a formation now (`6-conduits` or just `conduits`) |
 | `omasim enable NAME` / `omasim disable NAME` | put a formation in or out of the rotation (saved to the theme) |
 | `omasim move NAME up\|down\|first\|last` | change the rotation order (saved to the theme) |
-| `omasim init [THEME]` | make a theme live with Omasim's own formations |
+| `omasim init [THEME] [--lock-screen]` | make a theme live with Omasim's own formations (`--lock-screen`: the live lock screen too) |
+| `omasim lock-screen [on\|off\|check\|status]` | the live lock screen (see [The lock screen](#the-lock-screen-opt-in)) |
+| `omasim uninstall [--purge] [--keep-package]` | undo what init set up, then remove the package (see [Uninstall](#uninstall)) |
+| `omasim version` | what it was built and tested with, and the ffmpeg it finds |
+| `omasim help` | the command list |
 | `omasim import FILE` / `omasim import -` | add a formation: a `.formation.js` file, a Casberry export (HTML page or Three.js module), just formation code, or a picture (`-` reads stdin, e.g. `wl-paste \| omasim import -`) |
 | `omasim image FILE` | a picture, GIF or video as a formation (`--name NAME`, `--dots N`, `--layers 1-4`, `--force`); see [Pictures and GIFs](#pictures-and-gifs) |
 | `omasim pick` | choose a picture, GIF or video in the desktop's file picker and add it |
@@ -800,17 +852,18 @@ and setting.
 | `omasim still FILE OUT.png` | renders a formation's still image (`--size WxH`, `--distance`, `--zoom`, `--tilt`, `--roll`, …) |
 | `omasim app add\|remove\|enable\|disable NAME` | the programs that turn performance mode on |
 | `omasim rename FORMATION NEW NAME` | rename a formation (up to 20 characters): its files, frames, still, settings and any screen showing it follow |
-| `omasim delete FORMATION` | moves a formation's page and still to the trash and drops its settings |
+| `omasim delete FORMATION` | moves a formation's page, frames and still to the trash and drops its settings |
 | `omasim duplicate FORMATION` | copies a formation, its frames, still and settings, as `Name_1`, right after it (and its earlier copies) |
 | `omasim restore-colors` | put the theme's own border and accent colours back (the service runs it as it stops) |
 | `omasim status` | JSON: theme, formations, current one, paused and why, next switch |
-| `omasim reload` | re-read `live/` and `omasim.toml` |
-| `omasim set KEY VALUE [--screen MONITOR]` | adjust the running formation now: `density`, `jitter`, `trails`, `brightness`, `soften_highlights`, `saturation`, `red`, `green`, `blue`, `zoom`, `tilt`, `roll`, `move_x`, `move_y`, `camera_x`, `camera_y`, `camera_z`, `distance`, `height`, `orbit`, `speed`, `const.NAME`, and globally `fps`, `interval`, `particle_shape`, `window_opacity`, `dim_with_brightness`, `brightness_floor`, `match_window_colors`, `live_colors`, `focus_borders`, `unfocused_brightness`, `pause_blur`, `video_force_wake`, `lock_screen`, `experimental`, `uncapped`, `performance_keep_moving`, `performance_fps`, `performance_particles`, `performance_sharpness` (`man omasim` lists them all) |
+| `omasim reload` | re-read `live/`, `omasim.toml` and `config.toml` |
+| `omasim set KEY VALUE [FORMATION \| --screen MONITOR]` | adjust the running formation now: `density`, `jitter`, `trails`, `brightness`, `soften_highlights`, `saturation`, `red`, `green`, `blue`, `zoom`, `tilt`, `roll`, `move_x`, `move_y`, `camera_x`, `camera_y`, `camera_z`, `distance`, `height`, `orbit`, `speed`, `const.NAME`, and globally `fps`, `interval`, `particle_shape`, `window_opacity`, `dim_with_brightness`, `brightness_floor`, `match_window_colors`, `live_colors`, `focus_borders`, `unfocused_brightness`, `pause_blur`, `video_force_wake`, `experimental`, `uncapped`, `low_battery`, `low_battery_level`, `auto_performance`, `performance_keep_moving`, `performance_fps`, `performance_particles`, `performance_sharpness` (`man omasim` lists them all; `experimental`, `uncapped`, `low_battery*` and `auto_performance` are kept at once, without `omasim save`; `omasim lock-screen on\|off` switches the lock screen) |
 | `omasim save` | write the adjustments: formation ones to the theme's `live/omasim.toml`, global ones to `~/.config/omasim/config.toml` |
 | `omasim reset` / `omasim reset all` | drop the current formation's unsaved adjustments / every formation's |
-| `omasim defaults` | every formation, the panel's settings (frame rate, window opacity, particle shape, brightness and colour following, performance settings) and the interval at Omasim's defaults (and each formation's own suggestions), until `omasim save`; the lock screen, blur, live colours and brightness floor stay as they are |
+| `omasim defaults` | every formation, the panel's settings (frame rate, window opacity, particle shape, brightness and colour following, performance settings) and the interval at Omasim's defaults (and each formation's own suggestions), until `omasim save`; the lock screen, blur, live and focus borders, unfocused brightness, Video Force Wake, the GPU, experimental mode, low battery, the app list and brightness floor stay as they are |
 | `omasim screensaver` | start the screensaver; `omasim-screensaver` is the idle-service wrapper |
 | `omasim shot FILE PNG` / `omasim bench FILE` | render a formation offscreen / measure its cost |
+| `omasim clip FILE OUTDIR` | frames ending on the still, for a theme's intro video |
 
 Imports, order and on/off go into both the installed theme
 (`~/.config/omarchy/themes/<theme>/live`) and the active copy, so they survive the next

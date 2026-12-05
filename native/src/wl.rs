@@ -393,6 +393,43 @@ fn control_client(handle: &LoopHandle<'static, App>, stream: std::os::unix::net:
     }
 }
 
+/// Starts the broker and confines the daemon (see `run_daemon`).
+fn confine() {
+    use std::path::{Path, PathBuf};
+    let broker = match crate::broker::start() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("omasim: {e}; the daemon runs unconfined");
+            return;
+        }
+    };
+    let Some(private) = broker.parent().map(Path::to_path_buf) else { return };
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let config = crate::daemon::config_dir();
+    // Made now, as it can't be later (`write_global` writes config.toml in it).
+    let _ = std::fs::create_dir_all(&config);
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".cache"));
+    // Its settings, its private runtime folder, temporary files, shared memory, and the
+    // GPU drivers' compiled shaders.
+    let write: Vec<PathBuf> = [config, private.clone(), "/tmp".into(), "/dev/shm".into()]
+        .into_iter()
+        .chain(["mesa_shader_cache", "mesa_shader_cache_db", "nvidia", "radv_builtin_shaders"].map(|d| cache.join(d)))
+        .collect();
+    // Files that are there: the GPU and /dev/null, and the process's own /proc files.
+    let files = [Path::new("/dev"), Path::new("/proc")];
+    let write: Vec<&Path> = write.iter().map(PathBuf::as_path).collect();
+    match crate::paths::confine_daemon(&write, &files, &[&private]) {
+        Ok(abi) if abi >= 9 => {}
+        Ok(abi) => eprintln!(
+            "omasim: confined to its own files, but this kernel's Landlock ({abi}) can't keep it from other programs' sockets (that takes Landlock 9)"
+        ),
+        Err(e) => eprintln!("omasim: couldn't confine the daemon ({e}); it goes through the broker anyway"),
+    }
+}
+
 pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
     let conn = Connection::connect_to_env().map_err(|e| format!("wayland: {}", e))?;
     let (globals, queue) = registry_queue_init::<App>(&conn).map_err(|e| e.to_string())?;
@@ -467,13 +504,16 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
                     // The lock's layers, each event in order: two screens' fields can
                     // arrive in one read, and the lock's ready layer with the first field.
                     let mut lock_events: Vec<Option<bool>> = vec![];
+                    let id = crate::daemon::layer_id();
+                    let (field, ready) = (format!("omasim-lock-field-{id}"), format!("omasim-lock-ready-{id}"));
                     while let Some(end) = pending.find('\n') {
                         let line = &pending[..end];
-                        // The lock screen plugin's field panel (see daemon.rs).
-                        match line {
-                            "openlayer>>omasim-lock-field" => lock_events.push(Some(true)),
-                            "closelayer>>omasim-lock-field" => lock_events.push(Some(false)),
-                            "openlayer>>omasim-lock-ready" => lock_events.push(None),
+                        // The lock screen plugin's field panel (see daemon.rs), named
+                        // with this daemon's layer id.
+                        match line.split_once(">>") {
+                            Some(("openlayer", ns)) if ns == field => lock_events.push(Some(true)),
+                            Some(("closelayer", ns)) if ns == field => lock_events.push(Some(false)),
+                            Some(("openlayer", ns)) if ns == ready => lock_events.push(None),
                             _ => {}
                         }
                         let event = line.split(">>").next().unwrap_or("");
@@ -514,6 +554,10 @@ pub fn run_daemon(state_dir: std::path::PathBuf) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
     }
+    // From here on the daemon reads what themes bring: first it confines itself, asking the
+    // broker for what it then can't do itself (broker.rs, paths::confine_daemon). Without a
+    // broker (it didn't start) it goes on unconfined, as before, and says so.
+    confine();
     // Housekeeping every half second: backlight, theme changes, rotation, owe.
     let tick_qh = qh.clone();
     event_loop
@@ -602,10 +646,12 @@ impl App {
     ) -> Option<Surf> {
         let gpu = self.gpu.clone()?;
         let surface = self.compositor.create_surface(qh);
+        // The wallpaper's name carries the daemon's layer id (daemon::lock_rule lifts it
+        // over the lock by that name).
         let (kind, ns) = if overlay {
-            (Layer::Overlay, "omasim-screensaver")
+            (Layer::Overlay, "omasim-screensaver".to_string())
         } else {
-            (Layer::Bottom, "omasim")
+            (Layer::Bottom, format!("omasim-{}", crate::daemon::layer_id()))
         };
         let layer =
             self.layer_shell

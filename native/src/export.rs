@@ -700,8 +700,11 @@ fn load_page(html: &str, consts: &HashMap<String, f64>) -> Result<Export, Unsupp
             )
         });
     let mut bg = [0.0; 3];
-    if let Some(at) = setup.find("\"bgColor\": { value: new THREE.Color('") {
-        let rest = &setup[at + 38..];
+    const BG_KEY: &str = "\"bgColor\": { value: new THREE.Color('";
+    if let Some(at) = setup.find(BG_KEY) {
+        // Right after the key (a fixed offset past it could land inside a character, or
+        // past the end, and panic).
+        let rest = &setup[at + BG_KEY.len()..];
         if let Some(c) = rest.find('\'').and_then(|e| hex_color(&rest[..e])) {
             bg = c;
         }
@@ -1462,6 +1465,38 @@ mod tests {
             c.per_iteration > 0
                 && load(nested, &HashMap::new()).unwrap().compiled.loop_budget == wgsl::LOOP_BUDGET
         );
+    }
+
+    #[test]
+    fn code_that_hides_its_cost_or_grows_when_translated_is_handled() {
+        // Calls through aliases (const g = f;) cost what f costs: ten calls a level,
+        // twelve levels, refused as the same code without aliases is.
+        let mut code = String::from("// @count 4\nconst a0 = x => x * 2 + 1;\n");
+        for k in 1..12 {
+            let calls = vec![format!("a{}(x)", k - 1); 10].join(" + ");
+            code += &format!("const f{k} = x => {calls};\nconst a{k} = f{k};\n");
+        }
+        code += "target.set(a11(i), 0, 0);\n";
+        let err = load(&code, &HashMap::new()).unwrap_err().to_string();
+        assert!(err.contains("too much work"), "{err}");
+        // A name declared twice counts as the costlier of the two.
+        let shadow = format!(
+            "// @count 4\nconst g = x => {{ {} return x; }};\nconst f = x => x;\n{{ const f = g; target.set(f(i), 0, 0); }}\n",
+            "x = x * 1.0001 + 1.0; ".repeat(9000)
+        );
+        assert!(load(&shadow, &HashMap::new()).is_err());
+        // Chains that once doubled the shader at every level: quick, and small.
+        let started = std::time::Instant::now();
+        let ands = format!("// @count 4\nconst v = {}i;\ntarget.set(v, 0, 0);\n", "i && ".repeat(40));
+        load(&ands, &HashMap::new()).unwrap();
+        let pows = format!("// @count 4\nconst v = {}i{};\ntarget.set(v, 0, 0);\n", "Math.pow(".repeat(15), ", 4)".repeat(15));
+        load(&pows, &HashMap::new()).unwrap();
+        let conds = format!("// @count 4\nconst v = {}1{};\ntarget.set(v, 0, 0);\n", "(i > 1 ? i : ".repeat(28), ")".repeat(28));
+        load(&conds, &HashMap::new()).unwrap();
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        // Parameters by the thousand.
+        let params = format!("// @count 4\nconst f = ({}) => 1;\ntarget.set(f(), 0, 0);\n", (0..40).map(|k| format!("p{k}")).collect::<Vec<_>>().join(", "));
+        assert!(load(&params, &HashMap::new()).unwrap_err().to_string().contains("32 parameters"));
     }
 
     #[test]

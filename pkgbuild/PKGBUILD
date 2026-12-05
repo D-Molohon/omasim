@@ -1,5 +1,5 @@
 pkgname=omasim
-pkgver=1.2.5
+pkgver=1.2.6
 pkgrel=1
 pkgdesc='Live particle formations as the Omarchy wallpaper and screensaver, drawn natively with Vulkan'
 arch=('x86_64' 'aarch64')
@@ -26,7 +26,7 @@ build() {
 
 package() {
   cd "$startdir/.."
-  install -Dm755 native/target/release/omasim "$pkgdir/usr/bin/omasim"
+  install -Dm755 "${CARGO_TARGET_DIR:-native/target}/release/omasim" "$pkgdir/usr/bin/omasim"
   install -Dm755 extras/omasim-screensaver "$pkgdir/usr/bin/omasim-screensaver"
   # The live lock screen, opt-in: omasim lock-screen on (a patch for Omarchy's lock).
   install -Dm755 extras/omasim-lock-screen "$pkgdir/usr/bin/omasim-lock-screen"

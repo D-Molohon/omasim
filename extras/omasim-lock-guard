@@ -30,6 +30,10 @@ INTERVAL=${OMASIM_LOCK_GUARD_INTERVAL:-2}   # seconds between checks
 GRACE=${OMASIM_LOCK_GUARD_GRACE:-12}        # stranded this long before acting: Omarchy's
                                             # own recovery takes about 3 s
 STEADY=${OMASIM_LOCK_GUARD_STEADY:-4}       # the monitors unchanged this long first
+# Whole numbers only: these go into arithmetic, which would run anything else.
+[[ $INTERVAL =~ ^[0-9]+$ ]] && ((INTERVAL >= 1)) || INTERVAL=2
+[[ $GRACE =~ ^[0-9]+$ ]] || GRACE=12
+[[ $STEADY =~ ^[0-9]+$ ]] || STEADY=4
 
 say() { echo "omasim-lock-guard: $*"; }
 

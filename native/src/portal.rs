@@ -219,6 +219,9 @@ struct Bus {
     broken: bool,
     /// The largest message taken (the bus allows 128 MiB).
     max_message: usize,
+    /// How long a call may take in all, where reads have a limit: a peer sending other
+    /// messages meanwhile can't keep a call waiting past it.
+    limit: Option<std::time::Duration>,
 }
 
 impl Bus {
@@ -253,7 +256,7 @@ impl Bus {
             return Err(format!("the session bus refused Omasim ({})", line.trim()));
         }
         stream.get_mut().write_all(b"BEGIN\r\n").map_err(|e| e.to_string())?;
-        let mut bus = Bus { stream, serial: 0, unique: String::new(), broken: false, max_message: 64 << 20 };
+        let mut bus = Bus { stream, serial: 0, unique: String::new(), broken: false, max_message: 64 << 20, limit };
         let r = bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", |_| {})?;
         match r.first() {
             Some(V::S(name)) => bus.unique = name.clone(),
@@ -279,7 +282,12 @@ impl Bus {
             self.broken = true;
             return Err(format!("session bus: {}", e));
         }
+        let end = self.limit.map(|l| std::time::Instant::now() + l);
         loop {
+            if end.is_some_and(|e| std::time::Instant::now() >= e) {
+                self.broken = true;
+                return Err("session bus: no reply in time".into());
+            }
             let m = self.read().inspect_err(|_| self.broken = true)?;
             if m.reply_to == Some(serial) {
                 return match m.kind {
@@ -300,6 +308,7 @@ impl Bus {
 
     /// Every read and write from now on gives up after `limit`.
     fn limit(&mut self, limit: std::time::Duration) -> std::io::Result<()> {
+        self.limit = Some(limit);
         self.stream.get_ref().set_read_timeout(Some(limit))?;
         self.stream.get_ref().set_write_timeout(Some(limit))
     }

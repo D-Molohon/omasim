@@ -33,6 +33,9 @@ Panel {
   readonly property bool live: available && !!status.active
   readonly property bool performance: available && !!status.performance
   // A desktop reports no battery (null): its low-battery controls stay hidden.
+  // Performance mode holding the wallpaper still (not "Keep it moving"): no rotation, no
+  // drawing, so what only matters while it draws waits.
+  readonly property bool frozen: performance && !status.performance_keep_moving
   readonly property bool hasBattery: status.battery !== null && status.battery !== undefined
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.darker(fg, 1.4)
@@ -200,8 +203,8 @@ Panel {
     root.run(["set", "experimental", on ? "true" : "false"])
     if (!root.opened) root.open()
     root.view = "main"
-    root.showError(on ? strings.t("Experimental mode on: zoom and camera moves reach 255 each way, jitter 10, density and trails 500%, unfocused borders 100%, and the Uncapped switch shows")
-                      : strings.t("Experimental mode off: zoom and camera moves reach 100 each way, jitter 1, density and trails 200%"))
+    root.showError(on ? strings.t("Experimental mode on: zoom, Move and Camera reach 255 each way, jitter 10, density and trails 500%, unfocused borders 100%, and the Uncapped switch shows")
+                      : strings.t("Experimental mode off: zoom, Move and Camera reach 100 each way, jitter 1, density and trails 200%, unfocused borders 75%, Uncapped off. Values set past these come back when it's on again"))
   }
   readonly property var picture: (root.perScreen ? root.targetScreen.picture : status.picture) || null
   // The formation shown has trails of its own (Star Tunnel's streaks): the Trails
@@ -371,7 +374,7 @@ Panel {
     }
     stderr: StdioCollector { id: runErr; waitForEnd: true }
     onExited: function(code) {
-      if (code !== 0 && !runProc.answered) root.showError(runErr.text || "omasim couldn't do that")
+      if (code !== 0 && !runProc.answered) root.showError(runErr.text || strings.t("Omasim couldn't do that"))
       root.runNext()
     }
   }
@@ -448,7 +451,7 @@ Panel {
   function timerText() {
     if (!root.available || !root.status.active || root.view === "apps") return ""
     if (root.status.held) return "󰏤 " + strings.t("HELD")
-    if (root.performance || root.status.paused || root.status.next_in_s < 0) return ""
+    if (root.frozen || root.status.paused || root.status.next_in_s < 0) return ""
     var s = root.status.next_in_s
     return strings.t("NEXT IN %1").arg(root.clock(s))
   }
@@ -465,7 +468,7 @@ Panel {
   }
 
   function subtitleTail() {
-    return root.available && root.status.active && root.view !== "apps" && root.status.unsaved ? "UNSAVED" : ""
+    return root.available && root.status.active && root.view !== "apps" && root.status.unsaved ? strings.t("UNSAVED") : ""
   }
 
   implicitWidth: button.implicitWidth
@@ -587,7 +590,9 @@ Panel {
       anchors.fill: parent
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
-      onMoveRequested: function(dx, dy) { if (dx !== 0 && root.live) root.run([dx > 0 ? "next" : "prev"]) }
+      // Left/Right do what the arrow buttons do: the targeted screen's formation, and
+      // nothing while performance mode holds the wallpaper still.
+      onMoveRequested: function(dx, dy) { if (dx !== 0 && root.live && !root.frozen && root.view !== "apps") root.step(dx > 0 ? 1 : -1) }
 
       // Scrolls when the content is taller than the panel can be (performance mode shows
       // its settings above the sliders), instead of spilling past the panel's edge.
@@ -778,7 +783,7 @@ Panel {
               columns: 2
               columnSpacing: Style.space(4)
               rowSpacing: 0
-              readonly property bool arrows: root.view !== "apps" && !root.performance && root.status.count > 1
+              readonly property bool arrows: root.view !== "apps" && !root.frozen && root.status.count > 1
               PanelActionButton {
                 iconText: "󰒮"
                 Component.onCompleted: root.tintTip(this)
@@ -813,7 +818,7 @@ Panel {
                 iconText: "󰓅"
                 Component.onCompleted: root.tintTip(this)
                 tooltipText: (root.performance ? strings.t("Leave performance mode: back to the full wallpaper") : strings.t("Performance mode: a lighter or frozen wallpaper, to stay out of a game's way"))
-                  + (root.hasBattery ? "\nShift-click: " + (root.performance ? "and never on low battery" : "and always on low battery") : "")
+                  + (root.hasBattery ? "\n" + (root.performance ? strings.t("Shift-click: also stop a low battery turning it on") : strings.t("Shift-click: also let a low battery turn it on")) : "")
                 foreground: root.performance ? root.accent : root.dim
                 hoverColor: root.performance ? root.accent : root.fg
                 onClicked: root.run(["performance", "toggle"])
@@ -885,7 +890,7 @@ Panel {
                   wrapMode: Text.Wrap
                   text: root.status.auto_performance
                     ? strings.t("While a switched-on app below runs; off again once the apps that turned it on have closed")
-                    : strings.t("Off: performance mode only changes when you click the speedometer")
+                    : strings.t("Off: the apps below no longer turn performance mode on")
                   color: root.dim
                   font.family: root.bar.fontFamily
                   font.pixelSize: Style.font.caption
@@ -921,9 +926,9 @@ Panel {
                   width: parent.width
                   wrapMode: Text.Wrap
                   text: (root.status.low_battery
-                    ? strings.t("At %1% or less on battery; off again on the charger. Shift-click the speedometer to set this for good").arg(Math.round(root.status.low_battery_level || 20))
+                    ? strings.t("At %1% or less on battery; off again on the charger. Shift-clicking the speedometer also turns this on or off").arg(Math.round(root.status.low_battery_level || 20))
                     : strings.t("Off: a low battery leaves the wallpaper as it is"))
-                    + " · " + (root.status.on_battery ? strings.t("now %1%") : strings.t("now %1%, charging")).arg(Math.round(root.status.battery || 0))
+                    + " · " + (root.status.on_battery ? strings.t("now %1%") : strings.t("now %1%, plugged in")).arg(Math.round(root.status.battery || 0))
                   color: root.dim
                   font.family: root.bar.fontFamily
                   font.pixelSize: Style.font.caption
@@ -1087,7 +1092,8 @@ Panel {
             // Several monitors: one simulation on all of them, or one each with a
             // formation of its own.
             Item {
-              visible: root.manyScreens
+              // Also with one monitor left while screens are independent: the way back.
+              visible: root.manyScreens || root.independent
               width: parent.width
               implicitHeight: Math.max(screensLabel.implicitHeight, screensSwitch.implicitHeight)
               Column {
@@ -1123,7 +1129,7 @@ Panel {
               }
             }
             Flow {
-              visible: root.manyScreens && root.independent
+              visible: root.independent
               width: parent.width
               spacing: Style.space(6)
               Button {
@@ -1376,14 +1382,14 @@ Panel {
             readonly property bool lightened: root.performance && !!root.status.performance_keep_moving
             // Frozen performance mode: the still shows, nothing is drawn, so the drawing
             // settings below wait (dimmed) until it ends.
-            readonly property bool frozen: root.performance && !root.status.performance_keep_moving
+            readonly property bool frozen: root.frozen
   
           // ---------- Performance mode: first, and only while it's on ----------
           // Moving or frozen, and (moving) how much it draws: the particles, the share of
           // the resolution and the frame rate it holds to, in place of the usual ones. They
           // are the machine's, whichever monitor the panel is set to.
           SettingsGroup {
-            title: root.perScreen ? strings.t("Performance mode · all monitors") : strings.t("Performance mode")
+            title: root.perScreen && root.manyScreens ? strings.t("Performance mode · all screens") : strings.t("Performance mode")
             visible: root.live && root.performance
             open: root.openPerformance
             onToggled: root.openPerformance = !root.openPerformance
@@ -1469,7 +1475,8 @@ Panel {
               label: strings.t("Frame rate")
               // Performance mode only ever lowers the frame rate: past the usual one (the
               // System group's, hidden meanwhile) it would change nothing, so it stops there.
-              readonly property real usual: root.status.fps || 30
+              // The targeted monitor's own rate, which caps performance mode's there.
+              readonly property real usual: root.screenOpts.fps || root.status.fps || 30
               minimum: Math.min(5, usual); maximum: Math.max(Math.min(5, usual), Math.min(30, usual)); step: 1
               typedMinimum: 1; typedMaximum: maximum
               value: Math.min(root.status.performance_fps || 15, usual)
@@ -1502,6 +1509,13 @@ Panel {
                 foreground: root.fg
                 fontFamily: root.bar.fontFamily
               }
+              HoverHandler { id: turnHover }
+              PanelToolTip {
+                visible: turnHover.hovered
+                text: strings.t("Turns the picture round now and then; off holds it where it is")
+                fontFamily: root.bar.fontFamily
+              }
+              Component.onCompleted: root.tintTip(this)
             }
             RowSwitch {
               id: turnSwitch
@@ -1522,6 +1536,7 @@ Panel {
             accent: root.accent
             // The formation's density (`density`): its dots each way.
             label: strings.t("Density")
+            randomMaximum: Math.min(maximum, 200)
             minimum: 25
             // 200%, or 500% in experimental mode (a picture: as far as its frames go).
             maximum: root.picture ? Math.max(30, Math.min(root.experimental ? 500 : 200, Math.ceil(root.picture.full / 5) * 5)) : (root.experimental ? 500 : 200)
@@ -1537,7 +1552,8 @@ Panel {
           Text {
             readonly property real drawn: Number((root.perScreen ? root.targetScreen.drawn_density : root.status.drawn_density) || 0)
             readonly property real wanted: root.opts.density !== undefined ? root.opts.density : 100
-            visible: root.live && drawn > 0 && drawn < wanted - 2
+            // Only while frames are drawn: held still or paused, the last reading is stale.
+            visible: root.live && !root.frozen && !root.status.paused && !(root.picture && root.picture.full <= 25) && drawn > 0 && drawn < wanted - 2
             width: parent.width
             wrapMode: Text.Wrap
             text: strings.t("Drawn at %1%: the most this formation and GPU allow").arg(Math.round(drawn))
@@ -1551,6 +1567,7 @@ Panel {
             bar: root.bar
             accent: root.accent
             label: strings.t("Jitter")
+            randomMaximum: Math.min(maximum, 1)
             // 0 to 1, or in experimental mode, 0 to 10.
             minimum: 0; maximum: root.experimental ? 10 : 1; step: root.experimental ? 0.1 : 0.05
             value: root.opts.jitter !== undefined ? root.opts.jitter : 0
@@ -1568,6 +1585,7 @@ Panel {
             // starts at OFF, and 100% is Star Tunnel's. Turning them on or off there
             // reloads it once.
             label: strings.t("Trails")
+            randomMaximum: Math.min(maximum, 200)
             minimum: 0; maximum: root.experimental ? 500 : 200; step: 5
             value: root.opts.trails !== undefined && root.opts.trails >= 0 ? root.opts.trails : (root.hasTrails ? 100 : 0)
             format: function(v) { return v <= 0.001 ? strings.t("OFF") : Math.round(v / 5) * 5 + "%" }
@@ -1740,7 +1758,7 @@ Panel {
                 Button {
                   id: randomButton
                   anchors.fill: parent
-                  text: strings.t("Randomize")
+                  text: strings.t("Randomise")
                   iconText: "󰒝"
                   foreground: root.fg
                   fontFamily: root.bar.fontFamily
@@ -1767,7 +1785,7 @@ Panel {
           // the other settings, the formation's own (the targeted monitor's, independent).
           SettingsGroup {
             id: colorGroup
-            title: strings.t("Color")
+            title: strings.t("Colour")
             opacity: settingsColumn.frozen ? 0.5 : 1
             open: root.openColor
             onToggled: root.openColor = !root.openColor
@@ -1841,7 +1859,7 @@ Panel {
               spacing: Style.space(8)
               Button {
                 id: colorRandom
-                text: strings.t("Randomize")
+                text: strings.t("Randomise")
                 iconText: "󰒝"
                 foreground: root.fg
                 fontFamily: root.bar.fontFamily
@@ -1849,7 +1867,7 @@ Panel {
                 onClicked: root.eachSlider(colorGroup, false, function(s) { s.randomize() }, "color")
               }
               Button {
-                text: strings.t("Reset")
+                text: strings.t("Reset colours")
                 iconText: "󰑓"
                 foreground: root.fg
                 fontFamily: root.bar.fontFamily
@@ -1871,6 +1889,8 @@ Panel {
             bar: root.bar
             accent: root.accent
             label: strings.t("Brightness")
+            // Drawing settings: they wait while performance mode holds the wallpaper still.
+            opacity: settingsColumn.frozen ? 0.5 : 1
             minimum: 0.05; maximum: 2; step: 0.05
             value: root.opts.brightness !== undefined ? root.opts.brightness : 1
             format: function(v) { return Math.round(v * 100) + "%" }
@@ -1884,6 +1904,8 @@ Panel {
             bar: root.bar
             accent: root.accent
             label: strings.t("Soften highlights")
+            // Drawing settings: they wait while performance mode holds the wallpaper still.
+            opacity: settingsColumn.frozen ? 0.5 : 1
             minimum: 0; maximum: 2; step: 0.05
             value: root.opts.soften_highlights || 0
             typedMaximum: 4
@@ -1899,6 +1921,8 @@ Panel {
             bar: root.bar
             accent: root.accent
             label: strings.t("Window opacity")
+            // Drawing settings: they wait while performance mode holds the wallpaper still.
+            opacity: settingsColumn.frozen ? 0.5 : 1
             minimum: 0; maximum: 1; step: 0.05
             value: root.screenOpts.window_opacity !== undefined ? root.screenOpts.window_opacity : 0.5
             format: function(v) { return v <= 0.001 ? strings.t("GLASS") : v >= 0.999 ? strings.t("SOLID") : "+" + Math.round(v * 100) + "%" }
@@ -1911,6 +1935,8 @@ Panel {
             visible: root.live
             width: parent.width
             implicitHeight: Math.max(shapeLabel.implicitHeight, shapeSwitch.implicitHeight)
+            // Drawing settings: they wait while performance mode holds the wallpaper still.
+            opacity: settingsColumn.frozen ? 0.5 : 1
             PanelSectionHeader {
               id: shapeLabel
               text: strings.t("Square particles")
@@ -1934,6 +1960,8 @@ Panel {
             visible: root.live && root.status.has_backlight !== false
             width: parent.width
             implicitHeight: Math.max(followLabel.implicitHeight, followSwitch.implicitHeight)
+            // Drawing settings: they wait while performance mode holds the wallpaper still.
+            opacity: settingsColumn.frozen ? 0.5 : 1
             Column {
               id: followLabel
               anchors.left: parent.left
@@ -2008,7 +2036,7 @@ Panel {
               HoverHandler { id: uncappedHover }
               PanelToolTip {
                 visible: uncappedHover.hovered
-                text: strings.t("Density past 200% goes beyond 2 million particles (up to 50 million, as far as the GPU allows) with no GPU work limit. Unstable at high amounts: frames can stall, the formation can be taken out of the rotation, or the GPU driver can reset")
+                text: strings.t("Lets density past 200% go beyond 2 million particles (up to 50 million) with no GPU work limit. Unstable: frames can stall, the formation can leave the rotation, or the GPU driver can reset")
                 fontFamily: root.bar.fontFamily
               }
               Component.onCompleted: root.tintTip(this)
@@ -2041,6 +2069,16 @@ Panel {
                 text: strings.t("Live lock screen")
                 foreground: root.fg
                 fontFamily: root.bar.fontFamily
+              }
+              // On in the settings, but Omarchy's lock came back (an update replaced it).
+              Text {
+                visible: !!root.status.lock_screen && !root.status.lock_plugin
+                width: parent.width
+                wrapMode: Text.Wrap
+                text: strings.t("Omarchy's lock replaced Omasim's: switch on to put it back")
+                color: root.dim
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.caption
               }
               HoverHandler { id: lockHover }
               PanelToolTip {
@@ -2201,7 +2239,7 @@ Panel {
             Text {
               width: parent.width
               wrapMode: Text.Wrap
-              text: root.gpuInUse ? (root.status.gpu === "auto" ? strings.t("Drawing with %1, chosen automatically").arg(root.gpuLabel(root.gpuInUse)) : strings.t("Drawing with %1").arg(root.gpuLabel(root.gpuInUse))) : strings.t("Opens when the wallpaper draws again")
+              text: root.gpuInUse ? (root.status.gpu === "auto" ? strings.t("Drawing with %1, chosen automatically").arg(root.gpuLabel(root.gpuInUse)) : strings.t("Drawing with %1").arg(root.gpuLabel(root.gpuInUse))) : strings.t("No GPU in use: one opens when the wallpaper draws again")
               textFormat: Text.PlainText
               color: root.dim
               font.family: root.bar.fontFamily
@@ -2294,7 +2332,7 @@ Panel {
               active: !!root.status.unsaved
               opacity: root.status.unsaved ? 1 : 0.4
               tooltipBorder: root.tipBorder
-              tooltipText: strings.t("Write these settings into the theme's live/omasim.toml")
+              tooltipText: strings.t("Keep these settings: each formation's in the theme's live/omasim.toml, the rest in ~/.config/omasim/config.toml")
               onClicked: if (root.status.unsaved) root.run(["save"])
             }
             Button {
@@ -2304,7 +2342,7 @@ Panel {
               fontFamily: root.bar.fontFamily
               bordered: true
               tooltipBorder: root.tipBorder
-              tooltipText: strings.t("Every formation and setting at its defaults (until you save)")
+              tooltipText: strings.t("Every formation and most settings at Omasim's defaults (until you save); window colours, borders, Video Force Wake, the lock screen and the GPU stay")
               onClicked: root.wholeTheme(column, ["defaults"])
             }
             // The whole theme, every formation and setting: back as saved, or at defaults

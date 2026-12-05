@@ -507,8 +507,42 @@ impl Config {
         }
     }
 
+    #[cfg(test)]
     pub fn parse(text: &str, warnings: &mut Vec<String>) -> Config {
         Config::parse_onto(Config::default(), text, warnings)
+    }
+
+    /// Machine-wide settings a theme's omasim.toml may not set: a theme comes from
+    /// anywhere (`omarchy-theme-install` clones it from GitHub), and these reach past its
+    /// look: experimental mode and Uncapped lift the GPU work limit, and the rest decide
+    /// the lock screen, the GPU, idle and performance mode. Only config.toml sets them.
+    const NOT_FROM_A_THEME: &'static [&'static str] = &[
+        "experimental", "uncapped", "lock_screen", "gpu", "video_force_wake", "screens",
+        "screen_formations", "hold", "hold_left", "performance_apps", "auto_performance",
+        "low_battery", "low_battery_level", "pause_on_battery",
+    ];
+
+    /// A theme's omasim.toml: as `parse`, without its top-level `NOT_FROM_A_THEME` keys.
+    pub fn parse_theme(text: &str, warnings: &mut Vec<String>) -> Config {
+        let mut top = true;
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                let line = strip_comment(l).trim();
+                if section_name(line).is_some() {
+                    top = false;
+                }
+                let refused = top
+                    && line
+                        .split_once('=')
+                        .is_some_and(|(k, _)| Config::NOT_FROM_A_THEME.contains(&canonical(k.trim())));
+                if refused {
+                    warnings.push(format!("the theme's omasim.toml sets {}: only ~/.config/omasim/config.toml may; ignored", line.split('=').next().unwrap_or("").trim()));
+                }
+                !refused
+            })
+            .collect();
+        Config::parse_onto(Config::default(), &kept.join("\n"), warnings)
     }
 
     /// The global settings file over this config: its top-level settings win. It has no
@@ -912,6 +946,19 @@ pub fn number(s: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_theme_cant_set_machine_wide_switches() {
+        let mut w = vec![];
+        let theme = "experimental = true\nuncapped = true\nlock_screen = true\ngpu = \"0000:01:00.0\"\ninterval = 60\n[defaults]\ndensity = 150\n";
+        let c = Config::parse_theme(theme, &mut w);
+        assert!(!c.experimental && !c.uncapped && !c.lock_screen && c.gpu == "auto", "{w:?}");
+        assert_eq!(c.interval, 60, "a look setting still counts");
+        assert_eq!(w.len(), 4, "{w:?}");
+        // config.toml still sets them.
+        let c = Config::parse_theme(theme, &mut w).with_global("experimental = true\n", &mut w);
+        assert!(c.experimental);
+    }
+
     #[test]
     fn const_names_are_javascript_names() {
         let mut o = ExportOptions::default();
