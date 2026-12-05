@@ -122,14 +122,23 @@ fn trusted_program(path: &std::path::Path) -> bool {
     let Ok(me) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
         return false;
     };
+    let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(65534);
     // A sticky folder others may write (/tmp) is fine above it: nobody but the owner of
     // what's in it (root or this user, checked one step down) can rename or replace that.
     path.is_absolute()
         && path.ancestors().all(|p| {
             std::fs::metadata(p).is_ok_and(|m| {
-                (m.uid() == 0 || m.uid() == me) && (m.mode() & 0o022 == 0 || (p != path && m.is_dir() && m.mode() & 0o1000 != 0))
+                owner_ok(m.uid(), me, overflow, path) && (m.mode() & 0o022 == 0 || (p != path && m.is_dir() && m.mode() & 0o1000 != 0))
             })
         })
+}
+
+/// Root, or this user. The service runs in a user namespace mapping only this user
+/// (systemd's sandbox for a user's services), where root's files show as owned by the
+/// overflow id: counted as root's for a system program (under /usr, which ProtectSystem
+/// keeps read-only), not elsewhere (another user's files show as that id too).
+fn owner_ok(uid: u32, me: u32, overflow: u32, program: &Path) -> bool {
+    uid == 0 || uid == me || (uid == overflow && program.starts_with("/usr/"))
 }
 
 /// What the daemon does when the GPU has been stuck for `vk::STUCK_WAIT`: it records the
@@ -5202,6 +5211,11 @@ mod tests {
         mode(&d.join("shared"), 0o1777);
         assert!(trusted_program(&d.join("shared/bad")));
         assert!(!trusted_program(Path::new("relative")));
+        // In the service's user namespace, root's /usr shows as the overflow id.
+        assert!(owner_ok(65534, 1000, 65534, Path::new("/usr/bin/omasim")));
+        assert!(!owner_ok(65534, 1000, 65534, Path::new("/home/other/omasim")));
+        assert!(!owner_ok(1001, 1000, 65534, Path::new("/usr/bin/omasim")));
+        assert!(owner_ok(1000, 1000, 65534, Path::new("/home/me/omasim")));
         let _ = std::fs::remove_dir_all(&d);
     }
 
