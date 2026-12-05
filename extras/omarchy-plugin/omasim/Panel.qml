@@ -200,10 +200,13 @@ Panel {
     root.run(["set", "experimental", on ? "true" : "false"])
     if (!root.opened) root.open()
     root.view = "main"
-    root.showError(on ? strings.t("Experimental mode on: zoom and camera moves reach 255 each way, jitter 10")
-                      : strings.t("Experimental mode off: zoom and camera moves reach 100 each way, jitter 1"))
+    root.showError(on ? strings.t("Experimental mode on: zoom and camera moves reach 255 each way, jitter 10, density and trails 500%")
+                      : strings.t("Experimental mode off: zoom and camera moves reach 100 each way, jitter 1, density and trails 200%"))
   }
   readonly property var picture: (root.perScreen ? root.targetScreen.picture : status.picture) || null
+  // The formation shown has trails of its own (Star Tunnel's streaks): the Trails
+  // slider starts at 100% for it, and at OFF for the rest.
+  readonly property bool hasTrails: !!(root.perScreen ? root.targetScreen.trails : status.trails)
   Timer { id: disarmTimer; interval: 3000; onTriggered: root.armedDelete = "" }
 
   // Commands run one at a time, so each one's answer can be read: the daemon replies
@@ -1483,7 +1486,8 @@ Panel {
             // The formation's density (`density`): its dots each way.
             label: strings.t("Density")
             minimum: 25
-            maximum: root.picture ? Math.max(30, Math.min(200, Math.ceil(root.picture.full / 5) * 5)) : 200
+            // 200%, or 500% in experimental mode (a picture: as far as its frames go).
+            maximum: root.picture ? Math.max(30, Math.min(root.experimental ? 500 : 200, Math.ceil(root.picture.full / 5) * 5)) : (root.experimental ? 500 : 200)
             step: 5
             value: root.opts.density !== undefined ? root.opts.density : 100
             format: function(v) { return Math.round(v / 5) * 5 + "%" }
@@ -1503,6 +1507,22 @@ Panel {
             parse: function(t) { return /still|off/i.test(t) ? 0 : root.number(t) }
             onMoved: function(v) { root.send("jitter", v.toFixed(2)) }
             onReleased: function(v) { root.send("jitter", v.toFixed(2)) }
+          }
+          OmasimSlider {
+            visible: root.live
+            bar: root.bar
+            accent: root.accent
+            // How long the formation's trails last against its own: 0% none, 100% as
+            // drawn, up to 200% (500% in experimental mode). A formation without trails
+            // starts at OFF, and 100% is Star Tunnel's. Turning them on or off there
+            // reloads it once.
+            label: strings.t("Trails")
+            minimum: 0; maximum: root.experimental ? 500 : 200; step: 5
+            value: root.opts.trails !== undefined && root.opts.trails >= 0 ? root.opts.trails : (root.hasTrails ? 100 : 0)
+            format: function(v) { return v <= 0.001 ? strings.t("OFF") : Math.round(v / 5) * 5 + "%" }
+            parse: function(t) { return /off|none/i.test(t) ? 0 : root.number(t) }
+            onMoved: function(v) { root.send("trails", Math.round(v / 5) * 5) }
+            onReleased: function(v) { root.send("trails", Math.round(v / 5) * 5) }
           }
 
           OmasimSlider {
@@ -1927,6 +1947,40 @@ Panel {
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
               onToggled: root.run(["set", "video_force_wake", checked ? "false" : "true"])
+            }
+          }
+
+          // Experimental mode's Uncapped switch: density past 200% isn't held to 2 million
+          // particles or the frame's work limit. Shown only in experimental mode.
+          Item {
+            visible: root.live && root.experimental
+            width: parent.width
+            implicitHeight: Math.max(uncappedLabel.implicitHeight, uncappedSwitch.implicitHeight)
+            Column {
+              id: uncappedLabel
+              anchors.left: parent.left
+              anchors.right: uncappedSwitch.left
+              anchors.verticalCenter: parent.verticalCenter
+              PanelSectionHeader {
+                text: strings.t("Uncapped")
+                foreground: root.fg
+                fontFamily: root.bar.fontFamily
+              }
+              HoverHandler { id: uncappedHover }
+              PanelToolTip {
+                visible: uncappedHover.hovered
+                text: strings.t("Lifts the 2 million particle limit and the GPU work limit on Density past 200%. Unstable at high amounts: frames can stall, the formation can be taken out of the rotation, or the GPU driver can reset")
+                fontFamily: root.bar.fontFamily
+              }
+              Component.onCompleted: root.tintTip(this)
+            }
+            RowSwitch {
+              id: uncappedSwitch
+              checked: !!root.status.uncapped
+              foreground: root.fg
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              onToggled: root.run(["set", "uncapped", checked ? "false" : "true"])
             }
           }
 

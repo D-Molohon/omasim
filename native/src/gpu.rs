@@ -363,6 +363,8 @@ pub struct Renderer {
     grow: f32,
     /// Jitter's reach (world units) and jumps a second.
     jitter: (f32, f32),
+    /// How long trails last against the formation's own (`ExportOptions::trails` / 100).
+    trail_length: f64,
     /// Particles in use, up to `capacity`: resolution changes this as it moves. The rest
     /// keep their place, undrawn, until they're used again.
     active: u32,
@@ -928,6 +930,7 @@ impl Renderer {
             stride: 1,
             grow: 1.0,
             jitter: (0.0, 0.0),
+            trail_length: 1.0,
             active: count as u32,
             capacity: count as u32,
             shift: false,
@@ -1156,6 +1159,9 @@ impl Renderer {
                 "{} particles need more memory than the GPU gives one buffer",
                 n
             ));
+        }
+        if (n as u64).div_ceil(64) > self.gpu.max_groups {
+            return Err(format!("{} particles are more than the GPU runs in one pass", n));
         }
         let fresh = particle_buffers(&self.gpu, n as usize)?;
         self.wait();
@@ -1526,7 +1532,7 @@ impl Renderer {
             // AfterimagePass fades the last frame by `damp` once per frame, so trails would
             // last longer at low frame rates. Scale it to the frame's length so a trail lasts
             // as long as it does at 15 fps (the theme's rate), whatever the fps.
-            trails: e.trails.map(|d| d.powf(p.dt as f64 * 15.0)).unwrap_or(0.0) as f32,
+            trails: e.trails.map(|d| trail_damp(d, self.trail_length).powf(p.dt as f64 * 15.0)).unwrap_or(0.0) as f32,
             opacity,
             vig_offset: e.vignette.map(|v| v.0).unwrap_or(1.0) as f32,
             vig_dark: e.vignette.map(|v| v.1).unwrap_or(0.0) as f32,
@@ -1905,6 +1911,11 @@ impl Renderer {
     /// before any zoom): as strong on screen whatever the formation's size. At 2 a particle jumps up to 0.0176 x the
     /// distance (3 dots of a picture at 100%), 17 times a second; at 10 five times as far,
     /// 20 times a second (more and the springs couldn't follow).
+    /// Trails `length` times as long as the formation's own (0: none).
+    pub fn set_trail_length(&mut self, length: f64) {
+        self.trail_length = if length.is_finite() { length.clamp(0.0, 5.0) } else { 1.0 };
+    }
+
     pub fn set_jitter(&mut self, jitter: f64, distance: f64) {
         let j = if jitter.is_finite() {
             jitter.clamp(0.0, 10.0)
@@ -2724,9 +2735,30 @@ impl Drop for Renderer {
     }
 }
 
+/// A trails damp (the share of the last frame kept each 1/15 s) for trails `length`
+/// times as long: a trail fades to the same level in `length` times the time, so the
+/// damp is the formation's to the power 1/length (0: no trails).
+fn trail_damp(damp: f64, length: f64) -> f64 {
+    if length <= 0.001 {
+        return 0.0;
+    }
+    damp.clamp(0.0, 0.995).powf(1.0 / length).min(0.995)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trail_length_scales_how_long_trails_last() {
+        // Frames (at 15 fps) a trail takes to fade below a tenth.
+        let frames = |d: f64| (0.1f64.ln() / d.ln()).ceil();
+        assert_eq!(trail_damp(0.75, 1.0), 0.75, "100% is the formation's own");
+        assert_eq!(trail_damp(0.75, 0.0), 0.0, "0% is none");
+        let (own, double) = (frames(0.75), frames(trail_damp(0.75, 2.0)));
+        assert!((double - 2.0 * own).abs() <= 1.0, "{own} frames, doubled {double}");
+        assert!(trail_damp(0.99, 5.0) <= 0.995, "never past the most a trail keeps");
+    }
 
     /// The lock's still (`Renderer::still`, kept image and buffer, swizzled after) is the
     /// same picture a screenshot takes, call after call, and survives a resize.

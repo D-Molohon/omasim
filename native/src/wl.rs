@@ -960,19 +960,18 @@ impl App {
             h.every = (h.rate.round() as u32).max(1);
             // The screensaver's fades run smoother than the wallpaper: at least 30 fps
             // fading in (unless performance mode caps it), and the display's own rate for
-            // the 0.2 s fade back to work.
+            // the 0.2 s fade back to work and the lock's (see `State::saver_at_full_rate`).
             let capped = self.state.performance_lite();
             match self.state.saver {
                 Some(daemon::Saver::In { .. }) if !capped => {
                     h.rate = h.rate.min(frame_rate(hz, 30.0));
                     h.every = h.every.min((h.rate.round() as u32).max(1))
                 }
-                Some(daemon::Saver::In { .. }) => {}
-                Some(daemon::Saver::Out { .. } | daemon::Saver::Lock { .. }) => {
+                _ if self.state.saver_at_full_rate() => {
                     h.rate = 1.0;
                     h.every = 1
                 }
-                None => {}
+                _ => {}
             }
             // Fading in from black: a frame on every display refresh, paced by the
             // compositor's frame callbacks (vsync), like the screensaver's fade back. It lasts
@@ -1368,9 +1367,14 @@ impl App {
         h.camera.rotate(Camera::orbit_rate(orbit) * dt);
         if let Some(r) = h.renderer.as_mut() {
             r.set_jitter(opts.jitter, opts.framing());
+            // Its own trails below 0: as drawn, or none for trails it was only given for
+            // another monitor's setting.
+            let own = if r.export.trails_added { 0.0 } else { 1.0 };
+            r.set_trail_length(if opts.trails < 0.0 { own } else { opts.trails / 100.0 });
             r.set_tint(opts.saturation, opts.rgb);
             // Density and the particle share (performance mode's) are live too: the
             // renderer draws that many, growing its room when it needs more.
+            r.export.uncapped = self.state.config.uncapped_now();
             let n = r.export.count_for(opts.density, share);
             r.set_active(n);
         }

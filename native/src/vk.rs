@@ -455,6 +455,9 @@ pub struct Gpu {
     pub pool: vk::CommandPool,
     /// The largest storage buffer a shader may read (an image formation's frames must fit).
     pub max_storage: u64,
+    /// The most workgroups one dispatch may have along x: the particles' passes run 64 a
+    /// group in one row, so at most 64 times this many (only Uncapped reaches it).
+    pub max_groups: u64,
     /// Nanoseconds per GPU timestamp tick (for `omasim bench`'s pass timings).
     pub ts_period: f64,
     /// VK_EXT_present_timing is on: presents can say the earliest time to show them.
@@ -579,6 +582,7 @@ impl Gpu {
             let max_storage = limits.max_storage_buffer_range as u64;
             Ok(Rc::new(Gpu {
                 max_storage,
+                max_groups: limits.max_compute_work_group_count[0] as u64,
                 ts_period: limits.timestamp_period as f64,
                 present_timing: timing
                     .then(|| {

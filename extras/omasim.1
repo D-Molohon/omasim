@@ -1,6 +1,6 @@
 .\" Omasim's manual page. Every command in `omasim`'s usage text and every key `omasim set`
 .\" and config.toml accept must appear here: a unit test (man_page_covers_the_cli) checks.
-.TH OMASIM 1 "December 2026" "omasim 1.2.3" "User Commands"
+.TH OMASIM 1 "December 2026" "omasim 1.2.4" "User Commands"
 .SH NAME
 omasim \- live particle formations as the Omarchy wallpaper, screensaver and lock screen
 .SH SYNOPSIS
@@ -372,10 +372,17 @@ Gain (below 1 dims), and how much bright particles are compressed (0: off).
 Colour: 0 grey, 1 as drawn, 2 twice as vivid; and how much of each light shows, 0 to 2.
 .TP
 .B density
-Dots each way, in percent: 25 to 200.
+Dots each way, in percent: 25 to 200 (to 500 in experimental mode, 25 times the
+particles; a formation whose code has loops may stop short of it).
 .TP
 .B jitter
 How much the particles shake: 0 to 1 (to 10 in experimental mode).
+.TP
+.B trails
+How long a formation's trails last, in percent of its own: 0 (none) to 200 (to 500 in
+experimental mode), 100 as drawn; \-1 (the default) keeps its own. A formation without
+trails of its own has none until this is above 0, with Star Tunnel's trails as its 100%
+(turning them on or off reloads it once).
 .TP
 .BI const. NAME
 Overrides a
@@ -443,6 +450,13 @@ With \fBfocus_borders\fR, the share of the live colours' brightness the other wi
 borders keep (hue and saturation stay): 0 to 0.75, or 0 to 1 in experimental mode.
 The panel's System group has it as Unfocused borders. Default 0.75.
 .TP
+.BR uncapped *
+Experimental mode only (kept as set otherwise): Density past 200% isn't held to 2
+million particles or to the frame's GPU work limit, up to 50 million. Unstable at high
+amounts: frames can stall, a formation too slow to draw is taken out of the rotation,
+or the GPU driver can reset. The panel's System group has it as Uncapped while
+experimental mode is on. Default false.
+.TP
 .BR video_force_wake *
 Video Force Wake: no screensaver or idle lock while a media player (a browser playing a
 video, a video or music player, over MPRIS) says it's playing. Default true.
@@ -496,7 +510,7 @@ The rotation is held, and its seconds left (set by
 .TP
 .B experimental
 Experimental mode (six quick clicks in the bar widget): the camera's moves and jitter
-reach further.
+reach further, and density and trails go to 500%.
 .PP
 A table
 .BI [screen. MONITOR ]

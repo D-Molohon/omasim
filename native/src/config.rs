@@ -22,11 +22,15 @@ pub struct ExportOptions {
     pub height: f64,
     pub orbit: f64, // < 0: the export's own
     pub speed: f64,
-    /// Percent of the formation's dots each way, 25 to 200 (a picture's go
-    /// as far as its frames hold).
+    /// Percent of the formation's dots each way, 25 to 200, 500 in experimental mode (a
+    /// picture's go as far as its frames hold).
     pub density: f64,
     /// How much the particles shake, 0 (still) to 10.
     pub jitter: f64,
+    /// How long a formation's trails last, in percent of its own (`@trails`): 0 none,
+    /// 100 as drawn, up to 200 (500 in experimental mode); below 0, its own (none for a
+    /// formation without trails, which then has `export::ADDED_TRAILS` as its 100%).
+    pub trails: f64,
     /// The formation slid across the screen (`move_x`, `move_y`: right, up), and the
     /// camera moved from where it orbits (`camera_x`, `camera_y`, `camera_z`: right, up,
     /// back; see `Camera::eye`). Each -100 to 100 (in experimental mode, -255 to 255), in
@@ -57,6 +61,7 @@ impl Default for ExportOptions {
             speed: 1.0,
             density: 100.0,
             jitter: 0.0,
+            trails: -1.0,
             shift: [0.0; 2],
             eye: [0.0; 3],
             tilt: None,
@@ -78,6 +83,11 @@ pub fn zoom_factor(zoom: f64) -> f64 {
 
 /// Jitter's reach outside experimental mode (in it, 10).
 pub const JITTER_USUAL: f64 = 1.0;
+/// Trails' most outside experimental mode, in percent (in it, `TRAILS`).
+pub const TRAILS_USUAL: f64 = 200.0;
+pub const TRAILS: f64 = 500.0;
+/// Density's most outside experimental mode, in percent (in it, `export::MAX_DENSITY`).
+pub const DENSITY_USUAL: f64 = 200.0;
 /// `unfocused_brightness`'s most outside experimental mode (in it, 1).
 pub const UNFOCUSED_USUAL: f64 = 0.75;
 
@@ -111,6 +121,7 @@ impl ExportOptions {
             ("speed", self.speed),
             ("density", self.density),
             ("jitter", self.jitter),
+            ("trails", self.trails),
             ("move_x", self.shift[0]),
             ("move_y", self.shift[1]),
             ("camera_x", self.eye[0]),
@@ -144,8 +155,9 @@ impl ExportOptions {
             "height" => self.height = v.clamp(-2000.0, 2000.0),
             "orbit" => self.orbit = if v < 0.0 { -1.0 } else { v.clamp(0.0, 30.0) },
             "speed" => self.speed = v.clamp(0.0, 5.0),
-            "density" => self.density = v.clamp(25.0, 200.0),
+            "density" => self.density = v.clamp(25.0, crate::export::MAX_DENSITY),
             "jitter" => self.jitter = v.clamp(0.0, 10.0),
+            "trails" => self.trails = if v < 0.0 { -1.0 } else { v.clamp(0.0, TRAILS) },
             "move_x" => self.shift[0] = v.clamp(-MOVE, MOVE),
             "move_y" => self.shift[1] = v.clamp(-MOVE, MOVE),
             "camera_x" => self.eye[0] = v.clamp(-MOVE, MOVE),
@@ -222,6 +234,9 @@ pub struct Config {
     pub pause_blur: bool,
     /// The focused window's border stands out from the rest (see behind.rs).
     pub focus_borders: bool,
+    /// Experimental mode's Uncapped switch: density past 200% isn't held to 2 million
+    /// particles or the frame's work limit (see `uncapped_now`). Off by default.
+    pub uncapped: bool,
     /// With `focus_borders`, the share of the live colours' brightness the other windows'
     /// borders keep, as set (0 to 1; see `unfocused_share`).
     pub unfocused_brightness: f64,
@@ -345,6 +360,7 @@ impl Default for Config {
             live_colors: true,
             pause_blur: true,
             focus_borders: true,
+            uncapped: false,
             unfocused_brightness: 0.75,
             video_force_wake: true,
             lock_screen: false,
@@ -449,6 +465,24 @@ impl Config {
         }
     }
 
+    /// Whether a formation (its stem) without trails of its own is given some: its Trails
+    /// setting is above 0, shared or on any monitor of its own.
+    pub fn adds_trails(&self, stem: &str) -> bool {
+        let suffix = format!(".{}", stem);
+        self.for_export(stem).trails > 0.0
+            || (!self.mirror
+                && self
+                    .screen_layers
+                    .iter()
+                    .any(|(k, l)| k.ends_with(&suffix) && l.get("trails").is_some_and(|v| *v > 0.0)))
+    }
+
+    /// The Uncapped switch in effect: only in experimental mode (kept as set for when it's
+    /// on again).
+    pub fn uncapped_now(&self) -> bool {
+        self.experimental && self.uncapped
+    }
+
     /// Past the usual reach only in experimental mode (kept as set, for when it's on).
     fn within_reach(&self, mut o: ExportOptions) -> ExportOptions {
         if !self.experimental {
@@ -456,6 +490,8 @@ impl Config {
                 *v = v.clamp(-MOVE_USUAL, MOVE_USUAL);
             }
             o.jitter = o.jitter.min(JITTER_USUAL);
+            o.trails = o.trails.min(TRAILS_USUAL);
+            o.density = o.density.min(DENSITY_USUAL);
             o.zoom = o.zoom.clamp(-MOVE_USUAL, MOVE_USUAL);
         }
         o
@@ -594,6 +630,7 @@ impl Config {
                     ("live_colors", _) => c.live_colors = value == "true",
                     ("pause_blur", _) => c.pause_blur = value == "true",
                     ("focus_borders", _) => c.focus_borders = value == "true",
+                    ("uncapped", _) => c.uncapped = value == "true",
                     ("unfocused_brightness", Some(v)) => c.unfocused_brightness = v.clamp(0.0, 1.0),
                     ("video_force_wake", _) => c.video_force_wake = value == "true",
                     ("lock_screen", _) => c.lock_screen = value == "true",
@@ -848,6 +885,7 @@ pub fn toml_value(key: &str, v: f64) -> String {
         | "live_colors"
         | "pause_blur"
         | "focus_borders"
+        | "uncapped"
         | "video_force_wake"
         | "lock_screen"
         | "experimental" => (if v != 0.0 { "true" } else { "false" }).into(),
@@ -1075,6 +1113,28 @@ mod tests {
         assert_eq!(p.border, vec![[0x3e, 0xe8, 0xb0], [0x2f, 0xb4, 0xf5]]);
         assert_eq!(p.accent, [0x2f, 0xb4, 0xf5]);
         assert_eq!(c.palettes["1-b"].palette().unwrap().border.len(), 2);
+    }
+
+    #[test]
+    fn trails_and_density_reach_500_only_in_experimental_mode() {
+        let mut w = vec![];
+        let mut c = Config::parse("[0-a]\ntrails = 350\ndensity = 450\n[1-b]\ntrails = 0\n", &mut w);
+        assert_eq!(c.for_export("0-a").trails, 200.0, "200% outside experimental mode");
+        assert_eq!(c.for_export("0-a").density, 200.0, "density too");
+        assert_eq!(c.for_export("1-b").trails, 0.0, "0% is none");
+        assert_eq!(c.for_export("2-c").trails, -1.0, "the formation's own by default");
+        assert!(c.adds_trails("0-a") && !c.adds_trails("1-b") && !c.adds_trails("2-c"));
+        c.experimental = true;
+        assert_eq!(c.for_export("0-a").trails, 350.0, "kept as set, for experimental mode");
+        assert_eq!(c.for_export("0-a").density, 450.0);
+        let mut o = ExportOptions::default();
+        assert!(o.set("trails", 900.0) && o.set("density", 900.0));
+        assert_eq!((o.trails, o.density), (500.0, 500.0));
+        // Uncapped counts only in experimental mode, and is kept as set outside it.
+        let mut u = Config::parse("uncapped = true\n", &mut w);
+        assert!(u.uncapped && !u.uncapped_now());
+        u.experimental = true;
+        assert!(u.uncapped_now());
     }
 
     #[test]

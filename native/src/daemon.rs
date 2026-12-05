@@ -913,8 +913,12 @@ impl State {
         }
         // Constants of its own are compiled into a copy for this monitor (prepare_views,
         // before the next frame); the one it drew before is dropped there once unused.
+        let trails_before = self.config.adds_trails(&shown);
         self.live_screen.entry(layer).or_default().insert(key.to_string(), v);
         self.apply_overrides();
+        if self.config.adds_trails(&shown) != trails_before {
+            self.reload_formations();
+        }
         Ok(())
     }
 
@@ -1066,9 +1070,14 @@ impl State {
                     None => self.loaded.as_ref().and_then(|e| e.full),
                 };
                 let picture = full.map(|f| json!({ "full": f }));
+                // Whether its formation has trails of its own (the Trails slider's 100%).
+                let trails = match self.view_key(o) {
+                    Some((k, _)) => self.pinned.get(&k).is_some_and(|(_, e)| e.trails.is_some() && !e.trails_added),
+                    None => self.loaded.as_ref().is_some_and(|e| e.trails.is_some() && !e.trails_added),
+                };
                 json!({
                     "name": o, "formation": shown, "own": own.is_some(), "palette": palette,
-                    "options": options, "picture": picture,
+                    "options": options, "picture": picture, "trails": trails,
                     // Its drawing settings, and which of them (and of its formation's) are
                     // its own rather than shared.
                     "particle_shape": if self.square_for(o) { "square" } else { "circle" },
@@ -1403,6 +1412,16 @@ impl State {
     /// Performance mode with the wallpaper still moving: capped frame rate, fewer particles.
     pub fn performance_lite(&self) -> bool {
         self.performance && self.config.performance_motion
+    }
+
+    /// The screensaver's overlay draws on every display refresh only for the 0.2 s fade
+    /// back to work. The lock's "fade" is a 10 ms cut over the windows and then the
+    /// wallpaper as it is until the lock is up (up to 3 s), so it keeps the wallpaper's
+    /// frame rate (performance mode's included): at the display's, trails (Star Tunnel's
+    /// streaks) drew two to four times as densely for that moment, longer and running
+    /// together, as if there were more particles.
+    pub fn saver_at_full_rate(&self) -> bool {
+        matches!(self.saver, Some(Saver::Out { .. }))
     }
 
     /// Light performance mode's reductions (frame rate, particles, resolution) apply to the
@@ -1754,6 +1773,14 @@ impl State {
     fn thinned(&self, mut e: export::Export) -> export::Export {
         e.seed = self.seed;
         e.share = config::PARTICLES;
+        e.uncapped = self.config.uncapped_now();
+        // Trails for a formation without its own, once its Trails setting asks for them:
+        // its trails frames are made with it (see `Renderer`), so turning them on or off
+        // reloads it (`set_option`); moving the slider after that is live.
+        if e.trails.is_none() && self.config.adds_trails(&e.stem) {
+            e.trails = Some(export::ADDED_TRAILS);
+            e.trails_added = true;
+        }
         let r = self.config.for_export(&e.stem).density.max(100.0);
         e.count = e.at_resolution(r);
         e.count = e.thinned_count(e.share);
@@ -1979,6 +2006,7 @@ impl State {
                 "live_colors" => self.config.live_colors = *v != 0.0,
                 "pause_blur" => self.config.pause_blur = *v != 0.0,
                 "focus_borders" => self.config.focus_borders = *v != 0.0,
+                "uncapped" => self.config.uncapped = *v != 0.0,
                 "unfocused_brightness" => self.config.unfocused_brightness = *v,
                 "video_force_wake" => self.config.video_force_wake = *v != 0.0,
                 "lock_screen" => self.config.lock_screen = *v != 0.0,
@@ -3059,6 +3087,7 @@ impl State {
                 | "live_colors"
                 | "pause_blur"
                 | "focus_borders"
+                | "uncapped"
                 | "video_force_wake"
                 | "lock_screen"
                 | "performance_keep_moving",
@@ -3070,6 +3099,7 @@ impl State {
                 | "live_colors"
                 | "pause_blur"
                 | "focus_borders"
+                | "uncapped"
                 | "video_force_wake"
                 | "lock_screen"
                 | "performance_keep_moving",
@@ -3081,6 +3111,7 @@ impl State {
                 | "live_colors"
                 | "pause_blur"
                 | "focus_borders"
+                | "uncapped"
                 | "video_force_wake"
                 | "lock_screen"
                 | "performance_keep_moving",
@@ -3089,6 +3120,7 @@ impl State {
             _ => config::number(value).ok_or_else(|| format!("not a number: {}", value))?,
         };
         let consts_before = self.config.for_export(name).consts;
+        let trails_before = self.config.adds_trails(name);
         match key {
             "fps" | "performance_fps" if !(1.0..=240.0).contains(&v) => {
                 return Err(fps_range_error(key));
@@ -3110,6 +3142,7 @@ impl State {
             | "live_colors"
             | "pause_blur"
             | "focus_borders"
+            | "uncapped"
             | "video_force_wake"
             | "lock_screen"
             | "performance_keep_moving" => {
@@ -3167,8 +3200,9 @@ impl State {
             }
         }
         self.apply_overrides();
-        if self.config.for_export(name).consts != consts_before {
-            // Constants are compiled into the formation's shader.
+        if self.config.for_export(name).consts != consts_before || self.config.adds_trails(name) != trails_before {
+            // Constants are compiled into the formation's shader, and trails given to one
+            // without its own need their frames.
             self.reload_formations();
         }
         // The particle count sizes its buffers.
@@ -3539,6 +3573,7 @@ impl State {
             "live_colors_locked": self.performance,
             "pause_blur": self.config.pause_blur,
             "focus_borders": self.config.focus_borders,
+            "uncapped": self.config.uncapped,
             "unfocused_brightness": self.config.unfocused_brightness,
             "video_force_wake": self.config.video_force_wake,
             "media_playing": MediaWatch::get().playing(),
@@ -3575,6 +3610,8 @@ impl State {
             })).collect::<Vec<_>>(),
             // A picture's frames' resolution: the most its resolution reaches.
             "picture": self.loaded.as_ref().and_then(|e| e.full).map(|f| json!({"full": f})),
+            // The formation has trails of its own (`@trails`): the Trails slider's 100%.
+            "trails": self.loaded.as_ref().is_some_and(|e| e.trails.is_some() && !e.trails_added),
             "unsupported": self.unsupported.iter().map(|(f, e)| json!({"file": f, "reason": e})).collect::<Vec<_>>(),
             "options": options_json(&o),
         })
@@ -4319,7 +4356,7 @@ fn options_json(o: &ExportOptions) -> Value {
     json!({
         "brightness": o.brightness, "soften_highlights": o.highlights, "distance": o.distance, "zoom": o.zoom,
         "height": o.height, "orbit": o.orbit, "speed": o.speed, "consts": o.consts,
-        "density": o.density, "jitter": o.jitter,
+        "density": o.density, "jitter": o.jitter, "trails": o.trails,
         "move_x": o.shift[0], "move_y": o.shift[1],
         "camera_x": o.eye[0], "camera_y": o.eye[1], "camera_z": o.eye[2],
         "tilt": o.tilt.unwrap_or_else(|| crate::camera::Camera::tilt_of(o.distance, o.height)),
@@ -4483,6 +4520,61 @@ mod tests {
 
     /// Performance mode turns live colours off and keeps them from being changed; the
     /// setting itself is kept and comes back as it ends.
+    #[test]
+    fn trails_are_a_formation_setting_like_jitter() {
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        // Star Tunnel (trails of its own), then a formation without.
+        let mut seen = vec![];
+        for _ in 0..s.exports.len() {
+            let own = s.loaded.as_ref().is_some_and(|e| e.trails.is_some());
+            if !seen.contains(&own) {
+                seen.push(own);
+                let name = s.current_name();
+                let st = s.status();
+                assert_eq!(st["options"]["trails"], -1.0, "{name}: its own by default");
+                assert_eq!(st["trails"], own, "{name}: says whether it has trails of its own");
+                let st: Value = serde_json::from_str(&s.command("set trails 50")).unwrap();
+                assert_eq!(st["options"]["trails"], 50.0, "{}", st["options"]);
+                let e = s.loaded.as_ref().unwrap();
+                assert!(e.trails.is_some(), "{name}: every formation can have trails");
+                assert_eq!(e.trails_added, !own, "{name}: given to one without its own");
+                assert_eq!(st["trails"], own, "{name}: still its own trails only");
+                // Moving the slider on from there is drawn, not a reload.
+                let was = s.export_gen;
+                s.command("set trails 120");
+                assert_eq!(s.export_gen, was, "{name}: drawn, not compiled in");
+                let st: Value = serde_json::from_str(&s.command("set trails 300")).unwrap();
+                assert_eq!(st["options"]["trails"], 200.0, "200% outside experimental mode");
+                // Off again: a formation that was only given trails drops their frames.
+                s.command("set trails 0");
+                assert_eq!(s.loaded.as_ref().unwrap().trails.is_some(), own, "{name}");
+            }
+            s.command("next");
+        }
+        assert_eq!(seen.len(), 2, "formations with and without trails of their own");
+        let st: Value = serde_json::from_str(&s.command("set uncapped true")).unwrap();
+        assert_eq!(st["uncapped"], true, "the switch is a setting like any");
+        assert!(!s.config.uncapped_now(), "but only counts in experimental mode");
+    }
+
+    #[test]
+    fn the_lock_keeps_the_wallpapers_frame_rate() {
+        let Some((_tmp, mut s)) = theme_state() else {
+            return;
+        };
+        s.saver = Some(Saver::Lock { since: Instant::now() });
+        assert!(!s.saver_at_full_rate(), "the wallpaper's own rate while it locks");
+        s.set_performance(true);
+        s.saver = Some(Saver::Lock { since: Instant::now() });
+        assert!(s.config.performance_motion && !s.saver_at_full_rate(), "performance mode's rate while it locks");
+        s.saver = Some(Saver::Out { since: Instant::now(), from: 1.0 });
+        assert!(s.saver_at_full_rate(), "the 0.2 s fade back stays smooth");
+        s.saver = None;
+        assert!(!s.saver_at_full_rate());
+    }
+
     #[test]
     fn performance_mode_locks_live_colors_off() {
         let Some((_tmp, mut s)) = theme_state() else {

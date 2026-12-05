@@ -29,6 +29,12 @@ pub struct Export {
     pub file_count: u32,
     /// The share of its particles the daemon thinned it to (1: all).
     pub share: f64,
+    /// Its trails come from the Trails setting rather than its file: a formation without
+    /// trails of its own given some (`ADDED_TRAILS` at 100%).
+    pub trails_added: bool,
+    /// Experimental mode's Uncapped switch: density goes past `MAX_PARTICLES` and the
+    /// frame's work limit, as far as the GPU's memory goes (see `at_resolution`).
+    pub uncapped: bool,
     /// The file it came from (its stem, as the theme's settings name it), when one.
     pub stem: String,
     /// Its `seed`, 0 to 1 (the daemon picks one each time it's shown; 0 elsewhere).
@@ -508,6 +514,8 @@ fn load_native(
         count: h.count,
         file_count: h.count,
         share: 1.0,
+        uncapped: false,
+        trails_added: false,
         stem: String::new(),
         seed: 0.0,
         speed: h.speed,
@@ -706,6 +714,8 @@ fn load_page(html: &str, consts: &HashMap<String, f64>) -> Result<Export, Unsupp
         count,
         file_count: count,
         share: 1.0,
+        uncapped: false,
+        trails_added: false,
         stem: String::new(),
         seed: 0.0,
         speed: const_num(html, "SPEED_MULT").unwrap_or(1.0),
@@ -738,25 +748,40 @@ impl Export {
     /// The particles it runs with at `share` of them (the particles setting, performance
     /// mode).
     /// The particle count at `r` percent resolution (each way): the file's own count is
-    /// 100%, or for a picture its frames' resolution; never more than 4 times the count, or
-    /// what a picture's frames hold.
+    /// 100%, or for a picture its frames' resolution; up to 200% usually (4 times the
+    /// count) and 500% in experimental mode (25 times), or what a picture's frames hold.
     pub fn at_resolution(&self, r: f64) -> u32 {
         let r = if r.is_finite() {
-            r.clamp(25.0, 200.0) / 100.0
+            r.clamp(25.0, MAX_DENSITY) / 100.0
         } else {
             1.0
         };
         let file = self.file_count as f64;
         let (usual, most) = match self.full {
             Some(f) if f > 0.0 => (file * (100.0 / f).powi(2), file),
-            _ => (file, file * 4.0),
+            _ => (file, file * (MAX_DENSITY / 100.0).powi(2)),
         };
-        // Never more than its code's work allows (`wgsl::work::max_particles`).
+        // Never more than its code's work allows (`wgsl::work::max_particles`), and
+        // `MAX_PARTICLES`; uncapped, only `UNCAPPED_PARTICLES` past 200%.
         let cap = match self.compiled.max_particles {
             0 => MAX_PARTICLES,
             m => m.min(MAX_PARTICLES),
         };
-        ((usual * r * r).round().min(most) as u32).clamp(1, cap)
+        if self.uncapped && r > 2.0 {
+            let at_200 = ((usual * 4.0).round().min(most) as u32).clamp(1, cap);
+            return ((usual * r * r).round().min(most) as u32).clamp(at_200, UNCAPPED_PARTICLES);
+        }
+        let n = ((usual * r * r).round().min(most) as u32).clamp(1, cap);
+        if r <= 2.0 {
+            return n;
+        }
+        // Past 200% (experimental mode): the loop budget was set for 200%'s particles
+        // (see `with_overrides`), so only as many more as keep the frame's work within
+        // `MAX_FRAME_WORK` at that budget; a formation with loops may stop short of 500%.
+        let c = self.compiled.cost;
+        let each = c.once.saturating_add(c.per_iteration.saturating_mul(self.compiled.loop_budget as u64)).max(1);
+        let by_work = (crate::wgsl::work::MAX_FRAME_WORK / each).min(u32::MAX as u64) as u32;
+        n.min(by_work.max(((usual * 4.0).round().min(most) as u32).clamp(1, cap)))
     }
 
     /// The particles used at `r` percent resolution, with the `share` the formation was
@@ -786,6 +811,18 @@ fn thin(n: u32, picture: bool, share: f64) -> u32 {
 
 /// The most particles a formation is given, whatever its resolution.
 pub const MAX_PARTICLES: u32 = 2_000_000;
+
+/// The trails a formation without its own gets at 100% on the Trails slider: Star
+/// Tunnel's (`@trails 0.75`), a streak that fades in about half a second.
+pub const ADDED_TRAILS: f64 = 0.75;
+
+/// The most particles with experimental mode's Uncapped switch on: past this the
+/// particle buffers' sizes stop fitting the GPU's limits on any card.
+pub const UNCAPPED_PARTICLES: u32 = 50_000_000;
+
+/// Density's most, in percent each way: experimental mode's (usually 200,
+/// `config::DENSITY_USUAL`).
+pub const MAX_DENSITY: f64 = 500.0;
 
 /// The longest name a formation may have, so it fits on one line of the bar widget's list.
 pub const NAME_MAX: usize = 20;
@@ -1216,6 +1253,20 @@ mod tests {
                 assert_eq!(ex.compiled.loop_budget, wgsl::LOOP_BUDGET, "{}", name);
             }
         }
+    }
+
+    #[test]
+    fn experimental_density_reaches_500_and_uncapped_past_two_million() {
+        let mut ex = load("// @name T\n// @count 200000\ntarget.set(Math.sin(i), i, 0);\n", &HashMap::new()).unwrap();
+        let at_200 = ex.at_resolution(200.0);
+        assert_eq!(at_200, 800_000);
+        assert_eq!(ex.at_resolution(500.0), MAX_PARTICLES, "held to 2 million");
+        ex.uncapped = true;
+        assert_eq!(ex.at_resolution(200.0), at_200, "200% the same either way");
+        assert_eq!(ex.at_resolution(500.0), 5_000_000, "uncapped: 25 times the count");
+        // A small formation: 25 times its count at 500% either way.
+        let small = load("// @name S\n// @count 16000\ntarget.set(Math.sin(i), i, 0);\n", &HashMap::new()).unwrap();
+        assert_eq!(small.at_resolution(500.0), 400_000);
     }
 
     #[test]
