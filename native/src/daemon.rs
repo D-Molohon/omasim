@@ -399,7 +399,7 @@ pub struct State {
     /// its config).
     locked: bool,
     above_lock: Option<bool>,
-    /// The patched lock's surface is up (its omasim-lock-ready layer opened): see
+    /// The lock's surface is up (the plugin's omasim-lock-ready layer opened): see
     /// `lock_rule_wanted`. Cleared with `lock_field_seen`.
     lock_up: bool,
     /// Each screen makes a still of its frame for the lock (see `lock_still_wanted`):
@@ -417,8 +417,8 @@ pub struct State {
     /// wallpaper may go over the lock (see `sync_lock_screen`). Kept through blanking and
     /// monitors coming and going, until owe sees the screen unlocked.
     lock_field_seen: bool,
-    /// The shell's lock is Omasim's patched one, as last asked (it alone answers
-    /// `lock omasimBorder`), and when that was: see `lock_rule_wanted`.
+    /// The shell's lock is Omasim's plugin, as last asked (it alone answers
+    /// `omasim.lock borderOn`), and when that was: see `lock_rule_wanted`.
     lock_plugin_ok: bool,
     lock_plugin_asked: Option<Instant>,
     /// When the panel last opened (owe takes a moment to see the displays come on), and
@@ -1258,12 +1258,11 @@ impl State {
     /// that failed to load after an update) it never opens, so the wallpaper stays under
     /// the lock and its own password field shows: the lock never goes fieldless.
     fn sync_lock_screen(&mut self) {
-        // Every 5 s (a socket call; a restarted shell has forgotten), the patched lock is
-        // told Omasim draws the lock screen, so its own surface shows a plain background
-        // rather than its picture: Hyprland draws the first frame of a lock before the
-        // layers above it, and that frame showed the picture. It lapses 15 s after the
-        // last call, and `lock_screen` turned off says so at once. Only the patched lock
-        // answers the call, which also says whether the lock is it.
+        // Every 5 s (a socket call; a restarted shell has forgotten), the lock plugin is
+        // told Omasim draws the lock screen and the id its layers are named with, so it
+        // opens them. It lapses 15 s after the last call, and `lock_screen` turned off says
+        // so at once. Only Omasim's plugin answers the call (and only when Omarchy's lock
+        // in it has what its field reads), which also says whether the lock is it.
         //
         // Both calls go to their own threads (see `LockCalls`): the frame loop never waits
         // on the shell, which is busiest just as the lock is made, when it held a frame for
@@ -1291,12 +1290,12 @@ impl State {
         self.above_lock = Some(want);
     }
 
-    /// The wallpaper goes over the lock once the patched lock's surface is up, showing the
+    /// The wallpaper goes over the lock once the lock plugin says the lock's surface is up, showing the
     /// still of the wallpaper made as it locked (see `lock_still_wanted`). Not before:
     /// between the session locking and the lock surface's first frame, Hyprland draws the
     /// desktop without the layers lifted over the lock, so lifted early the wallpaper went
     /// missing for that frame (the background, or black, flashed); not lifted, it's drawn
-    /// as ever. A patched lock that never says it's up (an older patch) has it 1.5 s after
+    /// as ever. A plugin that never says it's up (an older one) has it 1.5 s after
     /// its field opened; a lock without that field (the stock one) never.
     ///
     /// Or as soon as the lock's fade covers the windows: the fade's overlay hides that
@@ -1328,7 +1327,7 @@ impl State {
         }
     }
 
-    /// The patched lock's surface is up: the wallpaper goes over it.
+    /// The lock's surface is up (the plugin's ready layer opened): the wallpaper goes over it.
     pub fn lock_surface_up(&mut self) {
         if self.lock_field_seen {
             self.lock_up = true;
@@ -1345,8 +1344,9 @@ impl State {
     /// Whether a screen, having made still `made` last, should make one of this frame for
     /// the lock, and its number. The field opens about half a second before the lock takes
     /// hold, and Hyprland draws the lock's first frame with only the lock surface (none of
-    /// the layers lifted above it): the patched lock shows this still there, so that frame
-    /// is the wallpaper as it was rather than a flash of the plain background. Asked for 2 s,
+    /// the layers lifted above it): the lock plugin shows this still on a layer its own
+    /// rule keeps over the lock from the start, so that frame is the wallpaper as it was
+    /// rather than a flash of the lock's own picture. Asked for 2 s,
     /// so a screen that comes back later doesn't make one for a lock long taken.
     ///
     /// The lock takes hold about 0.7 s after its field opens, and the wallpaper moves on
@@ -3663,7 +3663,7 @@ impl State {
             "video_force_wake": self.config.video_force_wake,
             "media_playing": MediaWatch::get().playing(),
             "lock_screen": self.config.lock_screen,
-            // The shell's lock is Omasim's patched one (omasim lock-screen on).
+            // The shell's lock is Omasim's plugin (omasim lock-screen on).
             "lock_plugin": self.lock_plugin_ok,
             // The daemon's own sandbox (wl.rs `confine`): "sockets and files" with a kernel
             // whose Landlock covers sockets, "files" with an older one, "no" without.
@@ -4312,7 +4312,7 @@ const LOCK_STILL_EVERY: Duration = Duration::from_millis(100);
 
 /// The lock screen's socket calls, made off the frame loop (see `State::sync_lock_screen`),
 /// each kind on its own thread so a slow shell never holds up the rule: Hyprland's
-/// above-lock rule, in the order asked; and the patched lock's `omasimDrawingAs`, whose
+/// above-lock rule, in the order asked; and the lock plugin's `drawingAs`, whose
 /// answer says the lock is Omasim's.
 struct LockCalls {
     drawing: std::sync::mpsc::Sender<&'static str>,
@@ -4333,10 +4333,9 @@ impl LockCalls {
             std::thread::spawn(move || {
                 let mut known = PluginOk::default();
                 for on in rx {
-                    // With the layer id: the lock names its layers with it. A lock patched
-                    // before ids doesn't know the call, and so isn't drawn on (its fixed
-                    // layer names aren't lifted any more).
-                    let answer = crate::colors::shell_answer(&["lock", "omasimDrawingAs", on, layer_id()]);
+                    // With the layer id: the plugin names its layers with it. 1.2.6's
+                    // patched lock doesn't answer on this target, and so isn't drawn on.
+                    let answer = crate::colors::shell_answer(&["omasim.lock", "drawingAs", on, layer_id()]);
                     ok.store(known.answer(answer), Ordering::Relaxed);
                 }
             });
@@ -4347,6 +4346,9 @@ impl LockCalls {
                     let op = crate::colors::HyprOp::LockRule { on: want, id: Some(layer_id().to_string()) };
                     if !crate::colors::hypr(&op) {
                         failed.store(true, Ordering::Relaxed);
+                    } else if want {
+                        // The wallpaper is over the lock: the lock's still layers can go.
+                        crate::colors::shell_call(&["omasim.lock", "lifted"]);
                     }
                 }
             });
@@ -4381,7 +4383,7 @@ fn fps_range_error(key: &str) -> String {
     format!("{} is from 1 to 240 (it's a cap: frames follow the display, so 60 Hz gives 60, 30, 20, 15 …)", key)
 }
 
-/// What the `omasimDrawing` answers say: the last real answer, so one the shell was too
+/// What the `drawingAs` answers say: the last real answer, so one the shell was too
 /// busy to give in time (it's busiest just as a lock is made) doesn't read as "not
 /// Omasim's lock"; two missed in a row (10 s: the shell gone) do.
 #[derive(Default)]
@@ -4471,20 +4473,31 @@ impl MediaWatch {
     }
 }
 
-/// The rule that lifts the wallpaper, and the patched lock's field and its backdrop, over
+/// The rule that lifts the wallpaper, and the lock plugin's field and its backdrop, over
 /// the lock: by their names with this daemon's layer id (`layer_id`) in them, so a program
 /// that doesn't know the id can't open a layer the rule lifts over the lock (to draw a
 /// lock screen of its own there). Off with no id: a namespace nothing has.
+///
+/// With it, a second rule, on whenever there's an id: the lock plugin's still layers,
+/// which show a still of the wallpaper only while a lock takes hold, over the lock from
+/// its first frame (lifted then, the wallpaper itself would go missing from the desktop
+/// Hyprland draws until that frame; the stills have nothing to lose there), until the
+/// wallpaper is lifted.
 pub fn lock_rule(on: bool, id: Option<&str>) -> String {
-    let ns = match id {
-        Some(id) => format!("^omasim-(lock-field-|lock-focus-)?{id}$"),
-        None => "^omasim-none$".into(),
+    let (ns, still) = match id {
+        Some(id) => (format!("^omasim-(lock-field-|lock-focus-)?{id}$"), format!("^omasim-lock-still-{id}$")),
+        None => ("^omasim-none$".into(), "^omasim-none$".into()),
     };
-    format!("hl.layer_rule({{ name = 'omasim-above-lock', enabled = {on}, match = {{ namespace = '{ns}' }}, above_lock = 1 }})")
+    let has_id = id.is_some();
+    // `eval` puts `return` before its code: two statements go in a function called at once.
+    format!(
+        "(function() hl.layer_rule({{ name = 'omasim-above-lock', enabled = {on}, match = {{ namespace = '{ns}' }}, above_lock = 1 }}) \
+         hl.layer_rule({{ name = 'omasim-lock-still', enabled = {has_id}, match = {{ namespace = '{still}' }}, above_lock = 1 }}) end)()"
+    )
 }
 
 /// This daemon's layer id: a random UUID, new at each start, in the names of its layers
-/// (`omasim-ID`) and of the patched lock's (told it with `omasimDrawingAs`), and nowhere
+/// (`omasim-ID`) and of the lock plugin's (told it with `drawingAs`), and nowhere
 /// else but the lock rule. A sandboxed app with a Wayland connection can't learn it.
 pub fn layer_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -4569,7 +4582,7 @@ fn write_bmp(mut out: impl std::io::Write, bgra: &[u8], w: u32, h: u32) -> std::
     out.flush()
 }
 
-/// Where the lock's stills go: `$XDG_RUNTIME_DIR/omasim` (the patched lock takes them only
+/// Where the lock's stills go: `$XDG_RUNTIME_DIR/omasim` (the lock plugin takes them only
 /// from there), made 0700 if it isn't there, and used only if it's this user's alone: a
 /// link, someone else's folder or one others can reach is refused.
 fn lock_still_dir() -> Option<std::path::PathBuf> {
@@ -4584,7 +4597,7 @@ fn lock_still_dir() -> Option<std::path::PathBuf> {
 }
 
 /// Writes a screen's lock still (BGRA8, see `State::lock_still_wanted`) to the session's
-/// runtime folder and hands it to the patched lock. Runs on its own thread.
+/// runtime folder and hands it to the lock plugin. Runs on its own thread.
 pub fn send_lock_still(screen: &str, seq: u64, px: &[u8], w: u32, h: u32) {
     use std::os::unix::fs::OpenOptionsExt;
     let Some(dir) = lock_still_dir() else {
@@ -4622,7 +4635,7 @@ pub fn send_lock_still(screen: &str, seq: u64, px: &[u8], w: u32, h: u32) {
         });
     if written {
         let url = format!("file://{}?v={}", path.display(), seq);
-        crate::colors::shell_call(&["lock", "omasimStill", screen, &url]);
+        crate::colors::shell_call(&["omasim.lock", "still", screen, &url]);
     } else {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -4944,7 +4957,7 @@ mod tests {
         assert!(!s.lock_rule_wanted(), "unlocked: the rule must be off (saver still Lock: {:?})", s.saver);
     }
 
-    /// One timed-out `omasimDrawing` answer keeps the last good one, so the lock
+    /// One timed-out `drawingAs` answer keeps the last good one, so the lock
     /// still fades and makes stills; two missed in a row, or a real "no", don't.
     #[test]
     fn one_slow_shell_answer_keeps_the_lock_handling() {
@@ -4956,7 +4969,7 @@ mod tests {
             std::thread::sleep(Duration::from_secs(3));
             drop(c);
         });
-        let answer = crate::colors::shell_answer_at(&sock, &["lock", "omasimDrawing", "1"]);
+        let answer = crate::colors::shell_answer_at(&sock, &["omasim.lock", "stopDrawing"]);
         h.join().unwrap();
         assert_eq!(answer, None, "timed out: no answer, not a no");
         let mut known = PluginOk::default();
@@ -5661,11 +5674,11 @@ mod tests {
         // Up, with no field seen (a stray layer): nothing.
         s.lock_surface_up();
         assert!(!s.lock_rule_wanted());
-        // A patched lock too old to say it's up: 1.5 s after its field opened.
+        // A lock plugin too old to say it's up: 1.5 s after its field opened.
         s.lock_panel_changed(true);
         assert!(!s.lock_rule_wanted());
         s.lock_woke = Some(Instant::now() - Duration::from_secs(2));
-        assert!(s.lock_rule_wanted(), "an older patch still gets the wallpaper");
+        assert!(s.lock_rule_wanted(), "an older plugin still gets the wallpaper");
         s.config.lock_screen = false;
         assert!(!s.lock_rule_wanted(), "lock_screen off: never");
     }

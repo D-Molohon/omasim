@@ -21,7 +21,7 @@
 //! fit (up to four stops along one of four directions; see `fit_keeping`) runs on the lock
 //! screen's password field instead, kept vivid (never darker than
 //! the plugin takes) so the field always stands out, and goes straight to the lock screen
-//! plugin over the shell's own socket (`lock omasimBorder "#rrggbb ... 90deg"`) when it
+//! plugin over the shell's own socket (`omasim.lock borderOn SCREEN "#rrggbb ... 90deg"`) when it
 //! changes, and at least once a second. No file: nothing on disk for another program to
 //! swap or grow under the lock screen. The plugin checks every value, and returns to the
 //! theme's border on unlocking or when the calls stop.
@@ -1151,18 +1151,18 @@ fn palette_prop(p: &crate::colors::Palette) -> Option<String> {
 /// One call per reading, changed or not: the plugin goes back to the theme's border
 /// when they stop. Runs on the border thread; the socket call gives up after 2 s.
 /// Each screen's field takes its own screen's colours: with one border for every
-/// screen, the fields took each screen's in turn. A lock patched before that takes one.
+/// screen, the fields took each screen's in turn. The plugin takes both.
 fn send_lock_border(screen: &str, line: &str) {
-    if !crate::colors::shell_call(&["lock", "omasimBorderOn", screen, line]) {
-        crate::colors::shell_call(&["lock", "omasimBorder", line]);
+    if !crate::colors::shell_call(&["omasim.lock", "borderOn", screen, line]) {
+        crate::colors::shell_call(&["omasim.lock", "border", line]);
     }
 }
 
 /// The lock screen's field back to the theme's border (Omasim stopping).
 pub fn clear_lock_border() {
-    crate::colors::shell_call(&["lock", "omasimBorder", ""]);
+    crate::colors::shell_call(&["omasim.lock", "border", ""]);
     // Omasim no longer draws: the lock shows its picture, the desktop its background.
-    crate::colors::shell_call(&["lock", "omasimDrawing", "0"]);
+    crate::colors::shell_call(&["omasim.lock", "stopDrawing"]);
 }
 
 /// Hyprland's global gradient for a colour option, as `set_prop` takes it.

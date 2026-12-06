@@ -1,6 +1,6 @@
 pkgname=omasim
-pkgver=1.2.6
-pkgrel=3
+pkgver=1.2.7
+pkgrel=1
 pkgdesc='Live particle formations as the Omarchy wallpaper and screensaver, drawn natively with Vulkan'
 arch=('x86_64' 'aarch64')
 url='https://github.com/D-Molohon/omasim'
@@ -10,8 +10,7 @@ license=('MIT')
 # ffmpeg converts videos into formations; it's the system's own, so its version is a
 # floor (the oldest tested) rather than an exact pin, which would hold back the rest of
 # the system's upgrades. `omasim version` shows what was built and what is found.
-# patch applies Omasim's change to Omarchy's lock (omasim lock-screen on).
-depends=('vulkan-icd-loader' 'wayland' 'jq' 'owe' 'wl-clipboard' 'ffmpeg>=2:9.0' 'patch')
+depends=('vulkan-icd-loader' 'wayland' 'jq' 'owe' 'wl-clipboard' 'ffmpeg>=2:9.0')
 makedepends=()
 # A release Rust build carries no debug info, so a -debug package would be empty.
 options=('!debug')
@@ -28,9 +27,9 @@ package() {
   cd "$startdir/.."
   install -Dm755 "${CARGO_TARGET_DIR:-native/target}/release/omasim" "$pkgdir/usr/bin/omasim"
   install -Dm755 extras/omasim-screensaver "$pkgdir/usr/bin/omasim-screensaver"
-  # The live lock screen, opt-in: omasim lock-screen on (a patch for Omarchy's lock).
+  # The live lock screen, opt-in: omasim lock-screen on (a plugin that loads Omarchy's lock unchanged).
   install -Dm755 extras/omasim-lock-screen "$pkgdir/usr/bin/omasim-lock-screen"
-  install -Dm644 extras/omarchy-lock/omasim-lock.patch "$pkgdir/usr/share/omasim/omarchy-lock/omasim-lock.patch"
+  install -Dm644 -t "$pkgdir/usr/share/omasim/omarchy-lock" extras/omarchy-lock/Service.qml extras/omarchy-lock/FieldView.qml
   install -Dm644 extras/omasim.service "$pkgdir/usr/lib/systemd/user/omasim.service"
   # Brings the lock screen back if Hyprland drops it while locked (on with lock-screen on).
   install -Dm755 extras/omasim-lock-guard "$pkgdir/usr/bin/omasim-lock-guard"

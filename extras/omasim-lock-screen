@@ -2,44 +2,47 @@
 # Omasim's live lock screen, an opt-in extra: the wallpaper's simulation keeps running on
 # the lock screen, under a password field that goes above it.
 #
-#   omasim-lock-screen on      clone Omarchy's lock, patch it, switch to it, turn it on
+#   omasim-lock-screen on      put Omasim's lock plugin in place of Omarchy's lock, turn it on
 #   omasim-lock-screen off     back to Omarchy's own lock
-#   omasim-lock-screen check   after an Omarchy update or at boot: rebuild the patched
-#                              lock if Omarchy's changed, or fall back to Omarchy's own
+#   omasim-lock-screen check   after an update or at boot: refresh the plugin after an
+#                              Omasim update, or fall back to Omarchy's own lock
 #   omasim-lock-screen status
 #
-# The patched lock is a clone of Omarchy's (omarchy plugin clone omarchy.lock) with
-# extras/omarchy-lock/omasim-lock.patch applied. The lock surface's own field still takes
-# the keyboard and does the authentication; the patch adds a mirror of it on its own
-# layer (omasim-lock-field-ID, with Omasim's random layer id), which Omasim lifts above
-# the lock with the wallpaper.
+# The plugin (omasim.lock, from extras/omarchy-lock) stands in for Omarchy's lock the way
+# `omarchy plugin clone omarchy.lock` would, but holds no copy of it: its Service.qml
+# loads Omarchy's lock unchanged from the shell's folder and adds Omasim's layers beside
+# it (a mirror of the password field, named with Omasim's random layer id, which Omasim
+# lifts above the lock with the wallpaper). The lock's own field still takes the keyboard
+# and does the authentication. So an Omarchy update changes the lock under it as it would
+# Omarchy's own, with nothing to rebuild.
 #
-# It fails safe everywhere: a patch that doesn't fit this Omarchy, a clone that doesn't
-# load, or anything unexpected puts Omarchy's own lock back and lock_screen off. And the
-# daemon lifts the wallpaper over the lock only once the field layer has opened, so even
-# a lock that broke some other way keeps its own password field.
+# It fails safe everywhere: a plugin that doesn't load, a lock that no longer has what
+# Omasim's field reads, or anything unexpected puts Omarchy's own lock back and
+# lock_screen off. And the daemon lifts the wallpaper over the lock only once the field
+# layer has opened, so even a lock that broke some other way keeps its own password field.
 set -uo pipefail
 
-# The package's own patch, never another chosen through the environment: it changes the
-# lock screen's code.
+# The package's own plugin files, never others chosen through the environment: they're
+# the lock screen's code.
 SHARE=/usr/share/omasim
-PATCH="$SHARE/omarchy-lock/omasim-lock.patch"
+FILES="$SHARE/omarchy-lock"
+OWN=(Service.qml FieldView.qml)
 STOCK=/usr/share/omarchy/shell/plugins/lock
 PLUGINS="$HOME/.config/omarchy/plugins"
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/omasim/config.toml"
 HOOKS="$HOME/.config/omarchy/hooks"
-MARK=.omasim-lock          # in the clone: the stock files' sums it was patched from
+MARK=.omasim-lock          # in the plugin: the sums of the files it was made from
 NAME=omasim-lock           # the hooks' file name
-ID=omasim.lock             # the patched lock's plugin id (and its folder's name)
+ID=omasim.lock             # Omasim's lock plugin's id (and its folder's name)
 
 say() { echo "omasim-lock-screen: $*"; }
 fail() { say "$*" >&2; exit 1; }
 notify() { command -v notify-send >/dev/null && notify-send -a Omasim "Omasim lock screen" "$1" 2>/dev/null; true; }
-# What a clone was built from: Omarchy's lock files and the patch. Either changing (an
-# Omarchy or an Omasim update) means a rebuild.
-# Every file of Omarchy's lock counts, not only the patched ones: a fix anywhere in it
-# (the fingerprint flow, its scripts) rebuilds the clone.
-stock_sums() { (cd "$STOCK" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum); sha256sum <"$PATCH" | sed 's/-$/patch/'; }
+# What the plugin was made from: Omasim's plugin files and Omarchy's lock manifest (whose
+# id, capabilities and entry point the plugin's manifest takes). Either changing (an
+# Omasim update, or an Omarchy one that changes what a lock plugin declares) means making
+# it again. The rest of Omarchy's lock isn't copied, so it doesn't count.
+stock_sums() { (cd "$FILES" && sha256sum -- "${OWN[@]}"); sha256sum <"$STOCK/manifest.json" | sed 's/-$/manifest.json/'; }
 
 # The clone of Omarchy's lock that matters, if any: its folder. The enabled one (the
 # shell's plugins in shell.json), else Omasim's own. A disabled clone of someone else's
@@ -79,18 +82,21 @@ set_lock_screen() {
   omasim set lock_screen "$v" >/dev/null 2>&1 || true
 }
 
-# The shell's lock answers the patch's own IPC call: the clone loaded. (Omarchy's own
-# lock has no such call.) Waits up to $1 seconds for the shell: at boot it can be slow.
-lock_alive() {
-  local end=$((SECONDS + ${1:-15}))
+# What Omasim's lock plugin says of itself (its omasim.lock `alive` call): "ok" (it loaded
+# Omarchy's lock, which has everything Omasim's field reads), "stock" (Omarchy's lock
+# loaded but lacks some of it: the lock works, Omasim's part is off), "no-lock" (Omarchy's
+# lock didn't load), or nothing (the plugin isn't loaded). Waits up to $1 seconds for an
+# answer: at boot the shell can be slow.
+lock_answer() {
+  local end=$((SECONDS + ${1:-15})) a
   while true; do
-    # A border for no screen: answered only by the patched lock, and changes nothing
-    # (an empty omasimBorder would reset the live border on every screen).
-    [[ $(OMARCHY_SHELL_IPC_TIMEOUT=1s timeout 5 omarchy-shell lock omasimBorderOn "" "" 2>/dev/null) == theme ]] && return 0
+    a=$(OMARCHY_SHELL_IPC_TIMEOUT=1s timeout 5 omarchy-shell omasim.lock alive 2>/dev/null)
+    [[ -n $a ]] && { echo "$a"; return 0; }
     ((SECONDS < end)) || return 1
     sleep 0.5
   done
 }
+lock_alive() { [[ $(lock_answer "$@") == ok ]]; }
 
 # Back to Omarchy's own lock: disabling a clone restores the plugin it was cloned from.
 restore_stock() {
@@ -107,35 +113,29 @@ restore_stock() {
 }
 
 build_clone() {
-  [[ -f $PATCH ]] || fail "no patch at $PATCH (is Omasim installed?)"
-  [[ -d $STOCK ]] || fail "no Omarchy lock at $STOCK"
-  # A fit is checked on a copy first: nothing changes for a patch that doesn't.
-  local try
-  try=$(mktemp -d) || return 1
-  cp -a "$STOCK/." "$try/"
-  if ! (cd "$try" && patch -p1 -F0 --dry-run -s <"$PATCH" >/dev/null); then
-    rm -rf "$try"
-    return 2
-  fi
-  rm -rf "$try"
-  # A clone as `omarchy plugin clone omarchy.lock` makes one (the same manifest changes),
-  # under Omasim's own id rather than one named after the user, patched before it's put
-  # in place. Enabling it switches Omarchy's lock off and notes that disabling it should
-  # switch Omarchy's back on (cloneSourceRestores).
+  local f
+  for f in "${OWN[@]}"; do
+    [[ -f $FILES/$f ]] || fail "no $FILES/$f (is Omasim installed?)"
+  done
+  [[ -f $STOCK/manifest.json && -f $STOCK/Service.qml ]] || fail "no Omarchy lock at $STOCK"
+  # A plugin as `omarchy plugin clone omarchy.lock` makes one (the same manifest changes),
+  # under Omasim's own id rather than one named after the user, with Omasim's files in
+  # place of the lock's. Enabling it switches Omarchy's lock off and notes that disabling
+  # it should switch Omarchy's back on (cloneSourceRestores).
   local dir="$PLUGINS/$ID" stage
   [[ ! -e $dir && ! -L $dir ]] || fail "$dir is in the way: move it aside (or remove it) and run this again"
   mkdir -p "$PLUGINS"
   stage=$(mktemp -d "$PLUGINS/.omasim-lock.XXXXXX") || return 1
-  cp -aL "$STOCK/." "$stage/"
-  if ! (cd "$stage" && patch -p1 -F0 -s --no-backup-if-mismatch <"$PATCH" >/dev/null); then
-    rm -rf "$stage"
-    return 2
-  fi
+  for f in "${OWN[@]}"; do
+    install -m644 -- "$FILES/$f" "$stage/$f" || { rm -rf -- "$stage"; return 1; }
+  done
+  # The manifest's entry point is Service.qml, as Omarchy's is: checked, not assumed.
+  [[ $(jq -r '.entryPoints.service // empty' "$STOCK/manifest.json") == Service.qml ]] || { rm -rf -- "$stage"; return 5; }
   jq --arg id "$ID" '
       .id = $id | .name = "Omasim Lock Screen" |
       .omarchy = ((if (.omarchy | type) == "object" then .omarchy else {} end) + { clonedFrom: "omarchy.lock" }) |
       del(.omarchy.clonePaths)
-    ' "$stage/manifest.json" >"$stage/manifest.json.tmp" && mv "$stage/manifest.json.tmp" "$stage/manifest.json"
+    ' "$STOCK/manifest.json" >"$stage/manifest.json" || { rm -rf -- "$stage"; return 1; }
   stock_sums >"$stage/$MARK"
   still_unlocked
   mv -T -- "$stage" "$dir" || { rm -rf -- "$stage"; return 1; }
@@ -149,7 +149,11 @@ build_clone() {
   done
   ((enabled)) || return 4
   omarchy restart shell >/dev/null 2>&1
-  lock_alive || return 3
+  case $(lock_answer) in
+  ok) return 0 ;;
+  stock) return 5 ;;
+  *) return 3 ;;
+  esac
 }
 
 install_hooks() {
@@ -161,7 +165,7 @@ install_hooks() {
     # removes itself, rather than leave a copy of the lock that never gets Omarchy's fixes.
     cat >"$HOOKS/$h.d/$NAME" <<'HOOK'
 #!/bin/sh
-# Omasim: rebuild its lock screen if Omarchy's lock changed, or fall back to it.
+# Omasim: refresh its lock screen plugin after an update, or fall back to Omarchy's lock.
 command -v omasim-lock-screen >/dev/null 2>&1 && exec omasim-lock-screen check
 # Omasim is gone but its lock screen was left on: Omarchy's own lock back.
 d="$HOME/.config/omarchy/plugins/omasim.lock"
@@ -183,8 +187,8 @@ remove_hooks() { rm -f "$HOOKS/post-update.d/$NAME" "$HOOKS/post-boot.d/$NAME"; 
 # Omarchy's own lock just the same.
 guard() { systemctl --user "$1" --now omasim-lock-guard.service >/dev/null 2>&1; }
 
-# The session is locked (or locking). The patched lock is never swapped then: removing or
-# rebuilding the clone destroys the live lock with it, which leaves the session behind
+# The session is locked (or locking). The lock plugin is never swapped then: removing or
+# remaking it destroys the live lock with it, which leaves the session behind
 # Hyprland's failsafe screen with nowhere to type a password (2026-12-03, on the desktop).
 # Only a definite "unlocked" lets on/off/check go ahead: the shell's lock not saying
 # "true", and Hyprland saying unlocked (its helper exits 0 locked, 1 unlocked, 2 can't
@@ -245,10 +249,10 @@ on)
     build_clone
     case $? in
     0) ;;
-    2) restore_stock; v=$(pacman -Q omarchy 2>/dev/null); fail "the patch doesn't fit this Omarchy's lock${v:+ ($v)}: Omarchy's own lock stays" ;;
-    3) restore_stock; fail "the patched lock didn't load: Omarchy's own lock is back" ;;
-    4) restore_stock; fail "Omarchy wouldn't enable the patched lock (omarchy-plugin-enable $ID): Omarchy's own lock is back" ;;
-    *) restore_stock; fail "couldn't install the patched lock: Omarchy's own lock is back" ;;
+    5) restore_stock; v=$(pacman -Q omarchy 2>/dev/null); fail "this Omarchy's lock${v:+ ($v)} doesn't have what Omasim's field reads: Omarchy's own lock stays" ;;
+    3) restore_stock; fail "Omasim's lock plugin didn't load: Omarchy's own lock is back" ;;
+    4) restore_stock; fail "Omarchy wouldn't enable Omasim's lock plugin (omarchy-plugin-enable $ID): Omarchy's own lock is back" ;;
+    *) restore_stock; fail "couldn't install Omasim's lock plugin: Omarchy's own lock is back" ;;
     esac
   fi
   install_hooks
@@ -273,25 +277,33 @@ check)
   was=$(awk -F'=' '/^[[:space:]]*lock_screen[[:space:]]*=/ { gsub(/[[:space:]"]/, "", $2); print $2; exit }' "$CONFIG" 2>/dev/null)
   [[ $was == true ]] || was=false
   if [[ $(stock_sums) != "$(cat "$dir/$MARK")" || $(clone_id "$dir") != "$ID" ]]; then
-    # Omarchy updated its lock: a fresh clone of the new one, patched, or the stock one.
+    # Omasim was updated (or Omarchy's lock manifest changed, or the plugin is the 1.2.6
+    # kind, a patched copy of the lock): made again from this Omasim's files.
     restore_stock
     build_clone
     case $? in
-    0) set_lock_screen "$was"; say "rebuilt on the updated lock" ;;
-    2) restore_stock
-       notify "Omarchy's lock screen changed and Omasim's patch no longer fits it, so Omarchy's own lock is back. An Omasim update will bring it back."
-       fail "Omarchy's lock changed and the patch doesn't fit: Omarchy's own lock is back" ;;
+    0) set_lock_screen "$was"; say "made again from this Omasim" ;;
+    5) restore_stock
+       notify "Omarchy's lock screen changed and no longer has what Omasim's password field needs, so Omarchy's own lock is back. An Omasim update will bring it back."
+       fail "Omarchy's lock changed and lacks what Omasim's field reads: Omarchy's own lock is back" ;;
     *) restore_stock
        notify "Omasim's rebuilt lock screen didn't load, so Omarchy's own lock is back. omasim lock-screen on tries again."
        fail "the rebuilt lock didn't load or couldn't be enabled: Omarchy's own lock is back (omasim lock-screen on tries again)" ;;
     esac
-  elif ! lock_alive 60; then
+  elif ! answer=$(lock_answer 60) || [[ $answer != ok ]]; then
+    if [[ $answer == stock ]]; then
+      # Omarchy updated its lock and it no longer has what Omasim's field reads: the lock
+      # works, without Omasim's part, so Omarchy's own lock is put back as it is.
+      restore_stock
+      notify "Omarchy's lock screen changed and no longer has what Omasim's password field needs, so Omarchy's own lock is back. An Omasim update will bring it back."
+      fail "Omarchy's lock changed and lacks what Omasim's field reads: Omarchy's own lock is back"
+    fi
     if omarchy-shell shell ping >/dev/null 2>&1; then
       # The shell is up and the lock isn't answering: broken, and with Omarchy's lock
       # switched off there'd be no lock screen at all.
       restore_stock
       notify "Omasim's lock screen didn't load, so Omarchy's own lock is back."
-      fail "the patched lock isn't answering: Omarchy's own lock is back"
+      fail "Omasim's lock plugin isn't answering (${answer:-no answer}): Omarchy's own lock is back"
     fi
     # The shell itself isn't up yet (a slow start): nothing is thrown away.
     notify "The shell hadn't started a minute after boot, so Omasim couldn't check its lock screen. Run omasim lock-screen status once it's up."
@@ -301,8 +313,14 @@ check)
 status)
   if dir=$(clone_dir) && ours "$dir"; then
     echo "installed: $(clone_id "$dir") ($dir)"
-    [[ $(stock_sums) == "$(cat "$dir/$MARK")" ]] && echo "base: matches Omarchy's lock and this Omasim" || echo "base: Omarchy's lock or Omasim's patch has changed (run: omasim lock-screen check)"
-    lock_alive 2 && echo "loaded: yes" || echo "loaded: no"
+    [[ $(stock_sums) == "$(cat "$dir/$MARK")" ]] && echo "base: made from this Omasim" || echo "base: made from another Omasim (run: omasim lock-screen check)"
+    a=$(lock_answer 2)
+    case $a in
+    ok) echo "loaded: yes" ;;
+    stock) echo "loaded: Omarchy's lock only (it lacks what Omasim's field reads)" ;;
+    no-lock) echo "loaded: no (Omarchy's lock didn't load in it)" ;;
+    *) echo "loaded: no" ;;
+    esac
   elif dir=$(clone_dir); then
     echo "not installed: the lock screen is $(clone_id "$dir") ($dir), a clone Omasim didn't make"
   else

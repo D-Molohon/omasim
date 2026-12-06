@@ -245,36 +245,37 @@ password field over it, on every monitor (or set it up along with everything els
 `omasim init omasim --lock-screen`, or the **Live lock screen** switch in the panel's
 **System** group). It's off until you turn it on, because it changes
 the lock that guards your session: `omasim init` ends by saying which lock screen is in
-use. It copies Omarchy's own lock into a plugin
-of its own (`omasim.lock`, made the way `omarchy plugin clone` makes one) and applies a
-small patch to the copy
-(`/usr/share/omasim/omarchy-lock/omasim-lock.patch`): the lock surface still takes the
-keyboard and checks the password, and the patch adds a mirror of its field on a layer
-of its own, which Omasim lifts above the lock along with the wallpaper. Before the
-displays blank the lock waits a minute instead of 5 s, so the wallpaper is there to see,
-and the field shows on a key press or mouse move, in its own screen's live colours.
+use. It puts a plugin of its own (`omasim.lock`, from `/usr/share/omasim/omarchy-lock`)
+in place of Omarchy's lock, the way `omarchy plugin clone` does, but the plugin holds no
+copy of the lock: it loads Omarchy's lock unchanged from the shell's own folder and adds
+Omasim's layers beside it. The lock still takes the keyboard and checks the password; the
+plugin adds a mirror of its field on a layer of its own, which Omasim lifts above the
+lock along with the wallpaper. So an Omarchy update changes the lock as it would
+Omarchy's own, with nothing for Omasim to rebuild. Before the displays blank the lock
+waits a minute instead of 5 s, so the wallpaper is there to see, and the field shows on a
+key press or mouse move, in its own screen's live colours.
 `omasim lock-screen off` puts Omarchy's own lock back; `status` says what's installed.
 
 Locking shows no flash: as the lock is asked for, the wallpaper covers the windows (a
 10 ms cut), each screen saves a still of its current frame every 100 ms until the lock
-is up (in `$XDG_RUNTIME_DIR/omasim`, readable only by you), the lock's first frame shows
-it, and the live wallpaper goes over the lock as soon as the lock is up. (Lifted any earlier,
-Hyprland leaves it out of the frames before the lock's first, and the plain background
-showed for a moment.)
+is up (in `$XDG_RUNTIME_DIR/omasim`, readable only by you), a layer of the plugin's shows
+it over the lock from the lock's first frame, and the live wallpaper goes over the lock as
+soon as the lock is up. (Lifted any earlier, Hyprland leaves it out of the frames before
+the lock's first, and the plain background showed for a moment.)
 
 It fails safe:
 
-- A patch that doesn't fit your Omarchy's lock, or a patched lock that doesn't load,
+- A plugin that doesn't load, or an Omarchy lock that no longer has what Omasim's field
+  reads (the plugin checks as it loads, and then leaves the lock as Omarchy made it),
   leaves (or puts back) Omarchy's own lock, with `lock_screen` off.
 - After every Omarchy update and at boot (Omarchy's `post-update` and `post-boot` hooks),
-  `omasim lock-screen check` rebuilds the copy from Omarchy's updated lock, or falls back
-  to Omarchy's own and tells you.
-- Omasim lifts the wallpaper over the lock only once the patched lock says it's up (or
+  `omasim lock-screen check` makes sure the plugin loaded and still fits, makes it again
+  after an Omasim update, or falls back to Omarchy's own and tells you.
+- Omasim lifts the wallpaper over the lock only once the plugin says the lock is up (or
   its field's layer has been open 1.5 s), so a lock without it (Omarchy's own, or one
-  broken some other way) always keeps its own password field visible. The patched
-  lock's own field shows too once woken, so it's never left without one even if
-  Hyprland drops Omasim's rule. If Omasim stops, the lock shows its own picture again
-  within 15 s.
+  broken some other way) always keeps its own password field visible. The still over the
+  lock goes as soon as the wallpaper is lifted, and 1.5 s after the lock is up whatever
+  happens. If Omasim stops, the lock is Omarchy's as it is again within 15 s.
 - `on`, `off` and `check` never change the lock screen while the session is locked, or
   when Hyprland or the shell can't say whether it is (swapping it then would take the
   lock away): they say so, and you run them again once unlocked. Hooks that run `check`
@@ -501,8 +502,8 @@ built-in theme, Omarchy lays that folder over it) and they start straight away, 
 a still image rendered for it. Add more with **Import from clipboard** in the formations
 list or `omasim import FILE`.
 
-The package needs Vulkan, Wayland, `owe` (part of Omarchy), `jq`, `wl-clipboard`, `patch`
-(for the lock screen) and ffmpeg 9.0 or newer (for videos).
+The package needs Vulkan, Wayland, `owe` (part of Omarchy), `jq`, `wl-clipboard` and
+ffmpeg 9.0 or newer (for videos).
 
 `omasim init` also makes it the screensaver while a live theme is on: it copies Omarchy's
 idle plugin (`omarchy plugin clone omarchy.idle`, Omarchy's way of customising a built-in
@@ -623,8 +624,8 @@ says it's untested.
   The socket rules need a kernel with Landlock 9 (`omasim status` and the daemon's log
   say when it's older): an older kernel confines file writes only.
 - **Only Omasim's own layers go over the lock.** Hyprland's `above_lock` rule matches
-  layer names carrying a random id the daemon makes at each start and tells only the
-  patched lock, so an app with a Wayland connection (a sandboxed one included) can't open
+  layer names carrying a random id the daemon makes at each start and tells only its
+  lock plugin, so an app with a Wayland connection (a sandboxed one included) can't open
   a layer that shows over the lock screen.
 
 ### Supply chain

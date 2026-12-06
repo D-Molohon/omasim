@@ -1,6 +1,6 @@
 [package]
 name = "omasim"
-version = "1.2.6"
+version = "1.2.7"
 edition = "2024"
 # The oldest Rust it is built and tested with (Arch's rust package at release time).
 rust-version = "1.99"

@@ -516,7 +516,7 @@ mod tests {
         assert!(refused(&ask(json!({"op": "hypr_query", "what": "keyword exec-once x"}))));
         assert!(refused(&ask(json!({"op": "hypr_query", "what": "getoption a;b"}))));
         assert!(refused(&ask(json!({"op": "shell", "fields": ["shell", "run", "x"]}))));
-        assert!(refused(&ask(json!({"op": "shell", "fields": ["lock", "omasimDrawingAs", "1", "not-an-id"]}))));
+        assert!(refused(&ask(json!({"op": "shell", "fields": ["omasim.lock", "drawingAs", "1", "not-an-id"]}))));
         assert!(refused(&ask(json!({"op": "write", "path": "/etc/passwd"}))));
         assert!(refused(&ask(json!({"op": "trash", "paths": ["/home/x/.bashrc"]}))));
         assert!(refused(&ask(json!({"op": "set_background", "path": "/tmp/x.png"}))));

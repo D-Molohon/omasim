@@ -526,8 +526,8 @@ pub(crate) fn shell_answer(fields: &[&str]) -> Option<bool> {
     shell_answer_at(&shell_socket()?, fields)
 }
 
-/// The shell calls Omasim makes, and nothing else: the theme's colours, and the patched
-/// lock's own calls (see extras/omarchy-lock), each argument in the form Omasim writes it.
+/// The shell calls Omasim makes, and nothing else: the theme's colours, and its lock
+/// screen plugin's own calls (see extras/omarchy-lock), each argument in the form Omasim writes it.
 pub fn shell_fields_ok(fields: &[&str]) -> bool {
     if fields.iter().any(|f| f.contains(['\x1e', '\x1f'])) {
         return false;
@@ -538,11 +538,12 @@ pub fn shell_fields_ok(fields: &[&str]) -> bool {
     let url = |s: &str| s.starts_with("file:///") && s.len() <= 512 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_.:?=-".contains(&b));
     match fields {
         ["shell", "applyTheme", a, b] => base64(a) && base64(b),
-        ["lock", "omasimBorderOn", s, l] => screen(s) && line(l),
-        ["lock", "omasimBorder", l] => line(l),
-        ["lock", "omasimDrawing", "0"] => true,
-        ["lock", "omasimDrawingAs", "0" | "1", id] => layer_id_ok(id),
-        ["lock", "omasimStill", s, u] => screen(s) && url(u),
+        ["omasim.lock", "borderOn", s, l] => screen(s) && line(l),
+        ["omasim.lock", "border", l] => line(l),
+        ["omasim.lock", "stopDrawing"] => true,
+        ["omasim.lock", "drawingAs", "0" | "1", id] => layer_id_ok(id),
+        ["omasim.lock", "still", s, u] => screen(s) && url(u),
+        ["omasim.lock", "lifted"] => true,
         _ => false,
     }
 }
@@ -672,6 +673,42 @@ pub fn moved(from: &Palette, to: &Palette) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lock plugin's calls go to its own target, each in the form Omasim writes it;
+    /// the 1.2.6 patched lock's calls on Omarchy's `lock` target are no longer made.
+    #[test]
+    fn lock_plugin_calls_are_on_its_own_target() {
+        let id = "0123abcd-0123-4abc-8def-0123456789ab";
+        assert!(shell_fields_ok(&["omasim.lock", "drawingAs", "1", id]));
+        assert!(shell_fields_ok(&["omasim.lock", "stopDrawing"]));
+        assert!(shell_fields_ok(&["omasim.lock", "lifted"]));
+        assert!(shell_fields_ok(&["omasim.lock", "borderOn", "eDP-1", "#ffffff #aabbcc 45deg"]));
+        assert!(shell_fields_ok(&["omasim.lock", "still", "eDP-1", "file:///run/user/1000/omasim/lock-eDP-1.bmp?v=1"]));
+        assert!(!shell_fields_ok(&["omasim.lock", "drawingAs", "1", "not-an-id"]));
+        assert!(!shell_fields_ok(&["omasim.lock", "lifted", "x"]));
+        assert!(!shell_fields_ok(&["omasim.lock", "lock"]));
+        assert!(!shell_fields_ok(&["lock", "omasimDrawingAs", "1", id]));
+        assert!(!shell_fields_ok(&["lock", "lock"]));
+    }
+
+    /// The lock rule lifts the wallpaper, field and backdrop only when on; the still rule
+    /// is on whenever there's an id, and matches only the still layers; no id, neither.
+    #[test]
+    fn the_still_rule_is_on_with_an_id_and_matches_only_stills() {
+        let id = "0123abcd-0123-4abc-8def-0123456789ab";
+        let off = crate::daemon::lock_rule(false, Some(id));
+        assert!(off.contains(&format!("name = 'omasim-above-lock', enabled = false, match = {{ namespace = '^omasim-(lock-field-|lock-focus-)?{id}$' }}")));
+        assert!(off.contains(&format!("name = 'omasim-lock-still', enabled = true, match = {{ namespace = '^omasim-lock-still-{id}$' }}, above_lock = 1")));
+        let on = crate::daemon::lock_rule(true, Some(id));
+        assert!(on.contains("name = 'omasim-above-lock', enabled = true"));
+        assert!(on.contains("name = 'omasim-lock-still', enabled = true"));
+        let none = crate::daemon::lock_rule(false, None);
+        assert!(none.contains("name = 'omasim-lock-still', enabled = false, match = { namespace = '^omasim-none$' }"));
+        assert!(!none.contains("lock-still-"));
+        // One Lua expression, as `eval` takes it.
+        assert!(on.starts_with("(function() ") && on.ends_with(" end)()"));
+        assert_eq!(HyprOp::LockRule { on: true, id: Some("bad".into()) }.lua(), None);
+    }
 
     /// An answer trickled a byte at a time, never ending, is given up within the two
     /// seconds the whole answer gets (each read alone had two seconds before).

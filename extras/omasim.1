@@ -266,7 +266,7 @@ it stops.
 .TP
 \fBomasim lock-screen\fR [\fBon\fR|\fBoff\fR|\fBcheck\fR|\fBstatus\fR]
 No word: status. Opt-in: the simulation keeps running on the lock screen, with the password field over
-it, through a patched copy of Omarchy's lock (runs
+it, through a plugin that loads Omarchy's lock unchanged (runs
 .BR omasim-lock-screen ).
 .B on
 installs it and turns on
@@ -274,8 +274,8 @@ installs it and turns on
 .B off
 puts Omarchy's own lock back;
 .B check
-rebuilds the copy after an Omarchy update (Omarchy's hooks run it), or falls back to
-Omarchy's own;
+makes sure the plugin loaded and still fits Omarchy's lock, makes it again after an
+Omasim update (Omarchy's hooks run it), or falls back to Omarchy's own;
 .B status
 says what's installed. None of them changes the lock screen while the session is
 locked, or when Hyprland or the shell can't say whether it is.
@@ -529,7 +529,7 @@ The simulation on the lock screen. Default false. Use
 .B omasim lock-screen on
 or
 .BR off ,
-which install or remove the patched lock;
+which install or remove the lock plugin;
 .B omasim set
 only writes the setting.
 .TP
@@ -637,7 +637,7 @@ changed, for
 The bar widget, linked there by
 .BR "omasim init" ;
 .I omasim.lock
-beside it is the live lock screen's patched copy of Omarchy's lock.
+beside it is the live lock screen's plugin, which loads Omarchy's lock unchanged.
 .TP
 .I ~/.config/omarchy/extensions/omarchy-menu.jsonc
 The menu's Screensaver entry, pointed at
@@ -663,7 +663,7 @@ The wallpaper's user service;
 is the lock guard's.
 .TP
 .I /usr/share/omasim/
-Omasim's own formations, the bar widget and the lock screen's patch.
+Omasim's own formations, the bar widget and the lock screen's plugin.
 .TP
 .I /usr/share/doc/omasim/README.md
 The full documentation.
