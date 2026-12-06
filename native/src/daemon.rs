@@ -399,6 +399,9 @@ pub struct State {
     /// its config).
     locked: bool,
     above_lock: Option<bool>,
+    /// The window see-through last given Hyprland (`sync_window_alpha`): None not yet, or
+    /// since Hyprland reloaded (which drops runtime rules).
+    window_alpha_sent: Option<Option<f64>>,
     /// The lock's surface is up (the plugin's omasim-lock-ready layer opened): see
     /// `lock_rule_wanted`. Cleared with `lock_field_seen`.
     lock_up: bool,
@@ -599,6 +602,7 @@ impl State {
             last_behind: HashMap::new(),
             locked: false,
             above_lock: None,
+            window_alpha_sent: None,
             lock_fields: 0,
             lock_field_seen: false,
             lock_plugin_ok: false,
@@ -1521,6 +1525,8 @@ impl State {
         self.sync_blur();
         // Reloading drops rules added at runtime.
         self.above_lock = None;
+        self.window_alpha_sent = None;
+        self.sync_window_alpha();
         self.sync_lock_screen();
         // A theme switch reloads Hyprland after Omasim has seen it: windows whose borders
         // were put back before the reload get the new theme's colours.
@@ -2079,6 +2085,7 @@ impl State {
                 "video_force_wake" => self.config.video_force_wake = *v != 0.0,
                 "lock_screen" => self.config.lock_screen = *v != 0.0,
                 "window_opacity" => self.config.window_shade = *v,
+                "window_alpha" => self.config.window_alpha = *v,
                 "particle_shape" => self.config.square = *v != 0.0,
                 "performance_keep_moving" => self.config.performance_motion = *v != 0.0,
                 "performance_fps" => self.config.performance_fps = *v,
@@ -3244,6 +3251,15 @@ impl State {
             "unfocused_brightness" => {
                 self.live_global.insert(key.into(), v.clamp(0.0, 1.0));
             }
+            "window_alpha" => {
+                // A share (0.85) or a percentage (85); refused out of range rather than
+                // held to it, where 85 would quietly have become opaque.
+                let a = if v > 1.0 && v <= 100.0 { v / 100.0 } else { v };
+                if !crate::colors::window_alpha_ok(a) {
+                    return Err("window_alpha is 0.3 to 1 (or 30 to 100, as a percentage)".into());
+                }
+                self.live_global.insert(key.into(), a);
+            }
             "particle_shape" => {
                 self.live_global.insert(key.into(), v);
             }
@@ -3677,6 +3693,9 @@ impl State {
             "window_opacity": self.config.window_shade,
             "particle_shape": if self.config.square { "square" } else { "circle" },
             "screensaver": self.saver.is_some_and(|s| s.is_screensaver()),
+            "window_alpha": self.config.window_alpha,
+            // Whether Omarchy's idle starts Omasim's screensaver now, or why not.
+            "screensaver_takeover": if cfg!(test) { "off: tests" } else { crate::saver::Watch::get().state() },
             "elapsed_ms": self.anim_ms,
             "interval": self.config.interval,
             "held": self.held.is_some(),
@@ -4019,6 +4038,38 @@ impl State {
         }
     }
 
+    /// The windows Omarchy opts in to transparency are see-through (`window_alpha`) while the
+    /// wallpaper is live, through Omasim's own rule; otherwise Omarchy's opaque mode, which
+    /// `omasim init` sets, applies (colors::window_alpha_lua). Sent only when it changes.
+    fn sync_window_alpha(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let a = self.config.window_alpha;
+        let want = (self.active() && a < 1.0).then_some(a);
+        if self.window_alpha_sent != Some(want) && crate::colors::hypr(&crate::colors::HyprOp::WindowAlpha(want)) {
+            self.window_alpha_sent = Some(want);
+        }
+    }
+
+    /// Omarchy's idle starts the screensaver; while live, Omasim holds Omarchy's
+    /// screensaver switch so Omarchy's draws nothing, and starts its own (saver.rs). One
+    /// that can't start (not live after all) has Omarchy's instead, past the switch; not
+    /// while locked or the displays are off, when the idle wouldn't have one either.
+    fn watch_idle(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let w = crate::saver::Watch::get();
+        w.want(self.active());
+        if w.take_launch()
+            && let Err(e) = self.start_screensaver()
+            && !e.starts_with("not while")
+        {
+            std::thread::spawn(crate::saver::stock_saver);
+        }
+    }
+
     fn start_screensaver(&mut self) -> Result<(), String> {
         if !self.active() {
             return Err("the current theme isn't live".into());
@@ -4068,6 +4119,8 @@ impl State {
     /// pair) owe's pause policy.
     pub fn tick(&mut self, n: u64) {
         MediaWatch::get().want(self.config.video_force_wake);
+        self.watch_idle();
+        self.sync_window_alpha();
         self.children
             .retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
         self.scan_apps();
@@ -4688,6 +4741,15 @@ mod tests {
             return;
         };
         assert_eq!(s.config.unfocused_share(), 0.75, "the default");
+        // window_alpha: a share or a percentage; out of range, refused, not held to it.
+        s.set_option("window_alpha", "0.85").unwrap();
+        assert_eq!(s.status()["window_alpha"], 0.85);
+        s.set_option("window_alpha", "75").unwrap();
+        assert_eq!(s.status()["window_alpha"], 0.75);
+        for bad in ["0.1", "20", "150", "-1"] {
+            assert!(s.set_option("window_alpha", bad).unwrap_err().contains("0.3 to 1"), "{bad}");
+        }
+        assert_eq!(s.status()["window_alpha"], 0.75, "unchanged by a refused value");
         s.set_option("unfocused_brightness", "0").unwrap();
         assert_eq!(s.config.unfocused_share(), 0.0, "down to 0 in any mode");
         s.set_option("unfocused_brightness", "0.9").unwrap();

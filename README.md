@@ -79,12 +79,21 @@ The eight formations, recorded live at 1080p:
   its first 500 formation files.
 - `omasim-screensaver` fades the wallpaper's formation in over everything: an overlay
   above the windows and the bar on each screen, drawn from the same simulation as the
-  wallpaper, so it starts from exactly what's on screen and fades in over 2.5 s. A hidden
-  1×1 stand-in window carries Omarchy's screensaver app id, which is how the idle service
-  tracks it and keeps the lock timer armed. Any key, click or mouse movement fades it out
-  in 0.2 s; there's nothing to catch up, so you're straight back to what you were doing.
-  It exits 1 when the theme isn't live, so it chains with the stock screensaver:
-  `omasim-screensaver || omarchy-launch-screensaver`.
+  wallpaper, so it starts from exactly what's on screen and fades in over 2.5 s. Any key,
+  click or mouse movement fades it out in 0.2 s; there's nothing to catch up, so you're
+  straight back to what you were doing. It exits 1 when the theme isn't live, so it chains
+  with the stock screensaver: `omasim-screensaver || omarchy-launch-screensaver`.
+- Omarchy's own idle service starts it, unchanged, so its timeouts, the apps holding idle
+  off (a video playing), stay-awake and the idle lock all stay Omarchy's. While the
+  wallpaper is live, Omasim holds Omarchy's screensaver switch
+  (`~/.local/state/omarchy/toggles/screensaver-off`, with `omasim` written in it), so
+  Omarchy's screensaver draws nothing and can never show first; when the idle starts it,
+  Omasim starts its own. The switch is let go whenever the wallpaper isn't live, the idle's
+  status can't be read, or the wallpaper stops (crashes too), and Omarchy's screensaver is
+  back. While it's held, Omarchy's toggle menu offers **Screensaver On**: choosing it
+  gives you Omarchy's screensaver until the wallpaper restarts. Turned off with Omarchy's
+  toggle before that (an empty file), there's no screensaver at all, Omasim's included.
+  `omasim status` says which (`screensaver_takeover`).
 
 ## Pictures and GIFs
 
@@ -370,8 +379,9 @@ subtitle says LOW BATTERY while it's on for that reason.
 
 ## Blur
 
-Hyprland blurs what's behind see-through surfaces (Omarchy's Glassy bar and glassy
-windows and terminals), and caches that blur while the wallpaper is still. A moving
+Hyprland blurs what's behind see-through surfaces (with Omarchy's Glassy windows, or
+blur you turned on yourself; Omarchy's opaque mode, which `omasim init` sets, has it off),
+and caches that blur while the wallpaper is still. A moving
 wallpaper invalidates it on every frame, and re-blurring the screen costs far more than
 Omasim's own drawing: on an Intel Iris Xe, about 30% of the GPU against Omasim's 5%. So
 while the wallpaper moves, Omasim turns Hyprland's blur off, and turns it back on when the
@@ -384,8 +394,8 @@ Without the blur, moving particles behind see-through terminals make text harder
 read, and a terminal's own opacity can't be raised while it runs. So Omasim darkens its
 own drawing behind each window on screen (rounded like Hyprland's corners), which reads
 like a more opaque window: the panel's **Window opacity** slider, or `window_opacity`, from
-0 (as the glass leaves it) to 1 (solid). Behind a 65% terminal, the default 0.5 looks like
-about 82%.
+0 (as the window's own see-through leaves it) to 1 (solid). Behind an 85% terminal, the
+default 0.5 looks like about 92%.
 
 ## Video Force Wake: staying awake while media plays
 
@@ -463,8 +473,8 @@ listed app runs keeps it off until those apps close.
 ## Install
 
 ```sh
-curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.7/omasim-1.2.7-1-x86_64.pkg.tar.zst
-sudo pacman -U omasim-1.2.7-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.8/omasim-1.2.8-1-x86_64.pkg.tar.zst
+sudo pacman -U omasim-1.2.8-1-x86_64.pkg.tar.zst
 omasim init omasim
 ```
 
@@ -505,18 +515,25 @@ list or `omasim import FILE`.
 The package needs Vulkan, Wayland, `owe` (part of Omarchy), `jq`, `wl-clipboard` and
 ffmpeg 9.0 or newer (for videos).
 
-`omasim init` also makes it the screensaver while a live theme is on: it copies Omarchy's
-idle plugin (`omarchy plugin clone omarchy.idle`, Omarchy's way of customising a built-in
-plugin) and changes its screensaver command to
-`omasim-screensaver || omarchy-launch-screensaver`, so other themes keep Omarchy's. The
-menu's Screensaver item (Super+Escape) gets the same command, through an override in
+It's the screensaver while a live theme is on, started by Omarchy's own idle service (see
+above); nothing of Omarchy's is copied. The menu's Screensaver item (Super+Escape)
+launches Omarchy's screensaver past its switch, so `omasim init` points it at
+`omasim-screensaver || omarchy-launch-screensaver force` through an override in
 `~/.config/omarchy/extensions/omarchy-menu.jsonc`; an override of that item you wrote
-yourself is left alone.
+yourself is left alone. Versions before 1.2.8 copied Omarchy's idle plugin instead
+(`$USER.idle`): `omasim init` removes that copy if it's unchanged, so Omarchy's current
+idle runs again.
 
-It also makes windows glassy (`omarchy hyprland window transparency glassy`), so terminals
-get a see-through background and the wallpaper shows behind them. With Omarchy's default
-window style, terminals are 96–98.5% opaque and the wallpaper barely shows. It only
-changes that default: if you chose opaque windows, they stay opaque.
+It also sets Omarchy's window mode to opaque (`omarchy hyprland window transparency
+opaque`), so windows are solid whenever the wallpaper isn't live, and notes the mode it
+found for `omasim uninstall` to put back. While the wallpaper is live, Omasim's own
+Hyprland rule makes the windows Omarchy opts in to transparency see-through, at
+`window_alpha` (default 0.85; `omasim set window_alpha 1` turns it off). Those are the
+windows Omarchy tags `transparent-window`: terminals, Omawrite, 1Password, Nautilus,
+Folio, LocalSend, the transparency hotkey's, and your own `o.transparent_window` lines in
+`~/.config/hypr/looknfeel.lua`. Browsers and other apps stay solid. Omasim follows the tag
+rather than copying the list, so Omarchy's changes to it apply by themselves. The whole
+window fades, text included, as with Glassy.
 
 ### Uninstall
 
@@ -529,7 +546,7 @@ omasim`, so it asks for your password): the bar widget comes off the bar, Omarch
 screensaver, menu entry and window style come back, the live lock screen (if you turned
 it on) is switched off, and the wallpaper stops, putting your theme's border and bar
 colours and Hyprland's blur back. Something you changed yourself, such as an edited copy
-of the idle plugin or a menu line of your own, is left as you made it.
+of an idle plugin an older Omasim made, or a menu line of your own, is left as you made it.
 
 Your settings (`~/.config/omasim`) and the formations in your themes' `live/` folders
 stay, in case you come back. `omasim uninstall --purge` removes those too, and the Omasim
@@ -541,9 +558,10 @@ everyone signed in. For an account that wasn't, by hand as that user:
 
 ```sh
 omarchy plugin disable omasim.panel; rm -f ~/.config/omarchy/plugins/omasim{,.panel}
-omarchy plugin remove "$USER.idle" --yes          # Omarchy's screensaver comes back
+omarchy plugin remove "$USER.idle" --yes 2>/dev/null  # a copy of the idle plugin from before 1.2.8
+grep -qx omasim ~/.local/state/omarchy/toggles/screensaver-off 2>/dev/null && rm ~/.local/state/omarchy/toggles/screensaver-off
 omarchy plugin remove omasim.lock --yes 2>/dev/null; rm -f ~/.config/omarchy/hooks/post-{update,boot}.d/omasim-lock
-omarchy hyprland window transparency transparent  # windows as Omarchy has them
+omarchy hyprland window transparency transparent  # Omarchy's default (or the mode you had)
 systemctl --user disable omasim 2>/dev/null
 ```
 

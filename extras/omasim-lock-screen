@@ -26,7 +26,7 @@ set -uo pipefail
 # the lock screen's code.
 SHARE=/usr/share/omasim
 FILES="$SHARE/omarchy-lock"
-OWN=(Service.qml FieldView.qml)
+OWN=(Service.qml FieldView.qml OmasimIpc.qml)
 STOCK=/usr/share/omarchy/shell/plugins/lock
 PLUGINS="$HOME/.config/omarchy/plugins"
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/omasim/config.toml"

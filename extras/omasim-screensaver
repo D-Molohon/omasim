@@ -6,8 +6,8 @@
 set -u
 command -v omasim >/dev/null || exit 1
 omasim status 2>/dev/null | jq -e '.active' >/dev/null || exit 1
-# The daemon draws the screensaver itself, from the simulation already on the wallpaper,
-# with a stand-in window carrying Omarchy's screensaver app id (how the idle service
-# tracks and dismisses it). This only asks it to start, and fails while locked.
+# The daemon draws the screensaver itself, from the simulation already on the wallpaper.
+# This only asks it to start, and fails while locked. (Omarchy's idle starts it without
+# this script: see saver.rs. The menu's Screensaver item runs it.)
 omasim screensaver >/dev/null 2>&1 || exit 1
 exit 0

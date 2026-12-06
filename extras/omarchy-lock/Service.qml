@@ -1,7 +1,7 @@
 import QtQuick
 import Quickshell
+import Quickshell.Io
 import Quickshell.Wayland
-import qs.Commons
 
 // Omasim's live lock screen: Omarchy's own lock, loaded unchanged from the shell's
 // folder, with Omasim's layers beside it. Omasim draws its wallpaper over the lock
@@ -38,13 +38,26 @@ Item {
     source: root.stockUrl
     // Built as the lock service is: at once, before the shell hands it anything.
     asynchronous: false
-    onStatusChanged: if (status === Loader.Error) console.warn("omasim.lock: Omarchy's lock didn't load from " + root.stockUrl)
+    onStatusChanged: {
+      if (status !== Loader.Error) return
+      console.warn("omasim.lock: Omarchy's lock didn't load from " + root.stockUrl + ": switching to Omarchy's own lock")
+      Qt.callLater(function() { selfHeal.running = true })
+    }
     onLoaded: {
       root.handOn()
       root.sessionLock = root.findSessionLock()
       root.wakeProcess = root.findWakeProcess()
     }
   }
+  // Omarchy's lock didn't load here, so this session has no lock at all: Omasim's plugin
+  // is switched off, which has the shell switch Omarchy's own lock back on (the clone's
+  // source comes back as it's disabled). Then it says so. `omasim lock-screen check`
+  // tidies up the rest at the next boot or update.
+  Process {
+    id: selfHeal
+    command: ["sh", "-c", "omarchy-plugin-disable omasim.lock >/dev/null 2>&1; notify-send -a Omasim 'Omasim lock screen' \"Omarchy's lock didn't load inside Omasim's lock screen, so Omarchy's own lock is back.\" 2>/dev/null; true"]
+  }
+
   // A function can't go through a Binding, so all three are handed on as they're set.
   function handOn() {
     if (!lock) return
@@ -454,70 +467,16 @@ Item {
 
   // --------------------------------------------------------------------------- IPC
   //
-  // Omasim's calls, on its own target: `omarchy-shell omasim.lock <call> ...`.
-  ShellIpc {
-    target: "omasim.lock"
-
-    // Omarchy's lock loaded here and has what Omasim's field reads: "ok"; loaded without
-    // it: "stock" (the lock works, Omasim's part is off); not loaded: "no-lock".
-    function alive(): string {
-      if (!root.lock) return "no-lock"
-      return root.compatible ? "ok" : "stock"
-    }
-
-    // The field border's live colours, for every screen (see liveBorder).
-    function border(spec: string): string {
-      return root.takeLiveBorder(spec)
-    }
-
-    // One screen's field border colours (see liveBorders).
-    function borderOn(screen: string, spec: string): string {
-      return root.takeLiveBorderOn(screen, spec)
-    }
-
-    // A screen's still for the lock (see omasimStills). Only Omasim's own stills, in the
-    // session's runtime folder, are taken.
-    function still(screen: string, url: string): string {
-      if (!/^file:\/\/\/run\/user\/[0-9]+\/omasim\/lock-[A-Za-z0-9_-]{1,64}\.bmp\?v=[0-9]{1,20}$/.test(url)) return "refused"
-      // Only screens there are, and only theirs kept: the map stays one entry a screen.
-      var screens = Quickshell.screens || []
-      var next = {}
-      var known = false
-      for (var i = 0; i < screens.length; i++) {
-        var name = screens[i] ? screens[i].name : ""
-        if (name === screen) known = true
-        if (name && root.omasimStillWants[name]) next[name] = root.omasimStillWants[name]
-      }
-      if (!known) return "refused"
-      next[screen] = url
-      root.omasimStillWants = next
-      return "ok"
-    }
-
-    // Omasim draws the lock screen ("1") or not ("0"), and the id in the names of the
-    // layers its rules match (see omasimLayerId). Refused when Omasim's part is off.
-    function drawingAs(on: string, id: string): string {
-      if (!root.compatible) return "refused"
-      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) return "refused"
-      root.omasimLayerId = id
-      root.omasimDrawing = on === "1"
-      if (root.omasimDrawing) omasimDrawingTimer.restart()
-      else omasimDrawingTimer.stop()
-      return "ok"
-    }
-
-    // Omasim no longer draws the lock screen. That it draws comes only with its id.
-    function stopDrawing(): string {
-      root.omasimDrawing = false
-      omasimDrawingTimer.stop()
-      return "ok"
-    }
-
-    // Omasim's wallpaper is over the lock now: the still layers go.
-    function lifted(): string {
-      if (!root.lockRequested) return "unlocked"
-      root.omasimLifted = true
-      return "ok"
-    }
+  // Omasim's calls, in OmasimIpc.qml: loaded at run time, as the lock is, so the shell's
+  // IPC type can't keep this file from loading.
+  function setDrawing(on, id) {
+    omasimLayerId = id
+    omasimDrawing = on
+    if (on) omasimDrawingTimer.restart()
+    else omasimDrawingTimer.stop()
+  }
+  Loader {
+    source: Qt.resolvedUrl("OmasimIpc.qml")
+    onLoaded: item.service = root
   }
 }

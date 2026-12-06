@@ -240,6 +240,9 @@ pub struct Config {
     /// With `focus_borders`, the share of the live colours' brightness the other windows'
     /// borders keep, as set (0 to 1; see `unfocused_share`).
     pub unfocused_brightness: f64,
+    /// How see-through the windows Omarchy opts in to transparency are while the wallpaper
+    /// is live (`window_alpha`, 0.3 to 1; 1 opaque). Omarchy's opaque mode is the fallback.
+    pub window_alpha: f64,
     /// Media playing (MPRIS) keeps the session from going idle: no screensaver, no idle lock.
     pub video_force_wake: bool,
     /// The wallpaper keeps moving on the lock screen, drawn above it (with Omasim's lock
@@ -362,6 +365,7 @@ impl Default for Config {
             focus_borders: true,
             uncapped: false,
             unfocused_brightness: 0.75,
+            window_alpha: 0.85,
             video_force_wake: true,
             lock_screen: false,
             low_battery: true,
@@ -671,6 +675,7 @@ impl Config {
                     ("low_battery", _) => c.low_battery = value == "true",
                     ("low_battery_level", Some(v)) => c.low_battery_level = v.clamp(1.0, 99.0),
                     ("window_opacity", Some(v)) => c.window_shade = v.clamp(0.0, 1.0),
+                    ("window_alpha", Some(v)) => c.window_alpha = v.clamp(0.3, 1.0),
                     ("particle_shape", _) => c.square = value.trim_matches('"') == "square",
                     ("screens", _) => match value.trim_matches('"') {
                         "mirror" => c.mirror = true,

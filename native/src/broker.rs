@@ -102,6 +102,21 @@ pub fn shell(fields: &[&str]) -> Option<bool> {
     call(json!({"op": "shell", "fields": fields}), &[], QUICK).ok()?.as_bool()
 }
 
+/// A read-only shell question's answer (see colors::shell_query_ok).
+pub fn shell_text(fields: &[&str]) -> Option<String> {
+    call(json!({"op": "shell_text", "fields": fields}), &[], QUICK).ok()?.as_str().map(String::from)
+}
+
+/// Omarchy's screensaver-off toggle, held or let go for Omasim (see saver.rs): what it is after.
+pub fn saver_toggle(want: crate::saver::Want) -> Option<crate::saver::Toggle> {
+    crate::saver::Toggle::from_word(call(json!({"op": "saver_toggle", "want": want.word()}), &[], QUICK).ok()?.as_str()?)
+}
+
+/// Starts Omarchy's own screensaver (Omasim's couldn't start when Omarchy's idle asked for one).
+pub fn stock_saver() {
+    let _ = call(json!({"op": "stock_saver"}), &[], QUICK);
+}
+
 /// Whether media is playing; `want` false lets go of the session bus.
 pub fn media(want: bool) -> bool {
     call(json!({"op": "media", "want": want}), &[], QUICK).ok().and_then(|v| v.as_bool()).unwrap_or(false)
@@ -318,6 +333,21 @@ fn handle(head: &[u8], body: &[u8]) -> Value {
             }
             ok(crate::colors::shell_here(&fields).map_or(Value::Null, Value::Bool))
         }
+        "shell_text" => {
+            let fields: Vec<&str> = v.get("fields").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            if !crate::colors::shell_query_ok(&fields) {
+                return refused("not a question Omasim asks the shell");
+            }
+            ok(crate::colors::shell_text_here(&fields).map_or(Value::Null, Value::String))
+        }
+        "saver_toggle" => match s("want").and_then(crate::saver::Want::from_word) {
+            Some(w) => ok(crate::saver::toggle_here(w).map_or(Value::Null, |t| json!(t.word()))),
+            None => refused("not a way Omasim sets the screensaver toggle"),
+        },
+        "stock_saver" => {
+            crate::saver::stock_saver_here();
+            ok(Value::Null)
+        }
         "media" => {
             static BUS: std::sync::Mutex<Option<crate::portal::MediaBus>> = std::sync::Mutex::new(None);
             let Ok(mut bus) = BUS.lock() else { return ok(json!(false)) };
@@ -518,6 +548,9 @@ mod tests {
         assert!(refused(&ask(json!({"op": "shell", "fields": ["shell", "run", "x"]}))));
         assert!(refused(&ask(json!({"op": "shell", "fields": ["omasim.lock", "drawingAs", "1", "not-an-id"]}))));
         assert!(refused(&ask(json!({"op": "write", "path": "/etc/passwd"}))));
+        assert!(refused(&ask(json!({"op": "shell_text", "fields": ["shell", "run", "x"]}))));
+        assert!(refused(&ask(json!({"op": "shell_text", "fields": ["lock", "unlock"]}))));
+        assert!(refused(&ask(json!({"op": "saver_toggle", "want": "../../x"}))));
         assert!(refused(&ask(json!({"op": "trash", "paths": ["/home/x/.bashrc"]}))));
         assert!(refused(&ask(json!({"op": "set_background", "path": "/tmp/x.png"}))));
         assert!(refused(&ask(json!("not an object"))));

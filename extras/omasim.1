@@ -1,7 +1,7 @@
 .\" Omasim's manual page. Every command in `omasim`'s usage text and every key `omasim set`
 .\" and config.toml accept must appear here: unit tests (man_page_covers_the_commands in
 .\" main.rs, man_page_covers_the_settings in daemon.rs) check.
-.TH OMASIM 1 "December 2026" "omasim 1.2.7" "User Commands"
+.TH OMASIM 1 "December 2026" "omasim 1.2.8" "User Commands"
 .SH NAME
 omasim \- live particle formations as the Omarchy wallpaper, screensaver and lock screen
 .SH SYNOPSIS
@@ -202,7 +202,10 @@ Choose a picture, GIF or video in the desktop's file picker and add it.
 .TP
 .BR "omasim init " [\fITHEME\fR] " " [\fB\-\-lock\-screen\fR]
 Make a theme live with Omasim's own formations (the current theme with no word), and
-set up the bar widget, the screensaver and glassy windows. Its last line says which lock
+set up the bar widget, the screensaver and the windows (Omarchy's opaque mode, with
+Omasim's see-through on the windows Omarchy opts in while live:
+.BR window_alpha ).
+Its last line says which lock
 screen is in use;
 .B \-\-lock\-screen
 also turns the live lock screen on (as
@@ -211,7 +214,7 @@ also turns the live lock screen on (as
 .BR "omasim uninstall " [\fB\-\-purge\fR] " " [\fB\-\-keep\-package\fR]
 Undo what
 .B omasim init
-set up (the bar widget, the screensaver and its menu entry, glassy windows, the live
+set up (the bar widget, the screensaver and its menu entry, the window mode, the live
 lock screen, the service), leaving anything the user changed, then remove the package
 with
 .BR "sudo pacman \-R omasim" .
@@ -508,6 +511,21 @@ With \fBfocus_borders\fR, the share of the live colours' brightness the other wi
 borders keep (hue and saturation stay): 0 to 0.75, or 0 to 1 in experimental mode.
 The panel's System group has it as Unfocused borders. Default 0.75.
 .TP
+.BR window_alpha *
+How see-through the windows Omarchy opts in to transparency are while the wallpaper is
+live: 0.3 to 1, or 30 to 100 as a percentage (1: opaque, Omasim's see-through off). Those are the windows Omarchy tags
+.B transparent-window
+(terminals, Omawrite, 1Password, Nautilus, Folio, LocalSend, the transparency hotkey's,
+and your own
+.B o.transparent_window
+lines); browsers and other apps stay solid. The whole window fades, text included. Omasim follows the tag rather than copying the
+list, so Omarchy's changes to it apply by themselves. Otherwise (the wallpaper not live,
+or stopped) Omarchy's opaque mode, which
+.B omasim init
+sets, applies. Not the same as
+.BR window_opacity ,
+how much of the wallpaper is hidden behind windows. Default 0.85.
+.TP
 .BR uncapped *
 Experimental mode only (kept as set otherwise): Density past 200% isn't held to 2
 million particles or to the frame's GPU work limit, up to 50 million. Unstable at high
@@ -644,6 +662,13 @@ The menu's Screensaver entry, pointed at
 .B omasim-screensaver
 by
 .BR "omasim init" .
+.TP
+.I ~/.local/state/omarchy/toggles/screensaver-off
+Omarchy's screensaver switch. While the wallpaper is live the daemon holds it, with
+.B omasim
+written in it, so Omarchy's idle service, unchanged, starts Omasim's screensaver rather
+than Omarchy's; it's let go when the wallpaper isn't live or stops. An empty one is
+Omarchy's toggle, yours: no screensaver at all.
 .TP
 .I ~/.config/omarchy/hooks/post-update.d/omasim-lock
 With the same in

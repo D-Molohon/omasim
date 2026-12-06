@@ -299,6 +299,29 @@ pub enum HyprOp {
     LockRule { on: bool, id: Option<String> },
     /// Hyprland's blur (blur.rs).
     Blur(bool),
+    /// The see-through of the windows Omarchy opts in (`window_alpha_lua`); None turns
+    /// Omasim's rule off, and Omarchy's own (opaque) applies again.
+    WindowAlpha(Option<f64>),
+}
+
+/// The see-through Omasim allows: 0.3 (mostly wallpaper) to 1 (opaque).
+pub fn window_alpha_ok(a: f64) -> bool {
+    a.is_finite() && (0.3..=1.0).contains(&a)
+}
+
+/// Omasim's window rule: the windows Omarchy opts in to transparency, and no others. Omarchy
+/// tags them `transparent-window` at runtime (terminals, Omawrite, 1Password, Nautilus,
+/// Folio, LocalSend, the transparency hotkey's, and the user's own `o.transparent_window`
+/// lines), so its list is followed as it is, never copied. A rule added at runtime comes
+/// after Omarchy's, so it wins over the opaque mode's; off, the opaque mode's applies again.
+pub fn window_alpha_lua(alpha: Option<f64>) -> String {
+    let (on, a) = match alpha {
+        Some(a) => (true, a),
+        None => (false, 1.0),
+    };
+    format!(
+        "hl.window_rule({{ name = 'omasim-window-alpha', enabled = {on}, match = {{ tag = 'transparent-window' }}, opacity = '{a:.2} {a:.2}' }})"
+    )
 }
 
 /// A colour as Omasim writes them: rgba(…), #hex, hex, or set_prop's leading word.
@@ -345,6 +368,10 @@ impl HyprOp {
                 _ => Some(crate::daemon::lock_rule(*on, id.as_deref())),
             },
             HyprOp::Blur(on) => Some(crate::blur::lua(*on)),
+            HyprOp::WindowAlpha(a) => match a {
+                Some(a) if !window_alpha_ok(*a) => None,
+                _ => Some(window_alpha_lua(*a)),
+            },
         }
     }
 
@@ -355,6 +382,7 @@ impl HyprOp {
             HyprOp::Props(w) => json!({"props": w}),
             HyprOp::LockRule { on, id } => json!({"lock_rule": on, "id": id}),
             HyprOp::Blur(on) => json!({"blur": on}),
+            HyprOp::WindowAlpha(a) => json!({"window_alpha": a}),
         }
     }
 
@@ -373,6 +401,12 @@ impl HyprOp {
                 Some(i) => Some(i.as_str()?.to_string()),
             };
             return Some(HyprOp::LockRule { on: on.as_bool()?, id });
+        }
+        if let Some(a) = v.get("window_alpha") {
+            return Some(HyprOp::WindowAlpha(match a {
+                serde_json::Value::Null => None,
+                a => Some(a.as_f64()?),
+            }));
         }
         Some(HyprOp::Blur(v.get("blur")?.as_bool()?))
     }
@@ -563,6 +597,38 @@ pub fn shell_here(fields: &[&str]) -> Option<bool> {
     answer
 }
 
+/// The shell questions Omasim asks, and nothing else: Omarchy's idle service's status
+/// (when it starts the screensaver; see saver.rs). Read only.
+pub fn shell_query_ok(fields: &[&str]) -> bool {
+    matches!(fields, ["idle", "status"])
+}
+
+/// A shell question's answer text, or None (no shell, no answer in time, or not "OK").
+pub(crate) fn shell_text(fields: &[&str]) -> Option<String> {
+    if !shell_query_ok(fields) {
+        return None;
+    }
+    if crate::broker::active() {
+        return crate::broker::shell_text(fields);
+    }
+    shell_text_here(fields)
+}
+
+/// A shell question asked in this process (the broker, or a daemon without one).
+pub fn shell_text_here(fields: &[&str]) -> Option<String> {
+    if !shell_query_ok(fields) {
+        return None;
+    }
+    shell_text_at(&shell_socket()?, fields)
+}
+
+pub(crate) fn shell_text_at(path: &Path, fields: &[&str]) -> Option<String> {
+    let body = format!("{}\x1e", fields.join("\x1f"));
+    let r = request(path, body.as_bytes())?;
+    let r = r.strip_prefix(b"OK\x1f")?.strip_suffix(b"\x1e")?;
+    String::from_utf8(r.to_vec()).ok()
+}
+
 pub(crate) fn shell_answer_at(path: &Path, fields: &[&str]) -> Option<bool> {
     let body = format!("{}\x1e", fields.join("\x1f"));
     request(path, body.as_bytes()).map(|r| r.starts_with(b"OK\x1f") && r.last() == Some(&0x1e))
@@ -693,6 +759,22 @@ mod tests {
 
     /// The lock rule lifts the wallpaper, field and backdrop only when on; the still rule
     /// is on whenever there's an id, and matches only the still layers; no id, neither.
+    #[test]
+    fn the_window_alpha_rule_follows_omarchys_tag_and_checks_its_value() {
+        let on = HyprOp::WindowAlpha(Some(0.75)).lua().unwrap();
+        assert!(on.contains("name = 'omasim-window-alpha'") && on.contains("enabled = true"), "{}", on);
+        assert!(on.contains("tag = 'transparent-window'") && on.contains("opacity = '0.75 0.75'"), "{}", on);
+        assert!(!on.contains(".*"), "every window: no");
+        let off = HyprOp::WindowAlpha(None).lua().unwrap();
+        assert!(off.contains("enabled = false"), "{}", off);
+        for bad in [0.1, 1.5, f64::NAN] {
+            assert!(HyprOp::WindowAlpha(Some(bad)).lua().is_none());
+        }
+        let back = HyprOp::from_json(&HyprOp::WindowAlpha(Some(0.8)).to_json()).unwrap();
+        assert_eq!(back.lua(), HyprOp::WindowAlpha(Some(0.8)).lua());
+        assert_eq!(HyprOp::from_json(&HyprOp::WindowAlpha(None).to_json()).unwrap().lua(), Some(window_alpha_lua(None)));
+    }
+
     #[test]
     fn the_still_rule_is_on_with_an_id_and_matches_only_stills() {
         let id = "0123abcd-0123-4abc-8def-0123456789ab";

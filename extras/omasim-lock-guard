@@ -63,9 +63,28 @@ stranded() {
   return 2
 }
 
+# Omasim's lock plugin is the lock screen (enabled in the shell's settings), yet the shell
+# has no lock loaded: the plugin itself didn't load (an update changed what it's built
+# on). Then there's no lock at all: locking does nothing. Disabling the plugin has the
+# shell switch Omarchy's own lock back on; the shell writes that, so this read-only
+# sandbox can ask for it. 0 when it did.
+plugin_broken() {
+  jq -e '(.plugins // [])[] | select((if type == "object" then .id else . end) == "omasim.lock")' \
+    "$HOME/.config/omarchy/shell.json" >/dev/null 2>&1 || return 1
+  [[ $(OMARCHY_SHELL_IPC_TIMEOUT=1s timeout 5 omarchy-shell lock status 2>&1) == "Target not found." ]] || return 1
+  OMARCHY_SHELL_IPC_TIMEOUT=1s timeout 5 omarchy-shell shell ping >/dev/null 2>&1
+}
+heal_plugin() {
+  say "Omasim's lock plugin is the lock screen but didn't load: switching to Omarchy's own lock"
+  timeout 20 omarchy-plugin-disable omasim.lock >/dev/null 2>&1 || return 1
+  notify-send -a Omasim "Omasim lock screen" "Omasim's lock screen didn't load, so Omarchy's own lock is back." 2>/dev/null
+  return 0
+}
+
 monitors() { timeout 5 hyprctl -j monitors 2>/dev/null | jq -c '[.[] | [.name, .width, .height, .dpmsStatus]]' 2>/dev/null; }
 
 why=""           # what made the last look count as stranded
+broken_since=0   # when the plugin was first seen not loaded, unlocked (0: it's fine)
 since=0          # when it was first seen stranded (0: not stranded)
 backoff=0        # seconds to wait after an attempt that didn't take
 last_layout="" layout_since=$SECONDS
@@ -76,7 +95,18 @@ while true; do
   [[ $layout != "$last_layout" ]] && { last_layout=$layout; layout_since=$SECONDS; }
 
   stranded
-  case $? in
+  st=$?
+  # Unlocked (or held by a live lock): a lock plugin that didn't load is switched off after
+  # 20 s (the shell loads its plugins within a few seconds of starting).
+  if ((st == 1)) || [[ $st == 2 ]]; then
+    if plugin_broken; then
+      ((broken_since)) || broken_since=$SECONDS
+      ((SECONDS - broken_since >= 20)) && { heal_plugin; broken_since=0; }
+    else
+      broken_since=0
+    fi
+  fi
+  case $st in
   1) ((since)) && say "the lock is held again"
      since=0 backoff=0
      continue ;;
@@ -86,6 +116,10 @@ while true; do
   ((since)) || { since=$SECONDS; say "the session is locked with no lock screen ($why): waiting ${GRACE}s for Omarchy's own recovery"; }
   ((SECONDS - since >= GRACE + backoff)) || continue
   ((SECONDS - layout_since >= STEADY)) || continue
+
+  # Locked with no lock screen because Omasim's plugin didn't load: a restarted shell
+  # would load it again just the same, so Omarchy's own lock goes back first.
+  [[ $why == "the shell has no lock loaded" ]] && plugin_broken && heal_plugin
 
   say "restarting the shell to take the lock over"
   # Whatever happened, the next look decides; a failure waits a little longer each time.

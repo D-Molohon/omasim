@@ -1,5 +1,5 @@
 pkgname=omasim
-pkgver=1.2.7
+pkgver=1.2.8
 pkgrel=1
 pkgdesc='Live particle formations as the Omarchy wallpaper and screensaver, drawn natively with Vulkan'
 arch=('x86_64' 'aarch64')
@@ -29,7 +29,7 @@ package() {
   install -Dm755 extras/omasim-screensaver "$pkgdir/usr/bin/omasim-screensaver"
   # The live lock screen, opt-in: omasim lock-screen on (a plugin that loads Omarchy's lock unchanged).
   install -Dm755 extras/omasim-lock-screen "$pkgdir/usr/bin/omasim-lock-screen"
-  install -Dm644 -t "$pkgdir/usr/share/omasim/omarchy-lock" extras/omarchy-lock/Service.qml extras/omarchy-lock/FieldView.qml
+  install -Dm644 -t "$pkgdir/usr/share/omasim/omarchy-lock" extras/omarchy-lock/Service.qml extras/omarchy-lock/FieldView.qml extras/omarchy-lock/OmasimIpc.qml
   install -Dm644 extras/omasim.service "$pkgdir/usr/lib/systemd/user/omasim.service"
   # Brings the lock screen back if Hyprland drops it while locked (on with lock-screen on).
   install -Dm755 extras/omasim-lock-guard "$pkgdir/usr/bin/omasim-lock-guard"

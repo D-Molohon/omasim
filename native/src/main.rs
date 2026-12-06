@@ -16,6 +16,7 @@ mod paths;
 mod picture;
 mod portal;
 mod raster;
+mod saver;
 mod sheet;
 mod tiff;
 mod vk;
@@ -1298,14 +1299,18 @@ mod menu_tests {
         std::fs::write(clone.join("extra.qml"), "added by the user").unwrap();
         assert!(!super::same_tree(&clone, &stock, "manifest.json", ("Service.qml", &stock_qml)));
 
-        // init's notes: once glassy, a later init that finds it glassy doesn't forget.
+        // init's notes: the window mode found first stays; a later init doesn't forget it.
         let home = dir.join("home");
-        super::note_init(&home, false);
-        let notes = home.join(".config").join(super::INIT_NOTES);
-        assert!(std::fs::read_to_string(&notes).unwrap().contains("= false"));
-        super::note_init(&home, true);
-        super::note_init(&home, false);
-        assert!(std::fs::read_to_string(&notes).unwrap().contains("windows_made_glassy = true"));
+        super::note_init(&home, None);
+        assert_eq!(super::init_notes_before(&home), None);
+        super::note_init(&home, Some("glassy"));
+        super::note_init(&home, Some("opaque"));
+        super::note_init(&home, None);
+        assert_eq!(super::init_notes_before(&home).as_deref(), Some("glassy"));
+        // An init before 1.2.8 that made them glassy found Omarchy's default.
+        assert_eq!(super::notes_before("windows_made_glassy = true\n").as_deref(), Some("transparent"));
+        assert_eq!(super::notes_before("windows_made_glassy = false\n"), None);
+        assert_eq!(super::notes_before("windows_before = \"x; rm\"\n"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1425,114 +1430,47 @@ fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
         }
     }
 
-    // The screensaver. Omarchy's idle plugin always launches its own screensaver, so
-    // Omasim's takes over through Omarchy's way of customising a built-in plugin: a clone
-    // (`omarchy plugin clone omarchy.idle`, which then replaces the built-in) whose
-    // launch command tries omasim-screensaver first. That exits 1 when the current
-    // theme isn't live, so other themes keep Omarchy's screensaver.
-    let (ours, stock) = (IDLE_OURS, IDLE_STOCK);
-    let idle_clone = || idle_clone(&plugins);
+    // The screensaver. Omarchy's idle starts it, unchanged: while the wallpaper is live
+    // the daemon holds Omarchy's own screensaver switch, so Omarchy's draws nothing, and
+    // starts Omasim's instead (saver.rs). Nothing of Omarchy's is copied. Older inits
+    // cloned the idle plugin to change its command: that copy goes (retire_idle_clone).
     if !plugins.parent().is_some_and(|d| d.is_dir()) {
         notes.push("Screensaver: skipped (not an Omarchy desktop)".into());
     } else {
-        let mut fresh = None;
-        let clone = idle_clone().or_else(|| {
-            // omarchy-plugin-clone ends with a notification of its own, "Editing Cloned
-            // Plugin: Original plugin has been replace by clone", which reads like an
-            // error when it pops up during `omasim init`. The clone runs with
-            // omarchy-notification-send replaced by a bash function that does nothing,
-            // and Omasim says what it did instead.
-            let cloned = Command::new("omarchy-plugin-clone")
-                .arg("omarchy.idle")
-                .env("BASH_FUNC_omarchy-notification-send%%", "() { :; }")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            let clone = idle_clone();
-            if cloned {
-                fresh = clone
-                    .as_ref()
-                    .and_then(|d| d.file_name())
-                    .map(|n| n.to_string_lossy().into_owned());
-            }
-            clone
-        });
-        let service = clone.as_ref().map(|d| d.join("Service.qml"));
-        match service.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
-            None => notes.push(
-                "Screensaver: couldn't copy Omarchy's idle plugin; run omarchy plugin clone omarchy.idle".into(),
-            ),
-            Some(t) if t.contains("omasim-screensaver") => {
-                notes.push("Screensaver: already Omasim's while the theme is live".into())
-            }
-            Some(t) if t.contains(stock) => {
-                let p = service.unwrap();
-                let written = paths::replace(&p, t.replacen(stock, ours, 1).as_bytes()).is_ok();
-                // The shell loads a clone as soon as it appears, usually before this edit
-                // lands, and doesn't reload it for a changed file; restarting the shell
-                // makes it pick up the new command now rather than at the next login.
-                if written {
-                    quiet("omarchy-restart-shell", &[]);
-                }
-                notes.push(if written {
-                    "Screensaver: Omasim's while the theme is live, Omarchy's otherwise".into()
-                } else {
-                    format!("Screensaver: couldn't write {}", p.display())
-                });
-            }
-            Some(_) => notes.push(format!(
-                "Screensaver: {} doesn't launch the screensaver the expected way; change its command to omasim-screensaver || omarchy-launch-screensaver",
-                service.unwrap().display()
-            )),
+        if let Some(n) = retire_idle_clone(&plugins) {
+            notes.push(n);
         }
-        // Sent after the shell restart above, which would otherwise take it away.
-        if let Some(name) = fresh {
-            quiet(
-                "omarchy-notification-send",
-                &[
-                    "-g",
-                    "\u{f0379}",
-                    "Omasim is the screensaver",
-                    &format!(
-                        "Idle now runs from a copy, {name}. To undo: omarchy plugin remove {name}"
-                    ),
-                ],
-            );
-        }
+        notes.push(
+            "Screensaver: Omasim's while the theme is live, started by Omarchy's own idle (Omarchy's screensaver otherwise)".into(),
+        );
         notes.push(menu_screensaver(&home.join(".config/omarchy/extensions/omarchy-menu.jsonc")));
     }
 
-    // Glassy windows: terminals with a see-through (65%) background, so the wallpaper shows
-    // behind them and the panel's Window opacity slider has something to work on. With
-    // Omarchy's default (transparent) they're 96-98.5% opaque and the wallpaper barely
-    // shows. Only the default is changed: opaque is a choice the user made.
+    // Windows: Omarchy's opaque mode is the fallback, so they're solid whenever the
+    // wallpaper isn't live; while it is, the daemon's own rule makes the windows Omarchy
+    // opts in to transparency see-through (window_alpha, colors::window_alpha_lua). The
+    // mode found first is noted, for uninstall to put back.
     let mode = |out: Option<String>| out.map(|s| s.trim().to_string());
+    let see_through = "Omasim makes the windows Omarchy opts in to transparency (terminals and a few apps; not browsers) see-through while the theme is live (omasim set window_alpha 1 turns that off)";
     match mode(output("omarchy-hyprland-window-transparency", &[])).as_deref() {
         None => notes.push("Windows: skipped (not an Omarchy desktop)".into()),
-        Some("glassy") => {
+        Some("opaque") => notes.push(format!("Windows: opaque when the wallpaper isn't live; {}", see_through)),
+        Some(m) => {
             // An init older than its notes made them glassy, as far as can be told.
-            if set_up_before && !had_notes {
-                note_init(home, true);
-            }
-            notes.push("Windows: already glassy".into())
-        }
-        Some("transparent") => notes.push(
-            if quiet("omarchy-hyprland-window-transparency", &["glassy"]) {
-                note_init(home, true);
-                "Windows: glassy, so the wallpaper shows behind terminals (omarchy hyprland window transparency transparent undoes it)".into()
+            let before = init_notes_before(home).unwrap_or_else(|| {
+                if set_up_before && !had_notes && m == "glassy" { "transparent".into() } else { m.to_string() }
+            });
+            if quiet("omarchy-hyprland-window-transparency", &["opaque"]) {
+                note_init(home, Some(&before));
+                notes.push(format!("Windows: opaque when the wallpaper isn't live (they were {}); {}", m, see_through));
             } else {
-                "Windows: couldn't make them glassy; run omarchy hyprland window transparency glassy".into()
-            },
-        ),
-        Some(m) => notes.push(format!(
-            "Windows: left {} (omarchy hyprland window transparency glassy shows the wallpaper behind terminals)",
-            m
-        )),
+                notes.push("Windows: couldn't make them opaque; run omarchy hyprland window transparency opaque".into());
+            }
+        }
     }
     // Written whatever happened above, so `omasim uninstall` can tell a setup made by
     // this init (which says whether it made the windows glassy) from an older one.
-    note_init(home, false);
+    note_init(home, None);
 
     // The wallpaper itself.
     let unit = "omasim.service";
@@ -1555,6 +1493,61 @@ fn set_up_desktop(home: &std::path::Path) -> Vec<String> {
     notes
 }
 
+/// An idle clone an older `omasim init` made (Omarchy's idle plugin copied, its launch
+/// command changed to try Omasim's screensaver first) goes: removed if it's still just
+/// Omarchy's current idle with that command, so Omarchy's own runs again. One that differs
+/// otherwise (changed by the user, or a copy of an older Omarchy, which can't be told
+/// apart) keeps its changes, with Omarchy's command back. None if there's no such clone.
+fn retire_idle_clone(plugins: &std::path::Path) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let run = |cmd: &str, args: &[&str]| {
+        Command::new(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    };
+    let clone = idle_clone(plugins).filter(|d| !std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_symlink()))?;
+    let service = clone.join("Service.qml");
+    let text = std::fs::read_to_string(&service).ok()?;
+    let id = std::fs::read_to_string(clone.join("manifest.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|m| m["id"].as_str().map(String::from))
+        .filter(|id| !id.is_empty())?;
+    if !text.contains(IDLE_OURS) {
+        return None;
+    }
+    let reverted = text.replacen(IDLE_OURS, IDLE_STOCK, 1);
+    let stock = Command::new("omarchy-plugin-catalog")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| {
+            v.as_array()?
+                .iter()
+                .find(|p| p["id"] == "omarchy.idle")
+                .and_then(|p| p["sourceDir"].as_str().map(std::path::PathBuf::from))
+        });
+    let untouched = stock.is_some_and(|s| same_tree(&clone, &s, "manifest.json", ("Service.qml", &reverted)));
+    Some(if untouched {
+        run("omarchy-plugin-disable", &[&id]);
+        let gone = std::fs::remove_dir_all(&clone).is_ok();
+        run("omarchy-shell", &["shell", "rescanPlugins"]);
+        if gone {
+            format!("Idle: Omarchy's own idle plugin back ({}, the copy an older Omasim made, removed)", id)
+        } else {
+            format!("Idle: couldn't remove {}; omarchy plugin remove {} --yes does", clone.display(), id)
+        }
+    } else if paths::replace(&service, reverted.as_bytes()).is_ok() {
+        format!(
+            "Idle: {} differs from Omarchy's current idle plugin, so it stays, with Omarchy's screensaver command back (from the next login, or omarchy restart shell); if you didn't change it, omarchy plugin remove {} --yes puts Omarchy's current one back",
+            id, id
+        )
+    } else {
+        format!("Idle: couldn't write {}", service.display())
+    })
+}
+
 /// The first clone of Omarchy's idle plugin among the user's plugins, if any.
 fn idle_clone(plugins: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::read_dir(plugins)
@@ -1571,22 +1564,36 @@ fn idle_clone(plugins: &std::path::Path) -> Option<std::path::PathBuf> {
         })
 }
 
-/// Records what init changed (only ever set to true: a second init that finds the
-/// windows already glassy keeps the first one's answer).
-fn note_init(home: &std::path::Path, made_glassy: bool) {
+/// Records what init changed: the window mode it found before making it opaque. The first
+/// answer stays (a second init finds the windows already opaque).
+fn note_init(home: &std::path::Path, windows_before: Option<&str>) {
     let f = home.join(".config").join(INIT_NOTES);
     let was = std::fs::read_to_string(&f).ok();
-    if was.as_deref().is_some_and(|t| t.contains("windows_made_glassy = true")) {
+    if was.as_deref().and_then(notes_before).is_some() || (was.is_some() && windows_before.is_none()) {
         return;
     }
-    if was.is_some() && !made_glassy {
-        return;
-    }
+    let line = match windows_before {
+        Some(m) => format!("windows_before = \"{}\"", m),
+        None => "windows_before = \"\"".into(),
+    };
     let _ = f.parent().map(std::fs::create_dir_all);
-    let _ = paths::replace(
-        &f,
-        format!("# What omasim init changed, for omasim uninstall to undo.\nwindows_made_glassy = {}\n", made_glassy).as_bytes(),
-    );
+    let _ = paths::replace(&f, format!("# What omasim init changed, for omasim uninstall to undo.\n{}\n", line).as_bytes());
+}
+
+/// The window mode init found, from its notes: `windows_before`, or, from an init before
+/// 1.2.8, Omarchy's default (transparent) if it made them glassy.
+fn notes_before(t: &str) -> Option<String> {
+    for l in t.lines() {
+        if let Some(v) = l.strip_prefix("windows_before = ") {
+            let v = v.trim().trim_matches('"');
+            return matches!(v, "opaque" | "transparent" | "glassy").then(|| v.to_string());
+        }
+    }
+    t.contains("windows_made_glassy = true").then(|| "transparent".to_string())
+}
+
+fn init_notes_before(home: &std::path::Path) -> Option<String> {
+    notes_before(&std::fs::read_to_string(home.join(".config").join(INIT_NOTES)).ok()?)
 }
 
 /// Takes Omasim's entry out of the menu extensions, as `menu_screensaver` put it in; a
@@ -1722,63 +1729,33 @@ fn uninstall(purge: bool, keep_package: bool) -> i32 {
         });
     }
 
-    // The screensaver: init's idle clone goes if it's still just Omarchy's with Omasim's
-    // command; one the user changed since keeps their changes, with Omarchy's command back.
-    if let Some(clone) = idle_clone(&plugins).filter(|d| !is_link(d)) {
-        let service = clone.join("Service.qml");
-        let text = std::fs::read_to_string(&service).unwrap_or_default();
-        let id = std::fs::read_to_string(clone.join("manifest.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|m| m["id"].as_str().map(String::from))
-            .unwrap_or_default();
-        if text.contains(IDLE_OURS) && !id.is_empty() {
-            let reverted = text.replacen(IDLE_OURS, IDLE_STOCK, 1);
-            let stock = output("omarchy-plugin-catalog", &[])
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| {
-                    v.as_array()?
-                        .iter()
-                        .find(|p| p["id"] == "omarchy.idle")
-                        .and_then(|p| p["sourceDir"].as_str().map(std::path::PathBuf::from))
-                });
-            let untouched = stock.is_some_and(|s| same_tree(&clone, &s, "manifest.json", ("Service.qml", &reverted)));
-            if untouched {
-                quiet("omarchy-plugin-disable", &[&id]);
-                let gone = std::fs::remove_dir_all(&clone).is_ok();
-                quiet("omarchy-shell", &["shell", "rescanPlugins"]);
-                notes.push(if gone {
-                    format!("Screensaver: Omarchy's again ({} removed, Omarchy's idle plugin back)", id)
-                } else {
-                    format!("Screensaver: couldn't remove {}; omarchy plugin remove {} --yes does", clone.display(), id)
-                });
-            } else if paths::replace(&service, reverted.as_bytes()).is_ok() {
-                notes.push(format!(
-                    "Screensaver: Omarchy's again from the next login (or omarchy restart shell); {} has changes of yours, so it stays",
-                    id
-                ));
-            } else {
-                notes.push(format!("Screensaver: couldn't write {}", service.display()));
-            }
-        }
+    // The screensaver: Omarchy's switch let go, and an idle clone an older init made goes
+    // (see retire_idle_clone).
+    saver::toggle_here(saver::Want::Release);
+    if let Some(n) = retire_idle_clone(&plugins) {
+        notes.push(n);
     }
     if let Some(n) = menu_unset(&omarchy.join("extensions/omarchy-menu.jsonc")) {
         notes.push(n);
     }
 
-    // Glassy windows, if init made them so (a setup older than its notes: as its README
-    // said to undo it).
+    // The window mode init found, if it changed it: opaque (1.2.8 on) or glassy (before)
+    // back to what it was. A setup older than its notes: glassy, as its README said to undo.
     let init_notes = std::fs::read_to_string(home.join(".config").join(INIT_NOTES)).ok();
-    let made_glassy = init_notes.as_deref().is_none_or(|t| t.contains("windows_made_glassy = true"));
     let was_set_up = init_notes.is_some() || !links.is_empty();
-    if made_glassy
-        && was_set_up
-        && output("omarchy-hyprland-window-transparency", &[]).is_some_and(|m| m.trim() == "glassy")
+    let before = match init_notes.as_deref() {
+        Some(t) => notes_before(t),
+        None => was_set_up.then(|| "transparent".to_string()),
+    };
+    let now = output("omarchy-hyprland-window-transparency", &[]).map(|m| m.trim().to_string());
+    if let (Some(b), Some(n)) = (before, now)
+        && (n == "opaque" || n == "glassy")
+        && n != b
     {
-        notes.push(if quiet("omarchy-hyprland-window-transparency", &["transparent"]) {
-            "Windows: as Omarchy has them again".into()
+        notes.push(if quiet("omarchy-hyprland-window-transparency", &[&b]) {
+            format!("Windows: {} again, as they were", b)
         } else {
-            "Windows: couldn't change them back; omarchy hyprland window transparency transparent does".into()
+            format!("Windows: couldn't change them back; omarchy hyprland window transparency {} does", b)
         });
     }
 
@@ -2201,6 +2178,8 @@ fn main() {
         ["restore-colors"] => {
             // Blur too, if Omasim had turned it off.
             blur::restore();
+            // Omarchy's screensaver switch, if Omasim held it: Omarchy's screensaver again.
+            saver::toggle_here(saver::Want::Release);
             // The lock's own picture, whatever the theme.
             colors::shell_call(&["omasim.lock", "stopDrawing"]);
             let home = std::env::var("HOME").unwrap_or_default();
@@ -2208,6 +2187,8 @@ fn main() {
             // each window's own border colours back to Hyprland's (a theme Omasim can't
             // read mustn't leave the lock rule on after a crash).
             colors::hypr(&colors::HyprOp::LockRule { on: false, id: None });
+            // Omasim's window see-through: Omarchy's own window opacity again.
+            colors::hypr(&colors::HyprOp::WindowAlpha(None));
             behind::restore_all();
             behind::clear_lock_border();
             match colors::Theme::load(

@@ -1,7 +1,8 @@
 //! The daemon's Wayland side. One wallpaper surface per monitor on the layer-shell bottom
 //! layer (click-through), and while the screensaver runs, one overlay surface per monitor
-//! above everything plus a hidden 1x1 window carrying Omarchy's screensaver app id (the
-//! idle service tracks the screensaver by that window).
+//! above everything plus a hidden 1x1 window carrying Omarchy's screensaver app id (older
+//! Omarchy idle services tracked the screensaver by that window; 4.6.0's doesn't, and Omasim
+//! is started by it another way: saver.rs).
 //!
 //! The wallpaper and the screensaver share a simulation: each frame is simulated once and
 //! drawn to whichever surfaces are showing, at their own opacity. That's why the
