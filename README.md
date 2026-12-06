@@ -463,8 +463,8 @@ listed app runs keeps it off until those apps close.
 ## Install
 
 ```sh
-curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.6/omasim-1.2.6-3-x86_64.pkg.tar.zst
-sudo pacman -U omasim-1.2.6-3-x86_64.pkg.tar.zst
+curl -LO https://github.com/D-Molohon/omasim/releases/download/v1.2.7/omasim-1.2.7-1-x86_64.pkg.tar.zst
+sudo pacman -U omasim-1.2.7-1-x86_64.pkg.tar.zst
 omasim init omasim
 ```
 
